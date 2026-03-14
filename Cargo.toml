@@ -1,0 +1,19 @@
+[package]
+name = "mdless"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5.2", default-features = false, features = ["default-themes", "default-syntaxes", "regex-fancy"] }
+crossterm = "0.29"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+unicode-width = "0.2"
+anyhow = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+codegen-units = 1
