@@ -9,31 +9,26 @@ pub struct TableState {
     pub alignments: Vec<Alignment>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub enum Alignment {
+    #[default]
     Left,
     Center,
     Right,
 }
 
-impl Default for Alignment {
-    fn default() -> Self {
-        Alignment::Left
-    }
-}
-
 impl From<pulldown_cmark::Alignment> for Alignment {
     fn from(a: pulldown_cmark::Alignment) -> Self {
         match a {
-            pulldown_cmark::Alignment::Left | pulldown_cmark::Alignment::None => Alignment::Left,
-            pulldown_cmark::Alignment::Center => Alignment::Center,
-            pulldown_cmark::Alignment::Right => Alignment::Right,
+            pulldown_cmark::Alignment::Left | pulldown_cmark::Alignment::None => Self::Left,
+            pulldown_cmark::Alignment::Center => Self::Center,
+            pulldown_cmark::Alignment::Right => Self::Right,
         }
     }
 }
 
 impl TableState {
-    pub fn new(alignments: Vec<Alignment>) -> Self {
+    pub const fn new(alignments: Vec<Alignment>) -> Self {
         Self {
             header: Vec::new(),
             rows: Vec::new(),
@@ -42,6 +37,11 @@ impl TableState {
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 pub fn render_table(table: &TableState, max_width: usize) -> Vec<StyledLine> {
     let border_style = SpanStyle {
         fg: Some(Color::DarkGrey),
@@ -83,7 +83,7 @@ pub fn render_table(table: &TableState, max_width: usize) -> Vec<StyledLine> {
     }
 
     // Truncate columns if total width exceeds max_width
-    // Total width = 1 (left border) + sum(col_width + 3) for each col (padding + border)
+    // 1 left border + per column: 1 left-pad + 1 right-pad + 1 right-border
     let overhead = 1 + num_cols * 3;
     let total_content: usize = col_widths.iter().sum();
     if total_content + overhead > max_width && max_width > overhead {
@@ -97,27 +97,65 @@ pub fn render_table(table: &TableState, max_width: usize) -> Vec<StyledLine> {
     let mut lines = Vec::new();
 
     // Top border: ┌─┬─┐
-    lines.push(make_border_line(&col_widths, '┌', '┬', '┐', '─', border_style));
+    lines.push(make_border_line(
+        &col_widths,
+        '┌',
+        '┬',
+        '┐',
+        '─',
+        border_style,
+    ));
 
     // Header row
-    lines.push(make_data_row(&table.header, &col_widths, &table.alignments, border_style, header_style, num_cols));
+    lines.push(make_data_row(
+        &table.header,
+        &col_widths,
+        &table.alignments,
+        border_style,
+        header_style,
+        num_cols,
+    ));
 
     // Header separator: ├─┼─┤
-    lines.push(make_border_line(&col_widths, '├', '┼', '┤', '─', border_style));
+    lines.push(make_border_line(
+        &col_widths,
+        '├',
+        '┼',
+        '┤',
+        '─',
+        border_style,
+    ));
 
     // Data rows
     for row in &table.rows {
-        lines.push(make_data_row(row, &col_widths, &table.alignments, border_style, SpanStyle::default(), num_cols));
+        lines.push(make_data_row(
+            row,
+            &col_widths,
+            &table.alignments,
+            border_style,
+            SpanStyle::default(),
+            num_cols,
+        ));
     }
 
     // Bottom border: └─┴─┘
-    lines.push(make_border_line(&col_widths, '└', '┴', '┘', '─', border_style));
+    lines.push(make_border_line(
+        &col_widths,
+        '└',
+        '┴',
+        '┘',
+        '─',
+        border_style,
+    ));
 
     lines
 }
 
 fn cell_width(spans: &[StyledSpan]) -> usize {
-    spans.iter().map(|s| UnicodeWidthStr::width(s.text.as_str())).sum()
+    spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+        .sum()
 }
 
 fn make_border_line(
@@ -142,6 +180,7 @@ fn make_border_line(
     StyledLine::new(vec![StyledSpan::new(s, style)])
 }
 
+#[allow(clippy::integer_division)]
 fn make_data_row(
     cells: &[Vec<StyledSpan>],
     col_widths: &[usize],
@@ -153,10 +192,9 @@ fn make_data_row(
     let mut spans = Vec::new();
     spans.push(StyledSpan::new("│", border_style));
 
-    for i in 0..num_cols {
+    for (i, &col_width) in col_widths.iter().enumerate().take(num_cols) {
         let cell = cells.get(i);
         let content_width = cell.map_or(0, |c| cell_width(c));
-        let col_width = col_widths[i];
         let alignment = alignments.get(i).copied().unwrap_or_default();
 
         let (pad_left, pad_right) = match alignment {
@@ -236,5 +274,66 @@ mod tests {
         let table = TableState::new(vec![]);
         let lines = render_table(&table, 80);
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn test_right_aligned_column() {
+        let mut table = TableState::new(vec![Alignment::Right, Alignment::Left]);
+        table.header = vec![
+            vec![StyledSpan::plain("Num")],
+            vec![StyledSpan::plain("Name")],
+        ];
+        table.rows = vec![vec![
+            vec![StyledSpan::plain("42")],
+            vec![StyledSpan::plain("foo")],
+        ]];
+
+        let lines = render_table(&table, 40);
+        assert_eq!(lines.len(), 5);
+        let rendered: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("42"));
+        assert!(rendered.contains("foo"));
+    }
+
+    #[test]
+    fn test_center_aligned_column() {
+        let mut table = TableState::new(vec![Alignment::Center, Alignment::Left]);
+        table.header = vec![
+            vec![StyledSpan::plain("Title")],
+            vec![StyledSpan::plain("Val")],
+        ];
+        table.rows = vec![vec![
+            vec![StyledSpan::plain("Hi")],
+            vec![StyledSpan::plain("1")],
+        ]];
+
+        let lines = render_table(&table, 40);
+        assert_eq!(lines.len(), 5);
+        let rendered: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Hi"));
+    }
+
+    #[test]
+    fn test_table_wider_than_max_width() {
+        let mut table = TableState::new(vec![Alignment::Left, Alignment::Left]);
+        table.header = vec![
+            vec![StyledSpan::plain(&"A".repeat(50))],
+            vec![StyledSpan::plain(&"B".repeat(50))],
+        ];
+        table.rows = vec![vec![
+            vec![StyledSpan::plain("short")],
+            vec![StyledSpan::plain("text")],
+        ]];
+
+        let lines = render_table(&table, 40);
+        assert!(!lines.is_empty());
     }
 }

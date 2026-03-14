@@ -1,6 +1,7 @@
 use crossterm::style::{Attribute, Color, ContentStyle, StyledContent};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpanStyle {
     pub fg: Option<Color>,
     pub bg: Option<Color>,
@@ -9,20 +10,6 @@ pub struct SpanStyle {
     pub underline: bool,
     pub strikethrough: bool,
     pub dim: bool,
-}
-
-impl Default for SpanStyle {
-    fn default() -> Self {
-        Self {
-            fg: None,
-            bg: None,
-            bold: false,
-            italic: false,
-            underline: false,
-            strikethrough: false,
-            dim: false,
-        }
-    }
 }
 
 impl SpanStyle {
@@ -54,8 +41,8 @@ impl SpanStyle {
         s
     }
 
-    pub fn merge_over(&self, base: &SpanStyle) -> SpanStyle {
-        SpanStyle {
+    pub fn merge_over(&self, base: &Self) -> Self {
+        Self {
             fg: self.fg.or(base.fg),
             bg: self.bg.or(base.bg),
             bold: self.bold || base.bold,
@@ -66,22 +53,18 @@ impl SpanStyle {
         }
     }
 
-    pub fn inverted(mut self) -> SpanStyle {
-        let fg = self.fg.unwrap_or(Color::White);
-        let bg = self.bg.unwrap_or(Color::Black);
-        self.fg = Some(bg);
-        self.bg = Some(fg);
-        self
-    }
-
-    pub fn with_search_highlight(mut self) -> SpanStyle {
+    pub const fn with_search_highlight(mut self) -> Self {
         self.bg = Some(Color::Yellow);
         self.fg = Some(Color::Black);
         self
     }
 
-    pub fn with_current_search_highlight(mut self) -> SpanStyle {
-        self.bg = Some(Color::Rgb { r: 255, g: 140, b: 0 });
+    pub const fn with_current_search_highlight(mut self) -> Self {
+        self.bg = Some(Color::Rgb {
+            r: 255,
+            g: 140,
+            b: 0,
+        });
         self.fg = Some(Color::Black);
         self
     }
@@ -119,19 +102,20 @@ impl StyledSpan {
 #[derive(Debug, Clone)]
 pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
+    #[allow(dead_code)]
     pub display_width: usize,
 }
 
 impl StyledLine {
     pub fn new(spans: Vec<StyledSpan>) -> Self {
-        let display_width = spans.iter().map(|s| s.display_width()).sum();
+        let display_width = spans.iter().map(StyledSpan::display_width).sum();
         Self {
             spans,
             display_width,
         }
     }
 
-    pub fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self {
             spans: vec![],
             display_width: 0,
@@ -145,7 +129,9 @@ impl StyledLine {
 
 pub struct Document {
     pub lines: Vec<StyledLine>,
+    #[allow(dead_code)]
     pub plain_text: String,
+    #[allow(dead_code)]
     pub plain_line_offsets: Vec<usize>,
 }
 
@@ -181,7 +167,13 @@ mod tests {
     fn test_styled_line_plain_text() {
         let line = StyledLine::new(vec![
             StyledSpan::plain("hello "),
-            StyledSpan::new("world", SpanStyle { bold: true, ..Default::default() }),
+            StyledSpan::new(
+                "world",
+                SpanStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
         ]);
         assert_eq!(line.plain_text(), "hello world");
     }
@@ -206,5 +198,38 @@ mod tests {
         };
         let cs = style.to_content_style(true);
         assert_eq!(cs.foreground_color, None);
+    }
+
+    #[test]
+    fn test_merge_over_precedence() {
+        let self_style = SpanStyle {
+            fg: Some(Color::Red),
+            ..Default::default()
+        };
+        let base_style = SpanStyle {
+            fg: Some(Color::Blue),
+            ..Default::default()
+        };
+        let merged = self_style.merge_over(&base_style);
+        assert_eq!(merged.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn test_with_search_highlight() {
+        let style = SpanStyle::default().with_search_highlight();
+        assert_eq!(style.bg, Some(Color::Yellow));
+        assert_eq!(style.fg, Some(Color::Black));
+    }
+
+    #[test]
+    fn test_unicode_display_width() {
+        let span = StyledSpan::plain("你好");
+        assert_eq!(span.display_width(), 4);
+    }
+
+    #[test]
+    fn test_empty_styled_line_width() {
+        let line = StyledLine::empty();
+        assert_eq!(line.display_width, 0);
     }
 }

@@ -22,7 +22,7 @@ impl SearchState {
         if query.is_empty() {
             return None;
         }
-        let regex = Regex::new(&query).ok()?;
+        let regex = Regex::new(&regex::escape(&query)).ok()?;
         let matches = find_matches(&regex, document);
         let current_idx = if matches.is_empty() { None } else { Some(0) };
         Some(Self {
@@ -32,43 +32,28 @@ impl SearchState {
         })
     }
 
-    pub fn next_match(&mut self) {
-        if let Some(idx) = self.current_idx {
-            if !self.matches.is_empty() {
-                self.current_idx = Some((idx + 1) % self.matches.len());
-            }
+    pub const fn next_match(&mut self) {
+        if let Some(idx) = self.current_idx
+            && !self.matches.is_empty()
+        {
+            self.current_idx = Some((idx + 1) % self.matches.len());
         }
     }
 
-    pub fn prev_match(&mut self) {
-        if let Some(idx) = self.current_idx {
-            if !self.matches.is_empty() {
-                self.current_idx = Some(if idx == 0 {
-                    self.matches.len() - 1
-                } else {
-                    idx - 1
-                });
-            }
+    pub const fn prev_match(&mut self) {
+        if let Some(idx) = self.current_idx
+            && !self.matches.is_empty()
+        {
+            self.current_idx = Some(if idx == 0 {
+                self.matches.len() - 1
+            } else {
+                idx - 1
+            });
         }
     }
 
     pub fn current_match(&self) -> Option<&SearchMatch> {
         self.current_idx.and_then(|i| self.matches.get(i))
-    }
-
-    /// Find the next match at or after the given line index.
-    pub fn next_match_from(&mut self, line_idx: usize) {
-        if self.matches.is_empty() {
-            return;
-        }
-        for (i, m) in self.matches.iter().enumerate() {
-            if m.line_idx >= line_idx {
-                self.current_idx = Some(i);
-                return;
-            }
-        }
-        // Wrap around
-        self.current_idx = Some(0);
     }
 
     /// Get matches for a specific line.
@@ -83,7 +68,7 @@ impl SearchState {
         result
     }
 
-    pub fn match_count(&self) -> usize {
+    pub const fn match_count(&self) -> usize {
         self.matches.len()
     }
 
@@ -155,5 +140,33 @@ mod tests {
         let state = SearchState::new("xyz".into(), &doc).unwrap();
         assert_eq!(state.matches.len(), 0);
         assert_eq!(state.current_idx, None);
+    }
+
+    #[test]
+    fn test_special_regex_chars() {
+        let doc = make_doc(&["[test].foo"]);
+        let state = SearchState::new("[test]".into(), &doc).unwrap();
+        assert_eq!(state.matches.len(), 1);
+    }
+
+    #[test]
+    fn test_matches_on_line() {
+        let doc = make_doc(&["aa bb aa", "cc"]);
+        let state = SearchState::new("aa".into(), &doc).unwrap();
+        let line_matches = state.matches_on_line(0);
+        assert_eq!(line_matches.len(), 2);
+        assert_eq!(line_matches[0].0, 0);
+        assert_eq!(line_matches[0].1, 2);
+        assert_eq!(line_matches[1].0, 6);
+        assert_eq!(line_matches[1].1, 8);
+    }
+
+    #[test]
+    fn test_current_match_number() {
+        let doc = make_doc(&["aa", "aa"]);
+        let mut state = SearchState::new("aa".into(), &doc).unwrap();
+        assert_eq!(state.current_match_number(), Some(1));
+        state.next_match();
+        assert_eq!(state.current_match_number(), Some(2));
     }
 }

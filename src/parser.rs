@@ -24,18 +24,15 @@ pub fn render(markdown: &str, width: usize) -> Vec<StyledLine> {
 #[derive(Debug, Clone)]
 enum BlockContext {
     Paragraph,
-    Heading(HeadingLevel),
-    BlockQuote(usize), // nesting depth
+    Heading,
+    BlockQuote,
     List {
         ordered: bool,
         counter: u64,
         indent: usize,
     },
-    CodeBlock {
-        lang: String,
-    },
+    CodeBlock,
     Table,
-    FootnoteDefinition(String),
 }
 
 struct Renderer {
@@ -60,6 +57,8 @@ struct Renderer {
     footnote_spans: Vec<StyledSpan>,
     // Task list
     task_list_marker: Option<bool>,
+    // Link URL tracking
+    link_url: Option<String>,
 }
 
 impl Renderer {
@@ -83,6 +82,7 @@ impl Renderer {
             footnote_label: String::new(),
             footnote_spans: Vec::new(),
             task_list_marker: None,
+            link_url: None,
         }
     }
 
@@ -97,10 +97,8 @@ impl Renderer {
     fn block_indent(&self) -> usize {
         let mut indent = 0;
         for ctx in &self.block_stack {
-            match ctx {
-                BlockContext::BlockQuote(_) => indent += 2,
-                BlockContext::List { indent: i, .. } => indent += i,
-                _ => {}
+            if let BlockContext::List { indent: i, .. } = ctx {
+                indent += i;
             }
         }
         indent
@@ -109,8 +107,23 @@ impl Renderer {
     fn blockquote_depth(&self) -> usize {
         self.block_stack
             .iter()
-            .filter(|b| matches!(b, BlockContext::BlockQuote(_)))
+            .filter(|b| matches!(b, BlockContext::BlockQuote))
             .count()
+    }
+
+    fn content_width(&self) -> usize {
+        self.width
+            .saturating_sub(self.block_indent() + self.blockquote_depth() * 2)
+    }
+
+    fn blockquote_gutter_span() -> StyledSpan {
+        StyledSpan::new(
+            "│ ",
+            SpanStyle {
+                fg: Some(Color::DarkGrey),
+                ..Default::default()
+            },
+        )
     }
 
     fn push_text(&mut self, text: &str) {
@@ -144,7 +157,7 @@ impl Renderer {
         let bq_depth = self.blockquote_depth();
         let spans = std::mem::take(&mut self.current_spans);
 
-        let usable_width = self.width.saturating_sub(indent + bq_depth * 2);
+        let usable_width = self.content_width();
         let wrapped = wrap::word_wrap(&spans, usable_width.max(10), 0, 0);
 
         for line in wrapped {
@@ -152,21 +165,12 @@ impl Renderer {
 
             // Add blockquote gutters
             for _ in 0..bq_depth {
-                prefixed_spans.push(StyledSpan::new(
-                    "│ ",
-                    SpanStyle {
-                        fg: Some(Color::DarkGrey),
-                        ..Default::default()
-                    },
-                ));
+                prefixed_spans.push(Self::blockquote_gutter_span());
             }
 
             // Add indentation (for lists etc.)
             if indent > 0 {
-                prefixed_spans.push(StyledSpan::new(
-                    " ".repeat(indent),
-                    SpanStyle::default(),
-                ));
+                prefixed_spans.push(StyledSpan::new(" ".repeat(indent), SpanStyle::default()));
             }
 
             prefixed_spans.extend(line.spans);
@@ -177,16 +181,9 @@ impl Renderer {
     fn push_blank_line(&mut self) {
         let bq_depth = self.blockquote_depth();
         if bq_depth > 0 {
-            let mut spans = Vec::new();
-            for _ in 0..bq_depth {
-                spans.push(StyledSpan::new(
-                    "│ ",
-                    SpanStyle {
-                        fg: Some(Color::DarkGrey),
-                        ..Default::default()
-                    },
-                ));
-            }
+            let spans: Vec<_> = (0..bq_depth)
+                .map(|_| Self::blockquote_gutter_span())
+                .collect();
             self.lines.push(StyledLine::new(spans));
         } else {
             self.lines.push(StyledLine::empty());
@@ -197,21 +194,11 @@ impl Renderer {
         let bq_depth = self.blockquote_depth();
         let indent = self.block_indent();
 
-        let mut prefixed = Vec::new();
-        for _ in 0..bq_depth {
-            prefixed.push(StyledSpan::new(
-                "│ ",
-                SpanStyle {
-                    fg: Some(Color::DarkGrey),
-                    ..Default::default()
-                },
-            ));
-        }
+        let mut prefixed: Vec<_> = (0..bq_depth)
+            .map(|_| Self::blockquote_gutter_span())
+            .collect();
         if indent > 0 {
-            prefixed.push(StyledSpan::new(
-                " ".repeat(indent),
-                SpanStyle::default(),
-            ));
+            prefixed.push(StyledSpan::new(" ".repeat(indent), SpanStyle::default()));
         }
         prefixed.extend(spans);
         self.lines.push(StyledLine::new(prefixed));
@@ -228,20 +215,14 @@ impl Renderer {
                     ..Default::default()
                 };
                 if self.table_state.is_some() {
-                    self.table_cell_spans.push(StyledSpan::new(
-                        format!("`{}`", code),
-                        style,
-                    ));
+                    self.table_cell_spans
+                        .push(StyledSpan::new(format!("`{code}`"), style));
                 } else if self.in_footnote {
-                    self.footnote_spans.push(StyledSpan::new(
-                        format!("`{}`", code),
-                        style,
-                    ));
+                    self.footnote_spans
+                        .push(StyledSpan::new(format!("`{code}`"), style));
                 } else {
-                    self.current_spans.push(StyledSpan::new(
-                        format!("`{}`", code),
-                        style,
-                    ));
+                    self.current_spans
+                        .push(StyledSpan::new(format!("`{code}`"), style));
                 }
             }
             Event::SoftBreak => self.push_text(" "),
@@ -250,7 +231,7 @@ impl Renderer {
             }
             Event::Rule => {
                 self.flush_line();
-                let hr = "─".repeat(self.width.saturating_sub(self.block_indent()));
+                let hr = "─".repeat(self.content_width());
                 self.push_prefixed_line(vec![StyledSpan::new(
                     hr,
                     SpanStyle {
@@ -266,7 +247,7 @@ impl Renderer {
             }
             Event::FootnoteReference(label) => {
                 self.current_spans.push(StyledSpan::new(
-                    format!("[^{}]", label),
+                    format!("[^{label}]"),
                     SpanStyle {
                         fg: Some(Color::Cyan),
                         ..Default::default()
@@ -277,19 +258,19 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_lines, clippy::option_if_let_else)]
     fn start_tag(&mut self, tag: Tag) {
         match tag {
             Tag::Paragraph => {
                 self.block_stack.push(BlockContext::Paragraph);
             }
             Tag::Heading { level, .. } => {
-                self.block_stack.push(BlockContext::Heading(level));
+                self.block_stack.push(BlockContext::Heading);
                 let style = heading_style(level);
                 self.style_stack.push(style);
             }
             Tag::BlockQuote(_) => {
-                let depth = self.blockquote_depth() + 1;
-                self.block_stack.push(BlockContext::BlockQuote(depth));
+                self.block_stack.push(BlockContext::BlockQuote);
             }
             Tag::List(start) => {
                 let ordered = start.is_some();
@@ -323,14 +304,14 @@ impl Renderer {
 
                 let bullet = if let Some(checked) = self.task_list_marker.take() {
                     if checked {
-                        "[x] ".to_string()
+                        "[x] ".to_owned()
                     } else {
-                        "[ ] ".to_string()
+                        "[ ] ".to_owned()
                     }
                 } else if ordered {
-                    format!("{}. ", counter)
+                    format!("{counter}. ")
                 } else {
-                    "• ".to_string()
+                    "• ".to_owned()
                 };
 
                 let bullet_style = SpanStyle {
@@ -356,8 +337,8 @@ impl Renderer {
                     pulldown_cmark::CodeBlockKind::Fenced(lang) => lang.to_string(),
                     pulldown_cmark::CodeBlockKind::Indented => String::new(),
                 };
-                self.code_lang = lang.clone();
-                self.block_stack.push(BlockContext::CodeBlock { lang });
+                self.code_lang.clone_from(&lang);
+                self.block_stack.push(BlockContext::CodeBlock);
             }
             Tag::Emphasis => {
                 self.style_stack.push(SpanStyle {
@@ -383,9 +364,7 @@ impl Renderer {
                     underline: true,
                     ..Default::default()
                 });
-                // Store URL for end tag - use a simple approach
-                // We'll handle it in End tag by peeking at the tag
-                let _ = dest_url;
+                self.link_url = Some(dest_url.to_string());
             }
             Tag::Image { dest_url, .. } => {
                 self.current_spans.push(StyledSpan::new(
@@ -395,7 +374,7 @@ impl Renderer {
                         ..Default::default()
                     },
                 ));
-                let _ = dest_url;
+                self.link_url = Some(dest_url.to_string());
             }
             Tag::Table(alignments) => {
                 self.flush_line();
@@ -422,6 +401,7 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn end_tag(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Paragraph => {
@@ -435,7 +415,7 @@ impl Renderer {
                 // Add separator for h1/h2
                 match level {
                     HeadingLevel::H1 => {
-                        let sep = "═".repeat(self.width.saturating_sub(self.block_indent()));
+                        let sep = "═".repeat(self.content_width());
                         self.push_prefixed_line(vec![StyledSpan::new(
                             sep,
                             SpanStyle {
@@ -446,7 +426,7 @@ impl Renderer {
                         )]);
                     }
                     HeadingLevel::H2 => {
-                        let sep = "─".repeat(self.width.saturating_sub(self.block_indent()));
+                        let sep = "─".repeat(self.content_width());
                         self.push_prefixed_line(vec![StyledSpan::new(
                             sep,
                             SpanStyle {
@@ -490,42 +470,42 @@ impl Renderer {
                 let bq_depth = self.blockquote_depth();
 
                 for hl_line in highlighted {
-                    let mut prefixed = Vec::new();
-                    for _ in 0..bq_depth {
-                        prefixed.push(StyledSpan::new(
-                            "│ ",
-                            SpanStyle {
-                                fg: Some(Color::DarkGrey),
-                                ..Default::default()
-                            },
-                        ));
-                    }
+                    let mut prefixed: Vec<_> = (0..bq_depth)
+                        .map(|_| Self::blockquote_gutter_span())
+                        .collect();
                     if indent > 0 {
-                        prefixed.push(StyledSpan::new(
-                            " ".repeat(indent),
-                            SpanStyle::default(),
-                        ));
+                        prefixed.push(StyledSpan::new(" ".repeat(indent), SpanStyle::default()));
                     }
-                    prefixed.push(StyledSpan::new(
-                        "  ",
-                        SpanStyle::default(),
-                    ));
+                    prefixed.push(StyledSpan::new("  ", SpanStyle::default()));
                     prefixed.extend(hl_line.spans);
                     self.lines.push(StyledLine::new(prefixed));
                 }
                 self.push_blank_line();
             }
-            TagEnd::Emphasis => {
-                self.style_stack.pop();
-            }
-            TagEnd::Strong => {
-                self.style_stack.pop();
-            }
-            TagEnd::Strikethrough => {
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.style_stack.pop();
             }
             TagEnd::Link => {
                 self.style_stack.pop();
+                if let Some(url) = self.link_url.take()
+                    && !url.is_empty()
+                {
+                    let url_span = StyledSpan::new(
+                        format!(" ({url})"),
+                        SpanStyle {
+                            fg: Some(Color::DarkGrey),
+                            dim: true,
+                            ..Default::default()
+                        },
+                    );
+                    if self.table_state.is_some() {
+                        self.table_cell_spans.push(url_span);
+                    } else if self.in_footnote {
+                        self.footnote_spans.push(url_span);
+                    } else {
+                        self.current_spans.push(url_span);
+                    }
+                }
             }
             TagEnd::Image => {
                 self.current_spans.push(StyledSpan::new(
@@ -535,11 +515,22 @@ impl Renderer {
                         ..Default::default()
                     },
                 ));
+                if let Some(url) = self.link_url.take()
+                    && !url.is_empty()
+                {
+                    self.current_spans.push(StyledSpan::new(
+                        format!(" ({url})"),
+                        SpanStyle {
+                            fg: Some(Color::DarkGrey),
+                            dim: true,
+                            ..Default::default()
+                        },
+                    ));
+                }
             }
             TagEnd::Table => {
                 if let Some(table) = self.table_state.take() {
-                    let table_lines =
-                        crate::table::render_table(&table, self.width.saturating_sub(self.block_indent()));
+                    let table_lines = crate::table::render_table(&table, self.content_width());
                     for tl in table_lines {
                         self.push_prefixed_line(tl.spans);
                     }
@@ -550,20 +541,14 @@ impl Renderer {
             TagEnd::TableHead => {
                 self.in_table_head = false;
             }
-            TagEnd::TableRow => {}
             TagEnd::TableCell => {
                 let spans = std::mem::take(&mut self.table_cell_spans);
                 if let Some(ref mut table) = self.table_state {
                     if self.in_table_head {
                         table.header.push(spans);
                     } else {
-                        // Ensure current row exists
-                        if table.rows.is_empty()
-                            || self.table_cell_count == 0
-                        {
-                            if self.table_cell_count == 0 {
-                                table.rows.push(Vec::new());
-                            }
+                        if self.table_cell_count == 0 {
+                            table.rows.push(Vec::new());
                         }
                         if let Some(row) = table.rows.last_mut() {
                             row.push(spans);
@@ -583,10 +568,9 @@ impl Renderer {
                     bold: true,
                     ..Default::default()
                 };
-                let mut first_line_spans = vec![StyledSpan::new(
-                    format!("[^{}]: ", label),
-                    fn_label_style,
-                )];
+                let fn_number = self.footnotes.len() + 1;
+                let mut first_line_spans =
+                    vec![StyledSpan::new(format!("[{fn_number}] "), fn_label_style)];
                 first_line_spans.extend(spans);
                 fn_lines.push(StyledLine::new(first_line_spans));
                 self.footnotes.push((label, fn_lines));
@@ -611,7 +595,12 @@ impl Renderer {
                 },
             )]));
 
-            for (_label, fn_lines) in std::mem::take(&mut self.footnotes) {
+            for (i, (_label, fn_lines)) in
+                std::mem::take(&mut self.footnotes).into_iter().enumerate()
+            {
+                if i > 0 {
+                    self.lines.push(StyledLine::empty());
+                }
                 for line in fn_lines {
                     self.lines.push(line);
                 }
@@ -620,12 +609,7 @@ impl Renderer {
         }
 
         // Remove trailing empty lines (but keep at least one line)
-        while self.lines.len() > 1
-            && self
-                .lines
-                .last()
-                .map_or(false, |l| l.spans.is_empty())
-        {
+        while self.lines.len() > 1 && self.lines.last().is_some_and(|l| l.spans.is_empty()) {
             self.lines.pop();
         }
 
@@ -661,14 +645,22 @@ mod tests {
     fn test_simple_paragraph() {
         let lines = render("Hello world", 80);
         assert!(!lines.is_empty());
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("Hello world"));
     }
 
     #[test]
     fn test_heading() {
         let lines = render("# Title", 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("Title"));
         // H1 should have separator
         assert!(lines.iter().any(|l| l.plain_text().contains('═')));
@@ -677,7 +669,11 @@ mod tests {
     #[test]
     fn test_bold_italic() {
         let lines = render("**bold** and *italic*", 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("bold"));
         assert!(text.contains("italic"));
     }
@@ -685,14 +681,22 @@ mod tests {
     #[test]
     fn test_code_block() {
         let lines = render("```rust\nfn main() {}\n```", 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("fn main()"));
     }
 
     #[test]
     fn test_list() {
         let lines = render("- item 1\n- item 2", 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("item 1"));
         assert!(text.contains("item 2"));
     }
@@ -700,7 +704,11 @@ mod tests {
     #[test]
     fn test_blockquote() {
         let lines = render("> quoted text", 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("quoted text"));
         // Should have blockquote gutter
         assert!(lines.iter().any(|l| l.plain_text().contains('│')));
@@ -710,7 +718,11 @@ mod tests {
     fn test_table() {
         let md = "| A | B |\n|---|---|\n| 1 | 2 |";
         let lines = render(md, 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("A"));
         assert!(text.contains("1"));
         // Should have box drawing chars
@@ -721,5 +733,69 @@ mod tests {
     fn test_horizontal_rule() {
         let lines = render("---", 80);
         assert!(lines.iter().any(|l| l.plain_text().contains('─')));
+    }
+
+    #[test]
+    fn test_nested_blockquotes() {
+        let lines = render("> > nested", 80);
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("nested"));
+        // Should have two blockquote gutters
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.plain_text().matches('│').count() >= 2)
+        );
+    }
+
+    #[test]
+    fn test_ordered_list() {
+        let lines = render("1. first\n2. second", 80);
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("1."));
+        assert!(text.contains("2."));
+    }
+
+    #[test]
+    fn test_inline_code() {
+        let lines = render("use `code` here", 80);
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("`code`"));
+    }
+
+    #[test]
+    fn test_link_rendering() {
+        let lines = render("[text](http://example.com)", 80);
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("text"));
+        assert!(text.contains("example.com"));
+    }
+
+    #[test]
+    fn test_narrow_width() {
+        let lines = render("# Hello World\n\nSome text here", 20);
+        assert!(!lines.is_empty());
+    }
+
+    #[test]
+    fn test_empty_input() {
+        let lines = render("", 80);
+        assert!(!lines.is_empty());
     }
 }

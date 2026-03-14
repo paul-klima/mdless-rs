@@ -1,3 +1,4 @@
+#![allow(missing_docs)]
 mod cli;
 mod help;
 mod highlight;
@@ -9,7 +10,7 @@ mod style;
 mod table;
 mod wrap;
 
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 
 use anyhow::{Context, Result};
 use crossterm::terminal;
@@ -18,10 +19,10 @@ fn main() -> Result<()> {
     let args = cli::parse();
     let no_color = std::env::var("NO_COLOR").is_ok();
 
-    let (content, filename) = if let Some(ref path) = args.file {
+    let (content, filename) = if let Some(path) = args.file {
         let content =
-            std::fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
-        (content, Some(path.clone()))
+            std::fs::read_to_string(&path).with_context(|| format!("Failed to read {path}"))?;
+        (content, Some(path))
     } else if !io::stdin().is_terminal() {
         let mut content = String::new();
         io::stdin()
@@ -29,33 +30,26 @@ fn main() -> Result<()> {
             .context("Failed to read stdin")?;
         (content, None)
     } else {
-        eprintln!("Usage: mdless <file.md>");
-        eprintln!("       cat file.md | mdless");
+        let _ = writeln!(std::io::stderr(), "Usage: mdless <file.md>");
+        let _ = writeln!(std::io::stderr(), "       cat file.md | mdless");
         std::process::exit(1);
     };
 
     // If stdout is not a terminal (piped output), just render and print
     if !io::stdout().is_terminal() {
-        let (w, _) = (80, 24);
+        let w = std::env::var("COLUMNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(80);
         let lines = parser::render(&content, w);
+        let mut stdout = io::stdout();
         for line in &lines {
             for span in &line.spans {
-                if no_color {
-                    print!("{}", span.text);
-                } else {
-                    print!("{}", span.to_styled_content(no_color));
-                }
+                write!(stdout, "{}", span.to_styled_content(no_color))?;
             }
-            println!();
+            writeln!(stdout)?;
         }
         return Ok(());
-    }
-
-    // For piped stdin, reopen /dev/tty for keyboard input
-    if args.file.is_none() {
-        // stdin was piped — crossterm will need the real terminal.
-        // On Linux, crossterm reads from /dev/tty when stdin isn't a terminal,
-        // as long as we've already consumed stdin above.
     }
 
     let (width, height) = terminal::size().context("Failed to get terminal size")?;

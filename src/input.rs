@@ -30,31 +30,31 @@ pub enum InputMode {
     Search,
 }
 
-pub fn map_event(event: Event, mode: InputMode) -> Action {
+pub const fn map_event(event: &Event, mode: InputMode) -> Action {
     match mode {
         InputMode::Normal => map_normal(event),
         InputMode::Search => map_search(event),
     }
 }
 
-fn map_normal(event: Event) -> Action {
-    match event {
+const fn map_normal(event: &Event) -> Action {
+    match *event {
         Event::Key(KeyEvent {
             code, modifiers, ..
         }) => match (code, modifiers) {
-            (KeyCode::Char('q'), KeyModifiers::NONE) => Action::Quit,
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::Quit,
-            (KeyCode::Char('j'), KeyModifiers::NONE)
-            | (KeyCode::Down, _)
-            | (KeyCode::Enter, KeyModifiers::NONE) => Action::ScrollDown(1),
+            (KeyCode::Char('q'), KeyModifiers::NONE)
+            | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::Quit,
+            (KeyCode::Char('j') | KeyCode::Enter, KeyModifiers::NONE) | (KeyCode::Down, _) => {
+                Action::ScrollDown(1)
+            }
             (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => Action::ScrollUp(1),
-            (KeyCode::Char('d'), KeyModifiers::NONE)
-            | (KeyCode::Char('d'), KeyModifiers::CONTROL) => Action::HalfPageDown,
-            (KeyCode::Char('u'), KeyModifiers::NONE)
-            | (KeyCode::Char('u'), KeyModifiers::CONTROL) => Action::HalfPageUp,
-            (KeyCode::Char('f'), KeyModifiers::NONE)
-            | (KeyCode::Char(' '), KeyModifiers::NONE)
-            | (KeyCode::PageDown, _) => Action::PageDown,
+            (KeyCode::Char('d'), KeyModifiers::NONE | KeyModifiers::CONTROL) => {
+                Action::HalfPageDown
+            }
+            (KeyCode::Char('u'), KeyModifiers::NONE | KeyModifiers::CONTROL) => Action::HalfPageUp,
+            (KeyCode::Char('f' | ' '), KeyModifiers::NONE) | (KeyCode::PageDown, _) => {
+                Action::PageDown
+            }
             (KeyCode::Char('b'), KeyModifiers::NONE) | (KeyCode::PageUp, _) => Action::PageUp,
             (KeyCode::Char('g'), KeyModifiers::NONE) | (KeyCode::Home, _) => Action::GoTop,
             (KeyCode::Char('G'), KeyModifiers::SHIFT) | (KeyCode::End, _) => Action::GoBottom,
@@ -69,15 +69,14 @@ fn map_normal(event: Event) -> Action {
     }
 }
 
-fn map_search(event: Event) -> Action {
-    match event {
+const fn map_search(event: &Event) -> Action {
+    match *event {
         Event::Key(KeyEvent {
             code, modifiers, ..
         }) => match (code, modifiers) {
             (KeyCode::Enter, _) => Action::SearchConfirm,
-            (KeyCode::Esc, _) => Action::SearchCancel,
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::SearchCancel,
             (KeyCode::Backspace, _) => Action::SearchBackspace,
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::SearchCancel,
             (KeyCode::Char(c), _) => Action::SearchInput(c),
             _ => Action::None,
         },
@@ -111,33 +110,90 @@ mod tests {
 
     #[test]
     fn test_normal_quit() {
-        assert_eq!(map_event(key(KeyCode::Char('q')), InputMode::Normal), Action::Quit);
+        assert_eq!(
+            map_event(&key(KeyCode::Char('q')), InputMode::Normal),
+            Action::Quit
+        );
     }
 
     #[test]
     fn test_normal_scroll() {
-        assert_eq!(map_event(key(KeyCode::Char('j')), InputMode::Normal), Action::ScrollDown(1));
-        assert_eq!(map_event(key(KeyCode::Char('k')), InputMode::Normal), Action::ScrollUp(1));
+        assert_eq!(
+            map_event(&key(KeyCode::Char('j')), InputMode::Normal),
+            Action::ScrollDown(1)
+        );
+        assert_eq!(
+            map_event(&key(KeyCode::Char('k')), InputMode::Normal),
+            Action::ScrollUp(1)
+        );
     }
 
     #[test]
     fn test_normal_search() {
-        assert_eq!(map_event(key(KeyCode::Char('/')), InputMode::Normal), Action::StartSearch);
+        assert_eq!(
+            map_event(&key(KeyCode::Char('/')), InputMode::Normal),
+            Action::StartSearch
+        );
     }
 
     #[test]
     fn test_normal_go_bottom() {
-        assert_eq!(map_event(key_shift(KeyCode::Char('G')), InputMode::Normal), Action::GoBottom);
+        assert_eq!(
+            map_event(&key_shift(KeyCode::Char('G')), InputMode::Normal),
+            Action::GoBottom
+        );
     }
 
     #[test]
     fn test_search_input() {
-        assert_eq!(map_event(key(KeyCode::Char('a')), InputMode::Search), Action::SearchInput('a'));
+        assert_eq!(
+            map_event(&key(KeyCode::Char('a')), InputMode::Search),
+            Action::SearchInput('a')
+        );
     }
 
     #[test]
     fn test_search_confirm_cancel() {
-        assert_eq!(map_event(key(KeyCode::Enter), InputMode::Search), Action::SearchConfirm);
-        assert_eq!(map_event(key(KeyCode::Esc), InputMode::Search), Action::SearchCancel);
+        assert_eq!(
+            map_event(&key(KeyCode::Enter), InputMode::Search),
+            Action::SearchConfirm
+        );
+        assert_eq!(
+            map_event(&key(KeyCode::Esc), InputMode::Search),
+            Action::SearchCancel
+        );
+    }
+
+    fn key_ctrl(code: KeyCode) -> Event {
+        Event::Key(KeyEvent {
+            code,
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::NONE,
+        })
+    }
+
+    #[test]
+    fn test_ctrl_c_quits_normal() {
+        assert_eq!(
+            map_event(&key_ctrl(KeyCode::Char('c')), InputMode::Normal),
+            Action::Quit
+        );
+    }
+
+    #[test]
+    fn test_space_page_down() {
+        assert_eq!(
+            map_event(&key(KeyCode::Char(' ')), InputMode::Normal),
+            Action::PageDown
+        );
+    }
+
+    #[test]
+    fn test_resize_event() {
+        assert_eq!(
+            map_event(&Event::Resize(120, 40), InputMode::Normal),
+            Action::Resize(120, 40)
+        );
     }
 }

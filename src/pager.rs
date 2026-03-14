@@ -1,9 +1,7 @@
 use std::io::{self, Write};
 
 use crossterm::{
-    cursor,
-    event,
-    execute, queue,
+    cursor, event, execute, queue,
     style::Print,
     terminal::{self, ClearType},
 };
@@ -58,31 +56,36 @@ impl Pager {
     pub fn run(&mut self) -> anyhow::Result<()> {
         let mut stdout = io::stdout();
 
+        // Install panic hook to restore terminal state on panic
+        let original_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, cursor::Show, terminal::LeaveAlternateScreen);
+            let _ = terminal::disable_raw_mode();
+            original_hook(info);
+        }));
+
         terminal::enable_raw_mode()?;
-        execute!(
-            stdout,
-            terminal::EnterAlternateScreen,
-            cursor::Hide
-        )?;
+        execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)?;
 
         let result = self.event_loop(&mut stdout);
 
-        execute!(
-            stdout,
-            cursor::Show,
-            terminal::LeaveAlternateScreen
-        )?;
+        execute!(stdout, cursor::Show, terminal::LeaveAlternateScreen)?;
         terminal::disable_raw_mode()?;
+
+        // Remove custom panic hook; Rust re-installs the default one.
+        let _ = std::panic::take_hook();
 
         result
     }
 
+    #[allow(clippy::integer_division)]
     fn event_loop(&mut self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
         self.draw(stdout)?;
 
         loop {
             let event = event::read()?;
-            let action = input::map_event(event, self.input_mode);
+            let action = input::map_event(&event, self.input_mode);
 
             match action {
                 Action::Quit => {
@@ -173,7 +176,7 @@ impl Pager {
         Ok(())
     }
 
-    fn max_scroll(&self) -> usize {
+    const fn max_scroll(&self) -> usize {
         self.document
             .lines
             .len()
@@ -184,16 +187,22 @@ impl Pager {
         self.scroll_offset = (self.scroll_offset + n).min(self.max_scroll());
     }
 
-    fn scroll_up(&mut self, n: usize) {
+    const fn scroll_up(&mut self, n: usize) {
         self.scroll_offset = self.scroll_offset.saturating_sub(n);
     }
 
+    #[allow(clippy::integer_division)]
     fn scroll_to_line(&mut self, line_idx: usize) {
         // Center the match in the viewport
         let half = self.viewport_height / 2;
         self.scroll_offset = line_idx.saturating_sub(half).min(self.max_scroll());
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     fn resize(&mut self, width: usize, height: usize) {
         let old_total = self.document.lines.len().max(1);
         let proportion = self.scroll_offset as f64 / old_total as f64;
@@ -207,8 +216,7 @@ impl Pager {
 
         // Restore proportional scroll position
         let new_total = self.document.lines.len().max(1);
-        self.scroll_offset =
-            ((proportion * new_total as f64) as usize).min(self.max_scroll());
+        self.scroll_offset = ((proportion * new_total as f64) as usize).min(self.max_scroll());
 
         // Re-run search
         if let Some(ref state) = self.search_state {
@@ -235,6 +243,7 @@ impl Pager {
         Ok(())
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn draw_viewport(&self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
         let start = self.scroll_offset;
         let end = (start + self.viewport_height).min(self.document.lines.len());
@@ -318,6 +327,7 @@ impl Pager {
         Ok(())
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn draw_help(&self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
         let help_lines = help::help_lines();
         let end = help_lines.len().min(self.viewport_height);
@@ -332,6 +342,7 @@ impl Pager {
         Ok(())
     }
 
+    #[allow(clippy::cast_possible_truncation, clippy::integer_division)]
     fn draw_status_bar(&self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
         let row = self.viewport_height as u16;
         queue!(stdout, cursor::MoveTo(0, row))?;
@@ -357,21 +368,19 @@ impl Pager {
                 ((self.scroll_offset + self.viewport_height).min(total) * 100) / total
             };
 
-            let search_info = if let Some(ref state) = self.search_state {
-                if let Some(n) = state.current_match_number() {
-                    format!("  /{} [{}/{}]", state.query, n, state.match_count())
-                } else {
-                    format!("  /{} [0/0]", state.query)
-                }
-            } else {
-                String::new()
-            };
+            let search_info = self
+                .search_state
+                .as_ref()
+                .map_or_else(String::new, |state| {
+                    state.current_match_number().map_or_else(
+                        || format!("  /{} [0/0]", state.query),
+                        |n| format!("  /{} [{}/{}]", state.query, n, state.match_count()),
+                    )
+                });
 
-            let left = format!(" {}", filename);
-            let right = format!("{}/{} ({}%){} ", current, total, pct, search_info);
-            let mid_len = self
-                .viewport_width
-                .saturating_sub(left.len() + right.len());
+            let left = format!(" {filename}");
+            let right = format!("{current}/{total} ({pct}%){search_info} ");
+            let mid_len = self.viewport_width.saturating_sub(left.len() + right.len());
             let status = format!("{}{}{}", left, " ".repeat(mid_len), right);
             let span = StyledSpan::new(status, status_style);
             queue!(stdout, Print(span.to_styled_content(self.no_color)))?;

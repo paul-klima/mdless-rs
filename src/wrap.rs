@@ -1,7 +1,7 @@
 use crate::style::{StyledLine, StyledSpan};
 use unicode_width::UnicodeWidthChar;
 
-/// Word-wrap styled spans to fit within max_width columns.
+/// Word-wrap styled spans to fit within `max_width` columns.
 /// `indent` is the number of columns reserved at the start of continuation lines.
 /// `first_indent` is the indent for the first line (usually same as indent for paragraphs).
 pub fn word_wrap(
@@ -18,7 +18,7 @@ pub fn word_wrap(
     let mut result: Vec<Vec<StyledSpan>> = Vec::new();
     let mut current_line: Vec<StyledSpan> = Vec::new();
     let mut current_width: usize = first_indent;
-    let mut line_max = max_width;
+
     for span in spans {
         let style = span.style;
         let text = &span.text;
@@ -36,57 +36,50 @@ pub fn word_wrap(
             if ch == ' ' {
                 // Space is a potential break point. Flush pending word first.
                 if !pending.is_empty() {
-                    if current_width + pending_width > line_max && !current_line.is_empty() {
+                    if current_width + pending_width > max_width && !current_line.is_empty() {
                         // Wrap before this word
                         result.push(std::mem::take(&mut current_line));
                         current_width = cont_indent;
-                        line_max = max_width;
                     }
                     current_line.push(StyledSpan::new(std::mem::take(&mut pending), style));
                     current_width += pending_width;
                     pending_width = 0;
                 }
                 // Add space
-                if current_width + 1 <= line_max {
+                if current_width < max_width {
                     current_line.push(StyledSpan::new(" ", style));
                     current_width += 1;
                 } else if !current_line.is_empty() {
                     // Wrap at this space (don't include the space on new line)
                     result.push(std::mem::take(&mut current_line));
                     current_width = cont_indent;
-                    line_max = max_width;
                 }
             } else if ch == '\n' {
                 // Hard line break
                 if !pending.is_empty() {
                     current_line.push(StyledSpan::new(std::mem::take(&mut pending), style));
-                    current_width += pending_width;
                     pending_width = 0;
                 }
                 result.push(std::mem::take(&mut current_line));
                 current_width = cont_indent;
-                line_max = max_width;
             } else {
                 // Regular character
-                if current_width + pending_width + ch_width > line_max {
+                if current_width + pending_width + ch_width > max_width {
                     if pending.is_empty() && !current_line.is_empty() {
                         // Wrap before this character (word boundary wasn't found)
                         result.push(std::mem::take(&mut current_line));
 
                         current_width = cont_indent;
-                        line_max = max_width;
-                    } else if current_width + pending_width + ch_width > line_max
+                    } else if current_width + pending_width + ch_width > max_width
                         && current_line.is_empty()
                         && !pending.is_empty()
                     {
                         // Force break mid-word: word is wider than the entire line
                         current_line.push(StyledSpan::new(std::mem::take(&mut pending), style));
-                        current_width += pending_width;
                         pending_width = 0;
                         result.push(std::mem::take(&mut current_line));
 
                         current_width = cont_indent;
-                        line_max = max_width;
                     }
                 }
                 pending.push(ch);
@@ -96,10 +89,9 @@ pub fn word_wrap(
 
         // Flush any remaining pending text
         if !pending.is_empty() {
-            if current_width + pending_width > line_max && !current_line.is_empty() {
+            if current_width + pending_width > max_width && !current_line.is_empty() {
                 result.push(std::mem::take(&mut current_line));
                 current_width = cont_indent;
-                line_max = max_width;
             }
             current_line.push(StyledSpan::new(pending, style));
             current_width += pending_width;
@@ -154,5 +146,45 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].plain_text(), "line1");
         assert_eq!(lines[1].plain_text(), "line2");
+    }
+
+    #[test]
+    fn test_long_word_forced_break() {
+        let spans = vec![StyledSpan::plain("abcdefghij")];
+        let lines = word_wrap(&spans, 5, 0, 0);
+        assert!(lines.len() >= 2);
+    }
+
+    #[test]
+    fn test_unicode_wide_chars() {
+        // Each Chinese character has width 2, so "你好世界测试" = 6 chars * 2 = 12 columns
+        let spans = vec![StyledSpan::plain("你好世界测试")];
+        let lines = word_wrap(&spans, 8, 0, 0);
+        assert!(lines.len() > 1);
+    }
+
+    #[test]
+    fn test_multiple_spans_wrap() {
+        use crate::style::SpanStyle;
+        let spans = vec![
+            StyledSpan::plain("hello "),
+            StyledSpan::new(
+                "world foo",
+                SpanStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let lines = word_wrap(&spans, 12, 0, 0);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].plain_text().contains("foo"));
+    }
+
+    #[test]
+    fn test_degenerate_width() {
+        let spans = vec![StyledSpan::plain("hello world")];
+        let lines = word_wrap(&spans, 1, 0, 0);
+        assert!(!lines.is_empty());
     }
 }
