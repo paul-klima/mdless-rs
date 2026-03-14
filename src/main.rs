@@ -15,17 +15,34 @@ use std::io::{self, IsTerminal, Read, Write};
 use anyhow::{Context, Result};
 use crossterm::terminal;
 
+/// Maximum input size: 100 MiB. Prevents OOM from huge files or infinite streams.
+const MAX_INPUT_BYTES: u64 = 100 * 1024 * 1024;
+
 fn main() -> Result<()> {
     let args = cli::parse();
     let no_color = std::env::var("NO_COLOR").is_ok();
 
     let (content, filename) = if let Some(path) = args.file {
-        let content =
-            std::fs::read_to_string(&path).with_context(|| format!("Failed to read {path}"))?;
+        let metadata =
+            std::fs::metadata(&path).with_context(|| format!("Failed to stat {path}"))?;
+        if metadata.is_file() && metadata.len() > MAX_INPUT_BYTES {
+            anyhow::bail!(
+                "File too large: {} bytes (max {} bytes)",
+                metadata.len(),
+                MAX_INPUT_BYTES
+            );
+        }
+        let file = std::fs::File::open(&path)
+            .with_context(|| format!("Failed to open {path}"))?;
+        let mut content = String::new();
+        file.take(MAX_INPUT_BYTES)
+            .read_to_string(&mut content)
+            .with_context(|| format!("Failed to read {path}"))?;
         (content, Some(path))
     } else if !io::stdin().is_terminal() {
         let mut content = String::new();
         io::stdin()
+            .take(MAX_INPUT_BYTES)
             .read_to_string(&mut content)
             .context("Failed to read stdin")?;
         (content, None)

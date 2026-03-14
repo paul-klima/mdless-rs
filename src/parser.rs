@@ -208,8 +208,9 @@ impl Renderer {
         match event {
             Event::Start(tag) => self.start_tag(tag),
             Event::End(tag) => self.end_tag(tag),
-            Event::Text(text) => self.push_text(&text),
+            Event::Text(text) => self.push_text(&sanitize_control_chars(&text)),
             Event::Code(code) => {
+                let code = sanitize_control_chars(&code);
                 let style = SpanStyle {
                     fg: Some(Color::Yellow),
                     ..Default::default()
@@ -246,6 +247,7 @@ impl Renderer {
                 self.task_list_marker = Some(checked);
             }
             Event::FootnoteReference(label) => {
+                let label = sanitize_control_chars(&label);
                 self.current_spans.push(StyledSpan::new(
                     format!("[^{label}]"),
                     SpanStyle {
@@ -364,7 +366,7 @@ impl Renderer {
                     underline: true,
                     ..Default::default()
                 });
-                self.link_url = Some(dest_url.to_string());
+                self.link_url = Some(sanitize_control_chars(&dest_url));
             }
             Tag::Image { dest_url, .. } => {
                 self.current_spans.push(StyledSpan::new(
@@ -374,7 +376,7 @@ impl Renderer {
                         ..Default::default()
                     },
                 ));
-                self.link_url = Some(dest_url.to_string());
+                self.link_url = Some(sanitize_control_chars(&dest_url));
             }
             Tag::Table(alignments) => {
                 self.flush_line();
@@ -394,7 +396,7 @@ impl Renderer {
             }
             Tag::FootnoteDefinition(label) => {
                 self.in_footnote = true;
-                self.footnote_label = label.to_string();
+                self.footnote_label = sanitize_control_chars(&label);
                 self.footnote_spans.clear();
             }
             _ => {}
@@ -621,6 +623,18 @@ impl Renderer {
     }
 }
 
+/// Strip terminal-unsafe control characters from text.
+/// Preserves TAB (0x09), LF (0x0A), CR (0x0D). Removes ESC, BEL, and all
+/// other C0/C1 control codes that could be used for terminal escape injection.
+fn sanitize_control_chars(text: &str) -> String {
+    if text.bytes().all(|b| b >= 0x20 || b == b'\t' || b == b'\n' || b == b'\r') {
+        return text.to_owned();
+    }
+    text.chars()
+        .filter(|&c| !c.is_control() || c == '\t' || c == '\n' || c == '\r')
+        .collect()
+}
+
 fn heading_style(level: HeadingLevel) -> SpanStyle {
     let (fg, bold) = match level {
         HeadingLevel::H1 => (Color::Magenta, true),
@@ -797,5 +811,50 @@ mod tests {
     fn test_empty_input() {
         let lines = render("", 80);
         assert!(!lines.is_empty());
+    }
+
+    #[test]
+    fn test_sanitize_strips_esc() {
+        assert_eq!(sanitize_control_chars("hello\x1b]0;PWN\x07world"), "hello]0;PWNworld");
+    }
+
+    #[test]
+    fn test_sanitize_preserves_whitespace() {
+        assert_eq!(sanitize_control_chars("a\tb\nc\rd"), "a\tb\nc\rd");
+    }
+
+    #[test]
+    fn test_sanitize_fast_path() {
+        let clean = "normal text";
+        // Fast path: no allocation needed
+        assert_eq!(sanitize_control_chars(clean), clean);
+    }
+
+    #[test]
+    fn test_escape_injection_in_text() {
+        let md = "before\x1b]0;PWNED\x07after";
+        let lines = render(md, 80);
+        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+        assert!(text.contains("]0;PWNED"));
+    }
+
+    #[test]
+    fn test_escape_injection_in_code_block() {
+        let md = "```\n\x1b]0;PWNED\x07\n```";
+        let lines = render(md, 80);
+        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+    }
+
+    #[test]
+    fn test_escape_injection_in_link_url() {
+        let md = "[click](http://example.com\x1b]0;PWNED\x07)";
+        let lines = render(md, 80);
+        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
     }
 }
