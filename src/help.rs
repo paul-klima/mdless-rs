@@ -68,3 +68,34 @@ pub fn help_lines() -> Vec<StyledLine> {
 
     lines
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_help_non_empty() {
+        let lines = help_lines();
+        assert!(!lines.is_empty());
+    }
+
+    #[test]
+    fn test_help_contains_sections() {
+        let lines = help_lines();
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Navigation"));
+        assert!(text.contains("Search"));
+        assert!(text.contains("Quit") || text.contains("quit"));
+    }
+
+    #[test]
+    fn test_help_title() {
+        let lines = help_lines();
+        let first = lines[0].plain_text();
+        assert!(first.contains("mdless"));
+    }
+}

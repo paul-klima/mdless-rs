@@ -10,3 +10,27 @@ pub struct Args {
 pub fn parse() -> Args {
     Args::parse()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn test_no_args() {
+        let args = Args::try_parse_from(["mdless"]).unwrap();
+        assert!(args.file.is_none());
+    }
+
+    #[test]
+    fn test_with_file() {
+        let args = Args::try_parse_from(["mdless", "test.md"]).unwrap();
+        assert_eq!(args.file, Some("test.md".to_string()));
+    }
+
+    #[test]
+    fn test_version_flag() {
+        let result = Args::try_parse_from(["mdless", "--version"]);
+        assert!(result.is_err()); // --version causes early exit/error
+    }
+}
