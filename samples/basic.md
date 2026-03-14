@@ -10,7 +10,7 @@ Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu 
 
 ### Links and Images
 
-Here is a [link to Rust](https://www.rust-lang.org) and another to [mdless on GitHub](https://github.com/example/mdless).
+Here is a [link to Rust](https://www.rust-lang.org) and another to [mdless-rs on GitHub](https://github.com/axtesys-GmbH/mdless-rs).
 
 ![Rust logo](https://www.rust-lang.org/logos/rust-logo-256x256.png)
 

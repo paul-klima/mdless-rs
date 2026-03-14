@@ -1,14 +1,14 @@
 .PHONY: build test clean lint fmt
 
-IMAGE := mdless-builder
+IMAGE := mdless-rs-builder
 
 build:
 	docker build -t $(IMAGE) .
-	docker create --name mdless-extract $(IMAGE) 2>/dev/null || true
+	docker create --name mdless-rs-extract $(IMAGE) 2>/dev/null || true
 	mkdir -p dist
-	docker cp mdless-extract:/usr/local/bin/mdless ./dist/mdless
-	docker rm mdless-extract
-	chmod +x ./dist/mdless
+	docker cp mdless-rs-extract:/usr/local/bin/mdless-rs ./dist/mdless-rs
+	docker rm mdless-rs-extract
+	chmod +x ./dist/mdless-rs
 
 test:
 	docker build --target builder -t $(IMAGE)-test .

@@ -1,6 +1,6 @@
 # The Kitchen Sink
 
-Everything in one file to stress-test `mdless`.
+Everything in one file to stress-test `mdless-rs`.
 
 ## Inline Formatting Combos
 

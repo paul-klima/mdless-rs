@@ -47,8 +47,8 @@ fn main() -> Result<()> {
             .context("Failed to read stdin")?;
         (content, None)
     } else {
-        let _ = writeln!(std::io::stderr(), "Usage: mdless <file.md>");
-        let _ = writeln!(std::io::stderr(), "       cat file.md | mdless");
+        let _ = writeln!(std::io::stderr(), "Usage: mdless-rs <file.md>");
+        let _ = writeln!(std::io::stderr(), "       cat file.md | mdless-rs");
         std::process::exit(1);
     };
 

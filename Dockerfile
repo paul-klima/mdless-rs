@@ -10,5 +10,5 @@ COPY src/ src/
 RUN touch src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim
-COPY --from=builder /app/target/release/mdless /usr/local/bin/mdless
-ENTRYPOINT ["mdless"]
+COPY --from=builder /app/target/release/mdless-rs /usr/local/bin/mdless-rs
+ENTRYPOINT ["mdless-rs"]

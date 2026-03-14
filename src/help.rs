@@ -17,7 +17,7 @@ pub fn help_lines() -> Vec<StyledLine> {
     let mut lines = Vec::new();
 
     lines.push(StyledLine::new(vec![StyledSpan::new(
-        "  mdless — Help",
+        "  mdless-rs — Help",
         title_style,
     )]));
     lines.push(StyledLine::empty());
@@ -96,6 +96,6 @@ mod tests {
     fn test_help_title() {
         let lines = help_lines();
         let first = lines[0].plain_text();
-        assert!(first.contains("mdless"));
+        assert!(first.contains("mdless-rs"));
     }
 }

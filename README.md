@@ -1,6 +1,10 @@
-# mdless
+# mdless-rs
 
-A terminal markdown pager with syntax highlighting.
+A terminal markdown pager with syntax highlighting, written in Rust.
+
+## AI Disclosure
+
+> This project was built entirely with AI assistance. All code, documentation, tests, security audits, and code reviews were generated using AI tools. Human oversight was applied throughout.
 
 ## Features
 
@@ -16,11 +20,14 @@ A terminal markdown pager with syntax highlighting.
 
 ## Installation
 
+Build from source:
+
 ```sh
 cargo build --release
+cp target/release/mdless-rs /usr/local/bin/
 ```
 
-Or using Docker (outputs to `dist/mdless`):
+Or using Docker (outputs to `dist/mdless-rs`):
 
 ```sh
 make build
@@ -29,8 +36,8 @@ make build
 ## Usage
 
 ```sh
-mdless <file.md>
-cat file.md | mdless
+mdless-rs <file.md>
+cat file.md | mdless-rs
 ```
 
 ## Key Bindings
@@ -57,6 +64,10 @@ cat file.md | mdless
 - `NO_COLOR` - When set, disables all color output.
 - `COLUMNS` - Used as terminal width when output is piped.
 
+## Security
+
+See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for a full security audit report.
+
 ## License
 
-MIT
+MIT - see [LICENSE](LICENSE).

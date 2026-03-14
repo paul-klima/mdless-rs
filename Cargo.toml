@@ -1,9 +1,13 @@
 [package]
-name = "mdless"
-version = "0.1.0"
+name = "mdless-rs"
+version = "1.0.0"
 edition = "2024"
 description = "A terminal markdown pager with syntax highlighting"
 license = "MIT"
+authors = ["Paul Klima"]
+repository = "https://github.com/axtesys-GmbH/mdless-rs"
+keywords = ["markdown", "pager", "terminal", "syntax-highlighting", "cli"]
+categories = ["command-line-utilities", "text-processing"]
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -52,9 +56,6 @@ implicit_clone           = "warn"
 inefficient_to_string    = "warn"
 manual_let_else          = "warn"
 semicolon_if_nothing_returned = "warn"
-
-# Cargo metadata (not publishing to crates.io)
-cargo_common_metadata    = "allow"
 
 # Reasonable relaxations (noisy, low value)
 module_name_repetitions  = "allow"

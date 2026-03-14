@@ -105,4 +105,4 @@ ORDER BY avg_salary DESC;
 
 ## Inline Code
 
-Use `cargo build --release` to compile. The config lives in `~/.config/mdless/config.toml`. Return type is `Result<Vec<String>, anyhow::Error>`.
+Use `cargo build --release` to compile. The config lives in `~/.config/mdless-rs/config.toml`. Return type is `Result<Vec<String>, anyhow::Error>`.
