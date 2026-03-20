@@ -8,6 +8,7 @@ use crossterm::{
 
 use crate::help;
 use crate::input::{self, Action, InputMode};
+use crate::renderer::DiagramRenderer;
 use crate::search::SearchState;
 use crate::style::{Document, DocumentLine, SpanStyle, StyledLine, StyledSpan};
 
@@ -23,6 +24,7 @@ pub struct Pager {
     search_state: Option<SearchState>,
     search_input: String,
     show_help: bool,
+    renderer: Box<dyn DiagramRenderer>,
 }
 
 impl Pager {
@@ -32,11 +34,11 @@ impl Pager {
         no_color: bool,
         width: u16,
         height: u16,
+        renderer: Box<dyn DiagramRenderer>,
     ) -> Self {
         let viewport_width = width as usize;
         let viewport_height = (height as usize).saturating_sub(1); // Reserve status bar
-        let doc_lines =
-            crate::parser::render(&markdown, viewport_width, &crate::renderer::NoopRenderer);
+        let doc_lines = crate::parser::render(&markdown, viewport_width, renderer.as_ref());
         let document = Document::from_document_lines(doc_lines);
 
         Self {
@@ -51,6 +53,7 @@ impl Pager {
             search_state: None,
             search_input: String::new(),
             show_help: false,
+            renderer,
         }
     }
 
@@ -212,11 +215,8 @@ impl Pager {
         self.viewport_height = height.saturating_sub(1);
 
         // Re-render
-        let doc_lines = crate::parser::render(
-            &self.markdown,
-            self.viewport_width,
-            &crate::renderer::NoopRenderer,
-        );
+        let doc_lines =
+            crate::parser::render(&self.markdown, self.viewport_width, self.renderer.as_ref());
         self.document = Document::from_document_lines(doc_lines);
 
         // Restore proportional scroll position
@@ -255,8 +255,18 @@ impl Pager {
 
         for (row, line_idx) in (start..end).enumerate() {
             queue!(stdout, cursor::MoveTo(0, row as u16))?;
-            if let DocumentLine::Text(line) = &self.document.doc_lines[line_idx] {
-                self.draw_line(stdout, line, line_idx)?;
+            match &self.document.doc_lines[line_idx] {
+                DocumentLine::Text(line) => {
+                    self.draw_line(stdout, line, line_idx)?;
+                }
+                DocumentLine::Image(block) => {
+                    // Emit raw escape sequence bytes for the image
+                    stdout.write_all(&block.raw_bytes)?;
+                }
+                DocumentLine::ImageContinuation => {
+                    // Continuation rows are handled by the terminal protocol;
+                    // nothing to render — the image occupies this space.
+                }
             }
         }
 

@@ -80,6 +80,7 @@ fn main() -> Result<()> {
     }
 
     let (width, height) = terminal::size().context("Failed to get terminal size")?;
-    let mut pager = pager::Pager::new(content, filename, no_color, width, height);
+    let renderer = Box::new(renderer::NoopRenderer);
+    let mut pager = pager::Pager::new(content, filename, no_color, width, height, renderer);
     pager.run()
 }
