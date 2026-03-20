@@ -1,41 +1,29 @@
 .PHONY: build build-no-mermaid test clean lint fmt
 
-IMAGE := mdless-rs-builder
-
 # build (all features): fmt → lint → test → build
 build: test
-	docker build --build-arg BUILD_FEATURES="--features mermaid" -t $(IMAGE) .
-	docker create --name mdless-rs-extract $(IMAGE) 2>/dev/null || true
+	cargo build --release --features mermaid
 	mkdir -p dist
-	docker cp mdless-rs-extract:/usr/local/bin/mdless-rs ./dist/mdless-rs
-	docker rm mdless-rs-extract
-	chmod +x ./dist/mdless-rs
+	cp target/release/mdless-rs ./dist/mdless-rs
 
 # build without mermaid: fmt → lint → test → build
 build-no-mermaid: test
-	docker build -t $(IMAGE) .
-	docker create --name mdless-rs-extract $(IMAGE) 2>/dev/null || true
+	cargo build --release
 	mkdir -p dist
-	docker cp mdless-rs-extract:/usr/local/bin/mdless-rs ./dist/mdless-rs
-	docker rm mdless-rs-extract
-	chmod +x ./dist/mdless-rs
+	cp target/release/mdless-rs ./dist/mdless-rs
 
 # test (all features) depends on lint
 test: lint
-	docker build --target builder -t $(IMAGE) .
-	docker run --rm $(IMAGE) cargo test --features mermaid
+	cargo test --features mermaid
 
 # lint depends on fmt
 lint: fmt
-	docker build --target builder -t $(IMAGE) .
-	docker run --rm $(IMAGE) cargo clippy --features mermaid -- -D warnings
+	cargo clippy --features mermaid -- -D warnings
 
-# fmt runs in Docker (feature-agnostic)
+# fmt runs first (feature-agnostic)
 fmt:
-	docker build --target builder -t $(IMAGE) .
-	docker run --rm $(IMAGE) cargo fmt -- --check
+	cargo fmt -- --check
 
-# clean all artifacts and Docker images
+# clean all artifacts
 clean:
 	rm -rf ./dist ./target
-	-docker rmi $(IMAGE) 2>/dev/null
