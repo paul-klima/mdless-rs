@@ -83,6 +83,44 @@ fn starts_with_arrow(trimmed: &str) -> bool {
     strip_arrow_prefix(trimmed).is_some()
 }
 
+/// Parse arrow-flow source into a list of steps.
+///
+/// Returns `Some(steps)` where the first element is the title and the rest
+/// are step labels. Returns `None` if there are fewer than 2 arrow steps.
+#[allow(dead_code)]
+pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = source.lines().collect();
+
+    // Find title (first non-empty line)
+    let title_idx = lines.iter().position(|l| !l.trim().is_empty())?;
+    let title = lines[title_idx].trim().to_owned();
+
+    let mut steps = vec![title];
+
+    for line in &lines[title_idx + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(text) = strip_arrow_prefix(trimmed) {
+            steps.push(text.to_owned());
+        } else {
+            // Merge into previous step
+            if let Some(last) = steps.last_mut() {
+                last.push(' ');
+                last.push_str(trimmed);
+            }
+        }
+    }
+
+    // Need title + at least 2 steps
+    if steps.len() < 3 {
+        return None;
+    }
+
+    Some(steps)
+}
+
 /// Check whether `source` looks like an arrow-style flow diagram.
 ///
 /// Returns `true` if the text has a title line followed by at least 3 lines
@@ -258,5 +296,61 @@ mod tests {
     fn test_is_arrow_flow_shell_redirects() {
         let source = "echo hello >> file.txt\necho world >> file.txt\ncat file.txt >> output.txt";
         assert!(!is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_parse_arrow_flow_simple() {
+        let source = "Title\n-> step1\n-> step2\n-> step3";
+        let flow = parse_arrow_flow(source);
+        assert!(flow.is_some());
+        let steps = flow.unwrap();
+        assert_eq!(steps, vec!["Title", "step1", "step2", "step3"]);
+    }
+
+    #[test]
+    fn test_parse_arrow_flow_unicode_arrows() {
+        let source = "Auth Flow\n    \u{2192} getIdToken()\n    \u{2192} Bearer token\n    \u{2192} API calls";
+        let flow = parse_arrow_flow(source);
+        assert!(flow.is_some());
+        let steps = flow.unwrap();
+        assert_eq!(
+            steps,
+            vec!["Auth Flow", "getIdToken()", "Bearer token", "API calls"]
+        );
+    }
+
+    #[test]
+    fn test_parse_arrow_flow_mixed_arrows() {
+        let source = "Flow\n-> step1\n=> step2\n==> step3\n--> step4";
+        let flow = parse_arrow_flow(source);
+        assert!(flow.is_some());
+        let steps = flow.unwrap();
+        assert_eq!(
+            steps,
+            vec!["Flow", "step1", "step2", "step3", "step4"]
+        );
+    }
+
+    #[test]
+    fn test_parse_arrow_flow_multiline_merge() {
+        let source = "Flow\n-> step1\n   continued\n-> step2\n-> step3";
+        let flow = parse_arrow_flow(source);
+        assert!(flow.is_some());
+        let steps = flow.unwrap();
+        assert_eq!(
+            steps,
+            vec!["Flow", "step1 continued", "step2", "step3"]
+        );
+    }
+
+    #[test]
+    fn test_parse_arrow_flow_too_few_steps() {
+        let source = "Title\n-> only_one";
+        assert!(parse_arrow_flow(source).is_none());
+    }
+
+    #[test]
+    fn test_parse_arrow_flow_empty() {
+        assert!(parse_arrow_flow("").is_none());
     }
 }
