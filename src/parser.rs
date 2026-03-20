@@ -470,19 +470,23 @@ impl Renderer {
                 let indent = self.block_indent();
                 let bq_depth = self.blockquote_depth();
 
-                // Try mermaid rendering when feature is enabled
+                // Try mermaid / arrow-flow rendering when feature is enabled
                 #[cfg(feature = "mermaid")]
-                let mermaid_lines = if lang == "mermaid" {
+                let diagram_lines = if lang == "mermaid" {
                     let available_width = self.content_width().saturating_sub(2);
                     crate::mermaid::render_mermaid(&code, available_width)
+                } else if lang.is_empty() {
+                    // Untagged code block — try arrow-flow detection
+                    let available_width = self.content_width().saturating_sub(2);
+                    crate::mermaid::render_arrow_flow(&code, available_width)
                 } else {
                     None
                 };
                 #[cfg(not(feature = "mermaid"))]
-                let mermaid_lines: Option<Vec<StyledLine>> = None;
+                let diagram_lines: Option<Vec<StyledLine>> = None;
 
                 let rendered_lines =
-                    mermaid_lines.unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
+                    diagram_lines.unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
 
                 for hl_line in rendered_lines {
                     let mut prefixed: Vec<_> = (0..bq_depth)
@@ -923,5 +927,52 @@ mod tests {
             !lines.is_empty(),
             "mermaid code block should produce output"
         );
+    }
+
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn test_arrow_flow_renders_as_boxes() {
+        let md = "```\nFirebase Auth\n    → getIdToken()\n    → Bearer token\n    → API calls\n```\n";
+        let lines = super::render(md, 80);
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("flow"), "should have flow label");
+        assert!(text.contains("Firebase Auth"), "should contain title");
+        assert!(text.contains('┌'), "should contain box-drawing chars");
+        assert!(text.contains('▼'), "should contain arrow connector");
+    }
+
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn test_untagged_code_not_misdetected() {
+        let md = "```\nfn example()\n-> Result<(), Error> {\n    do_something()?;\n    Ok(())\n}\n```\n";
+        let lines = super::render(md, 80);
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("flow"),
+            "Rust code should not be detected as flow"
+        );
+    }
+
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn test_mermaid_sequence_with_br_renders() {
+        let md =
+            "```mermaid\nsequenceDiagram\n    A->>B: hello<br/>world\n    B-->>A: reply\n```\n";
+        let lines = super::render(md, 120);
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("mermaid"), "should have mermaid label");
+        assert!(!text.contains("<br/>"), "br tags should be stripped");
     }
 }
