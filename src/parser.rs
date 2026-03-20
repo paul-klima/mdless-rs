@@ -471,7 +471,7 @@ impl Renderer {
                 let bq_depth = self.blockquote_depth();
 
                 // Try mermaid / arrow-flow rendering when feature is enabled
-                #[cfg(feature = "mermaid")]
+                #[cfg(feature = "ascii")]
                 let diagram_lines = if lang == "mermaid" {
                     let available_width = self.content_width().saturating_sub(2);
                     crate::mermaid::render_mermaid(&code, available_width)
@@ -482,9 +482,10 @@ impl Renderer {
                 } else {
                     None
                 };
-                #[cfg(not(feature = "mermaid"))]
+                #[cfg(not(feature = "ascii"))]
                 let diagram_lines: Option<Vec<StyledLine>> = None;
 
+                #[allow(clippy::unnecessary_literal_unwrap)]
                 let rendered_lines =
                     diagram_lines.unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
 
@@ -893,7 +894,7 @@ mod tests {
         assert!(!text.contains('\x07'));
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_mermaid_code_block_renders_diagram() {
         let md = "```mermaid\ngraph TD;\n    A-->B;\n```\n";
@@ -929,7 +930,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_arrow_flow_renders_as_boxes() {
         let md =
@@ -946,7 +947,7 @@ mod tests {
         assert!(text.contains('▼'), "should contain arrow connector");
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_untagged_code_not_misdetected() {
         let md =
@@ -963,7 +964,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_mermaid_sequence_with_br_renders() {
         let md =

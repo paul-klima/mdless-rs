@@ -3,10 +3,11 @@ mod cli;
 mod help;
 mod highlight;
 mod input;
-#[cfg(feature = "mermaid")]
+#[cfg(feature = "ascii")]
 mod mermaid;
 mod pager;
 mod parser;
+mod renderer;
 mod search;
 mod style;
 mod table;
