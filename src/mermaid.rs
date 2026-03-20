@@ -6,6 +6,7 @@
 use crate::parser::sanitize_control_chars;
 use crate::style::{SpanStyle, StyledLine, StyledSpan};
 use crossterm::style::Color;
+use regex::Regex;
 use unicode_width::UnicodeWidthChar;
 
 /// Attempt to render mermaid `source` as Unicode art constrained to `width` columns.
@@ -247,6 +248,103 @@ fn unicode_display_width(s: &str) -> usize {
     s.chars()
         .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
         .sum()
+}
+
+/// Extracted note information from a mermaid sequence diagram.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct NoteInfo {
+    /// The participant name the note is over.
+    pub participant: String,
+    /// The note text split into display lines (from `<br/>` splits).
+    pub lines: Vec<String>,
+    /// Insert this note after the Nth message arrow (0-indexed).
+    pub after_message_index: usize,
+}
+
+enum ExtractedNote {
+    SingleParticipant {
+        participant: String,
+        lines: Vec<String>,
+    },
+    Unsupported,
+}
+
+fn try_extract_note(trimmed: &str, br_re: &Regex) -> Option<ExtractedNote> {
+    if !trimmed.starts_with("Note ") {
+        return None;
+    }
+
+    if trimmed.starts_with("Note left of") || trimmed.starts_with("Note right of") {
+        return Some(ExtractedNote::Unsupported);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Note over ") {
+        let (participant_part, text) = rest.split_once(':')?;
+        let participant_part = participant_part.trim();
+
+        if participant_part.contains(',') {
+            return Some(ExtractedNote::Unsupported);
+        }
+
+        let text = text.trim();
+        let lines: Vec<String> = br_re.split(text).map(|s| s.trim().to_owned()).collect();
+
+        return Some(ExtractedNote::SingleParticipant {
+            participant: participant_part.to_owned(),
+            lines,
+        });
+    }
+
+    None
+}
+
+/// Pre-process mermaid source: strip `<br/>` variants from messages,
+/// extract `Note over` lines for later injection.
+///
+/// Returns `(cleaned_source, extracted_notes)`.
+#[allow(dead_code)]
+pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
+    let trimmed = source.trim();
+    if !trimmed.starts_with("sequenceDiagram") {
+        return (source.to_owned(), Vec::new());
+    }
+
+    let Ok(br_re) = Regex::new(r"(?i)<br\s*/?>") else {
+        return (source.to_owned(), Vec::new());
+    };
+    let mut cleaned_lines = Vec::new();
+    let mut notes = Vec::new();
+    let mut message_index: usize = 0;
+
+    for line in source.lines() {
+        let trimmed_line = line.trim();
+
+        if let Some(note) = try_extract_note(trimmed_line, &br_re) {
+            match note {
+                ExtractedNote::SingleParticipant { participant, lines } => {
+                    notes.push(NoteInfo {
+                        participant,
+                        lines,
+                        after_message_index: message_index.saturating_sub(1),
+                    });
+                }
+                ExtractedNote::Unsupported => {}
+            }
+            continue;
+        }
+
+        let is_message = trimmed_line.contains("->>") || trimmed_line.contains("-->>");
+        if is_message {
+            let cleaned = br_re.replace_all(line, " ");
+            cleaned_lines.push(cleaned.into_owned());
+            message_index += 1;
+        } else {
+            cleaned_lines.push(line.to_owned());
+        }
+    }
+
+    (cleaned_lines.join("\n"), notes)
 }
 
 #[cfg(test)]
@@ -525,5 +623,68 @@ mod tests {
         assert!(all_text.contains("Firebase Auth"));
         assert!(all_text.contains("getIdToken()"));
         assert!(all_text.contains("baseQueryWithReauth"));
+    }
+
+    #[test]
+    fn test_strip_br_from_messages() {
+        let source = "sequenceDiagram\n    A->>B: hello<br/>world\n    B-->>A: foo<br>bar<BR/>baz";
+        let (cleaned, notes) = preprocess_mermaid(source);
+        assert!(cleaned.contains("hello world"));
+        assert!(cleaned.contains("foo bar baz"));
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn test_extract_note_over() {
+        let source = "sequenceDiagram\n    A->>B: msg1\n    Note over A: note text\n    B-->>A: msg2";
+        let (cleaned, notes) = preprocess_mermaid(source);
+        assert!(!cleaned.contains("Note over"));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].participant, "A");
+        assert_eq!(notes[0].lines, vec!["note text"]);
+        assert_eq!(notes[0].after_message_index, 0);
+    }
+
+    #[test]
+    fn test_extract_note_with_br() {
+        let source = "sequenceDiagram\n    A->>B: msg\n    Note over B: line1<br/>line2<br/>line3";
+        let (_, notes) = preprocess_mermaid(source);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].lines, vec!["line1", "line2", "line3"]);
+    }
+
+    #[test]
+    fn test_note_left_right_stripped_not_injected() {
+        let source = "sequenceDiagram\n    A->>B: msg\n    Note left of A: ignored\n    Note right of B: also ignored";
+        let (cleaned, notes) = preprocess_mermaid(source);
+        assert!(!cleaned.contains("Note left"));
+        assert!(!cleaned.contains("Note right"));
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn test_note_over_multi_participant_stripped() {
+        let source = "sequenceDiagram\n    A->>B: msg\n    Note over A,B: spanning note";
+        let (cleaned, notes) = preprocess_mermaid(source);
+        assert!(!cleaned.contains("Note over"));
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn test_preprocess_non_sequence_passthrough() {
+        let source = "graph TD;\n    A-->B;";
+        let (cleaned, notes) = preprocess_mermaid(source);
+        assert_eq!(cleaned, source);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn test_message_count_after_preprocess() {
+        let source = "sequenceDiagram\n    A->>B: m1\n    Note over A: note\n    B-->>A: m2\n    A->>B: m3";
+        let (cleaned, _) = preprocess_mermaid(source);
+        let msg_count = cleaned.lines()
+            .filter(|l| l.contains("->>") || l.contains("-->>"))
+            .count();
+        assert_eq!(msg_count, 3);
     }
 }
