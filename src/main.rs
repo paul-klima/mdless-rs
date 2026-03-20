@@ -3,6 +3,8 @@ mod cli;
 mod help;
 mod highlight;
 mod input;
+#[cfg(feature = "ascii")]
+mod ascii_render;
 #[cfg(any(feature = "ascii", feature = "graphics"))]
 mod mermaid;
 #[cfg(feature = "graphics")]

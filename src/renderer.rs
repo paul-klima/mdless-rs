@@ -98,12 +98,13 @@ pub fn resolve_renderer(_protocol: Option<ImageProtocol>) -> Box<dyn DiagramRend
     // TODO(task-7): when `graphics` feature is enabled and protocol is Some(_),
     // return Box::new(crate::graphics_render::GraphicsRenderer::new(protocol))
 
-    // TODO(task-6): when `ascii` feature is enabled,
-    // return Box::new(crate::ascii_render::AsciiRenderer::new())
+    #[cfg(feature = "ascii")]
+    return Box::new(crate::ascii_render::AsciiRenderer);
 
     // TODO(task-7): when `graphics` feature is enabled (no protocol),
     // return Box::new(crate::graphics_render::GraphicsRenderer::new(None))
 
+    #[cfg(not(feature = "ascii"))]
     Box::new(NoopRenderer)
 }
 
