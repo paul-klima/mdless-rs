@@ -154,6 +154,101 @@ pub fn is_arrow_flow(source: &str) -> bool {
     arrow_count >= 3 && arrow_count * 2 >= non_title_lines.len()
 }
 
+/// Attempt to render `source` as an arrow-flow box diagram.
+///
+/// Returns `Some(lines)` if the source is detected as an arrow-flow,
+/// or `None` if it doesn't match the heuristic.
+#[allow(dead_code)]
+pub fn render_arrow_flow(source: &str, width: usize) -> Option<Vec<StyledLine>> {
+    if !is_arrow_flow(source) {
+        return None;
+    }
+    let steps = parse_arrow_flow(source)?;
+    Some(render_boxes(&steps, width))
+}
+
+/// Render a list of steps as box-and-arrow ASCII art.
+///
+/// First step is the title, rest are flow steps. All boxes are the same width.
+fn render_boxes(steps: &[String], width: usize) -> Vec<StyledLine> {
+    let label_style = SpanStyle {
+        fg: Some(Color::DarkGrey),
+        dim: true,
+        ..Default::default()
+    };
+    let box_style = SpanStyle {
+        fg: Some(Color::Cyan),
+        ..Default::default()
+    };
+
+    // Calculate box width: widest step + 4 (2 for padding, 2 for borders), capped at width
+    let max_text_width = steps
+        .iter()
+        .map(|s| unicode_display_width(s))
+        .max()
+        .unwrap_or(0);
+    let box_inner = max_text_width + 2; // 1 space padding each side
+    let box_outer = (box_inner + 2).min(width); // +2 for borders
+    let inner_width = box_outer.saturating_sub(2);
+    let text_width = inner_width.saturating_sub(2); // usable text space
+
+    let mut lines = Vec::new();
+
+    // "flow" label
+    lines.push(StyledLine::new(vec![StyledSpan::new("flow", label_style)]));
+
+    let last_idx = steps.len() - 1;
+    for (i, step) in steps.iter().enumerate() {
+        let display_text = truncate_to_width(step, text_width);
+        let text_display_w = unicode_display_width(&display_text);
+        let pad_right = inner_width.saturating_sub(text_display_w + 2);
+
+        // Top border
+        let top = format!("\u{250c}{}\u{2510}", "\u{2500}".repeat(inner_width));
+        lines.push(StyledLine::new(vec![StyledSpan::new(top, box_style)]));
+
+        // Content
+        let content = format!("\u{2502} {}{} \u{2502}", display_text, " ".repeat(pad_right));
+        lines.push(StyledLine::new(vec![StyledSpan::new(
+            truncate_to_width(&content, width),
+            box_style,
+        )]));
+
+        // Bottom border
+        if i < last_idx {
+            // connector in center
+            #[allow(clippy::integer_division)]
+            let center = inner_width / 2;
+            let bottom = format!(
+                "\u{2514}{}\u{252c}{}\u{2518}",
+                "\u{2500}".repeat(center),
+                "\u{2500}".repeat(inner_width.saturating_sub(center + 1))
+            );
+            lines.push(StyledLine::new(vec![StyledSpan::new(bottom, box_style)]));
+
+            // Vertical connector + arrow
+            let pipe_pad = center + 1; // +1 for └ offset
+            let pipe_line = format!("{}\u{2502}", " ".repeat(pipe_pad));
+            lines.push(StyledLine::new(vec![StyledSpan::new(pipe_line, box_style)]));
+            let arrow_line = format!("{}\u{25bc}", " ".repeat(pipe_pad));
+            lines.push(StyledLine::new(vec![StyledSpan::new(arrow_line, box_style)]));
+        } else {
+            // Last box: plain bottom
+            let bottom = format!("\u{2514}{}\u{2518}", "\u{2500}".repeat(inner_width));
+            lines.push(StyledLine::new(vec![StyledSpan::new(bottom, box_style)]));
+        }
+    }
+
+    lines
+}
+
+/// Calculate the display width of a string (unicode-aware).
+fn unicode_display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +447,83 @@ mod tests {
     #[test]
     fn test_parse_arrow_flow_empty() {
         assert!(parse_arrow_flow("").is_none());
+    }
+
+    #[test]
+    fn test_render_arrow_flow_basic() {
+        let source = "Title\n-> step1\n-> step2\n-> step3";
+        let result = render_arrow_flow(source, 80);
+        assert!(result.is_some());
+        let lines = result.unwrap();
+        assert!(lines[0].plain_text().contains("flow"));
+        let all_text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains('\u{250c}'));
+        assert!(all_text.contains('\u{2518}'));
+        assert!(all_text.contains('\u{25bc}'));
+        assert!(all_text.contains("Title"));
+        assert!(all_text.contains("step1"));
+        assert!(all_text.contains("step3"));
+    }
+
+    #[test]
+    fn test_render_arrow_flow_not_detected() {
+        let source = "just some\nplain text\nno arrows here";
+        assert!(render_arrow_flow(source, 80).is_none());
+    }
+
+    #[test]
+    fn test_render_arrow_flow_width_respected() {
+        let source = "Title\n-> step1\n-> step2\n-> step3";
+        let width = 40;
+        let result = render_arrow_flow(source, width);
+        if let Some(lines) = result {
+            for line in &lines {
+                assert!(
+                    line.display_width <= width,
+                    "line '{}' display_width {} exceeds {}",
+                    line.plain_text(),
+                    line.display_width,
+                    width
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_render_arrow_flow_last_box_no_connector() {
+        let source = "Title\n-> step1\n-> step2\n-> last";
+        let result = render_arrow_flow(source, 80);
+        assert!(result.is_some());
+        let lines = result.unwrap();
+        let all_text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let connector_count = all_text.chars().filter(|&c| c == '\u{252c}').count();
+        assert_eq!(
+            connector_count, 3,
+            "expected 3 \u{252c} connectors (all boxes except last)"
+        );
+    }
+
+    #[test]
+    fn test_render_arrow_flow_firebase_example() {
+        let source = "Firebase Auth (signIn/signUp)\n    \u{2192} getIdToken()\n    \u{2192} Bearer token in prepareHeaders\n    \u{2192} API calls to app-api.example.com\n    \u{2192} baseQueryWithReauth handles token refresh";
+        let result = render_arrow_flow(source, 80);
+        assert!(result.is_some());
+        let lines = result.unwrap();
+        let all_text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("Firebase Auth"));
+        assert!(all_text.contains("getIdToken()"));
+        assert!(all_text.contains("baseQueryWithReauth"));
     }
 }
