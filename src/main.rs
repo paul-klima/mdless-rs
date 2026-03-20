@@ -1,18 +1,18 @@
 #![allow(missing_docs)]
+#[cfg(feature = "ascii")]
+mod ascii_render;
 mod cli;
+#[cfg(feature = "graphics")]
+mod graphics_render;
 mod help;
 mod highlight;
 mod input;
-#[cfg(feature = "ascii")]
-mod ascii_render;
-#[cfg(feature = "graphics")]
-mod graphics_render;
 #[cfg(any(feature = "ascii", feature = "graphics"))]
 mod mermaid;
-#[cfg(feature = "graphics")]
-mod protocols;
 mod pager;
 mod parser;
+#[cfg(feature = "graphics")]
+mod protocols;
 mod renderer;
 mod search;
 mod style;

@@ -497,7 +497,8 @@ impl<'a> Renderer<'a> {
                     self.diagram_renderer.render_mermaid(&code, available_width)
                 } else if lang.is_empty() {
                     let available_width = self.content_width().saturating_sub(2);
-                    self.diagram_renderer.render_arrow_flow(&code, available_width)
+                    self.diagram_renderer
+                        .render_arrow_flow(&code, available_width)
                 } else {
                     None
                 };

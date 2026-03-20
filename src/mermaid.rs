@@ -1013,7 +1013,10 @@ mod tests {
             "Final".to_string(),
         ];
         let result = arrow_flow_to_mermaid(&steps);
-        assert!(!result.contains("\"quotes\""), "double quotes inside labels must be escaped");
+        assert!(
+            !result.contains("\"quotes\""),
+            "double quotes inside labels must be escaped"
+        );
         assert!(result.contains("#quot;"));
     }
 

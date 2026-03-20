@@ -107,7 +107,10 @@ mod tests {
         let png_data = vec![0xAA; 5000];
         let result = encode_kitty(&png_data, 10, 5);
         let result_str = String::from_utf8_lossy(&result);
-        assert!(result_str.contains("m=1"), "should have continuation chunks");
+        assert!(
+            result_str.contains("m=1"),
+            "should have continuation chunks"
+        );
         assert!(result_str.contains("m=0"), "should have final chunk");
     }
 

@@ -117,12 +117,16 @@ mod tests {
     #[test]
     fn test_graphics_renderer_image_rejects_urls() {
         let renderer = GraphicsRenderer::new(Some(ImageProtocol::Kitty));
-        assert!(renderer
-            .render_image("https://example.com/img.png", "alt", 80)
-            .is_none());
-        assert!(renderer
-            .render_image("http://example.com/img.png", "alt", 80)
-            .is_none());
+        assert!(
+            renderer
+                .render_image("https://example.com/img.png", "alt", 80)
+                .is_none()
+        );
+        assert!(
+            renderer
+                .render_image("http://example.com/img.png", "alt", 80)
+                .is_none()
+        );
     }
 
     #[test]
@@ -130,9 +134,11 @@ mod tests {
         let renderer = GraphicsRenderer::new(None);
         // Without a protocol, encode_image returns None, so all rendering fails.
         // We use a non-existent file so it fails at fs::read, not at encode_image.
-        assert!(renderer
-            .render_image("/nonexistent/file.png", "alt", 80)
-            .is_none());
+        assert!(
+            renderer
+                .render_image("/nonexistent/file.png", "alt", 80)
+                .is_none()
+        );
     }
 
     #[test]

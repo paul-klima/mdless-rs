@@ -93,7 +93,9 @@ pub const fn detect_protocol() -> Option<ImageProtocol> {
 ///
 /// Priority: graphics with protocol > ascii > graphics without protocol > noop.
 #[allow(dead_code)]
-pub fn resolve_renderer(#[allow(unused_variables)] protocol: Option<ImageProtocol>) -> Box<dyn DiagramRenderer> {
+pub fn resolve_renderer(
+    #[allow(unused_variables)] protocol: Option<ImageProtocol>,
+) -> Box<dyn DiagramRenderer> {
     // When `graphics` feature is enabled and a protocol is detected, use the
     // graphics renderer which supports actual image output.
     #[cfg(feature = "graphics")]
@@ -140,13 +142,13 @@ mod tests {
     #[test]
     fn test_noop_renderer_returns_none() {
         let renderer = NoopRenderer;
-        assert!(renderer
-            .render_mermaid("graph LR; A-->B", 80)
-            .is_none());
+        assert!(renderer.render_mermaid("graph LR; A-->B", 80).is_none());
         assert!(renderer.render_image("test.png", "alt", 80).is_none());
-        assert!(renderer
-            .render_arrow_flow("Title\n-> A\n-> B\n-> C", 80)
-            .is_none());
+        assert!(
+            renderer
+                .render_arrow_flow("Title\n-> A\n-> B\n-> C", 80)
+                .is_none()
+        );
     }
 
     #[test]
