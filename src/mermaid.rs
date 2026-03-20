@@ -13,7 +13,11 @@ use unicode_width::UnicodeWidthChar;
 /// Returns `Some(lines)` on success (including a "mermaid" label as the first line),
 /// or `None` if figurehead cannot parse/render the input.
 pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
-    let rendered = figurehead::render(source).ok()?;
+    // figurehead can panic on certain inputs (e.g. sequence diagrams with
+    // edge-case layouts), so catch panics and fall back to plain code display.
+    let rendered = std::panic::catch_unwind(|| figurehead::render(source))
+        .ok()?
+        .ok()?;
 
     let label_style = SpanStyle {
         fg: Some(Color::DarkGrey),
@@ -59,6 +63,57 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
         current_width += ch_width;
     }
     result
+}
+
+/// Strip a leading arrow pattern from `trimmed` text, returning the remainder.
+/// Checks longer patterns first to avoid prefix conflicts.
+#[allow(dead_code)]
+fn strip_arrow_prefix(trimmed: &str) -> Option<&str> {
+    for prefix in &["==>", "-->", "\u{2192}", "->", "=>"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+/// Check if a trimmed line starts with a recognized arrow pattern.
+#[allow(dead_code)]
+fn starts_with_arrow(trimmed: &str) -> bool {
+    strip_arrow_prefix(trimmed).is_some()
+}
+
+/// Check whether `source` looks like an arrow-style flow diagram.
+///
+/// Returns `true` if the text has a title line followed by at least 3 lines
+/// whose first non-whitespace token is an arrow pattern (`→`, `->`, `=>`,
+/// `==>`, `-->`), and none of those lines contain code-like characters
+/// (`{`, `}`, `;`).
+#[allow(dead_code)]
+pub fn is_arrow_flow(source: &str) -> bool {
+    let lines: Vec<&str> = source.lines().filter(|l| !l.trim().is_empty()).collect();
+
+    // Need at least a title + 3 arrow lines
+    if lines.len() < 4 {
+        return false;
+    }
+
+    let non_title_lines = &lines[1..];
+    let mut arrow_count = 0;
+
+    for line in non_title_lines {
+        let trimmed = line.trim_start();
+        if starts_with_arrow(trimmed) {
+            // Reject if line contains code-like characters
+            if trimmed.contains('{') || trimmed.contains('}') || trimmed.contains(';') {
+                return false;
+            }
+            arrow_count += 1;
+        }
+    }
+
+    // At least 3 arrow-prefixed lines, and >=50% of non-title lines
+    arrow_count >= 3 && arrow_count * 2 >= non_title_lines.len()
 }
 
 #[cfg(test)]
@@ -130,5 +185,78 @@ mod tests {
     fn test_truncate_to_width_cjk() {
         // CJK chars are 2 columns wide
         assert_eq!(truncate_to_width("你好世界", 4), "你好");
+    }
+
+    #[test]
+    fn test_figurehead_panic_returns_none() {
+        // figurehead panics on certain sequence diagrams due to a slice
+        // index bug in its layout code. Verify we catch it gracefully.
+        let source = "sequenceDiagram\n    A->>B: x\n    B-->>A: y\n    A->>B: z\n    B-->>A: w";
+        // Should not panic — returns Some or None depending on figurehead behavior
+        let _result = render_mermaid(source, 20);
+    }
+
+    #[test]
+    fn test_is_arrow_flow_simple() {
+        let source = "Firebase Auth\n    \u{2192} getIdToken()\n    \u{2192} Bearer token\n    \u{2192} API calls";
+        assert!(is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_mixed_arrows() {
+        let source = "Title\n-> step1\n=> step2\n--> step3";
+        assert!(is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_not_enough_arrows() {
+        let source = "Title\n-> step1\n-> step2";
+        assert!(!is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_empty() {
+        assert!(!is_arrow_flow(""));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_single_line() {
+        assert!(!is_arrow_flow("just a title"));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_rust_return_type() {
+        let source = "fn example()\n-> Result<(), Error> {\n    do_something()?;\n    Ok(())\n}";
+        assert!(!is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_js_arrow_functions() {
+        let source = "const add = (a, b) => a + b;\nconst mul = (a, b) => a * b;\nconst div = (a, b) => a / b;";
+        assert!(!is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_rust_match_arms() {
+        let source = "match x {\n    1 => \"one\",\n    2 => \"two\",\n    _ => \"other\",\n}";
+        assert!(!is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_html_comments() {
+        let source = "<!-- comment -->\n<!-- another -->\n<!-- third -->";
+        assert!(!is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_code_with_braces() {
+        let source = "Flow\n-> doThing() { return; }\n-> next() { ok; }\n-> done() { fin; }";
+        assert!(!is_arrow_flow(source));
+    }
+
+    #[test]
+    fn test_is_arrow_flow_shell_redirects() {
+        let source = "echo hello >> file.txt\necho world >> file.txt\ncat file.txt >> output.txt";
+        assert!(!is_arrow_flow(source));
     }
 }
