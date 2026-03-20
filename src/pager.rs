@@ -9,7 +9,7 @@ use crossterm::{
 use crate::help;
 use crate::input::{self, Action, InputMode};
 use crate::search::SearchState;
-use crate::style::{Document, SpanStyle, StyledLine, StyledSpan};
+use crate::style::{Document, DocumentLine, SpanStyle, StyledLine, StyledSpan};
 
 pub struct Pager {
     markdown: String,
@@ -178,7 +178,7 @@ impl Pager {
 
     const fn max_scroll(&self) -> usize {
         self.document
-            .lines
+            .doc_lines
             .len()
             .saturating_sub(self.viewport_height)
     }
@@ -204,7 +204,7 @@ impl Pager {
         clippy::cast_sign_loss
     )]
     fn resize(&mut self, width: usize, height: usize) {
-        let old_total = self.document.lines.len().max(1);
+        let old_total = self.document.doc_lines.len().max(1);
         let proportion = self.scroll_offset as f64 / old_total as f64;
 
         self.viewport_width = width;
@@ -215,7 +215,7 @@ impl Pager {
         self.document = Document::from_lines(lines);
 
         // Restore proportional scroll position
-        let new_total = self.document.lines.len().max(1);
+        let new_total = self.document.doc_lines.len().max(1);
         self.scroll_offset = ((proportion * new_total as f64) as usize).min(self.max_scroll());
 
         // Re-run search
@@ -246,12 +246,13 @@ impl Pager {
     #[allow(clippy::cast_possible_truncation)]
     fn draw_viewport(&self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
         let start = self.scroll_offset;
-        let end = (start + self.viewport_height).min(self.document.lines.len());
+        let end = (start + self.viewport_height).min(self.document.doc_lines.len());
 
         for (row, line_idx) in (start..end).enumerate() {
             queue!(stdout, cursor::MoveTo(0, row as u16))?;
-            let line = &self.document.lines[line_idx];
-            self.draw_line(stdout, line, line_idx)?;
+            if let DocumentLine::Text(line) = &self.document.doc_lines[line_idx] {
+                self.draw_line(stdout, line, line_idx)?;
+            }
         }
 
         Ok(())
@@ -360,7 +361,7 @@ impl Pager {
             queue!(stdout, Print(span.to_styled_content(self.no_color)))?;
         } else {
             let filename = self.filename.as_deref().unwrap_or("[stdin]");
-            let total = self.document.lines.len();
+            let total = self.document.doc_lines.len();
             let current = self.scroll_offset + 1;
             let pct = if total == 0 {
                 100
