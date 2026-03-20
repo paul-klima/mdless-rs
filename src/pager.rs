@@ -35,8 +35,9 @@ impl Pager {
     ) -> Self {
         let viewport_width = width as usize;
         let viewport_height = (height as usize).saturating_sub(1); // Reserve status bar
-        let lines = crate::parser::render(&markdown, viewport_width);
-        let document = Document::from_lines(lines);
+        let doc_lines =
+            crate::parser::render(&markdown, viewport_width, &crate::renderer::NoopRenderer);
+        let document = Document::from_document_lines(doc_lines);
 
         Self {
             markdown,
@@ -211,8 +212,12 @@ impl Pager {
         self.viewport_height = height.saturating_sub(1);
 
         // Re-render
-        let lines = crate::parser::render(&self.markdown, self.viewport_width);
-        self.document = Document::from_lines(lines);
+        let doc_lines = crate::parser::render(
+            &self.markdown,
+            self.viewport_width,
+            &crate::renderer::NoopRenderer,
+        );
+        self.document = Document::from_document_lines(doc_lines);
 
         // Restore proportional scroll position
         let new_total = self.document.doc_lines.len().max(1);

@@ -205,6 +205,7 @@ impl Document {
     }
 
     /// Build a document from text-only lines (backward compatible).
+    #[allow(dead_code)]
     pub fn from_lines(lines: Vec<StyledLine>) -> Self {
         let input: Vec<DocumentLine> = lines.into_iter().map(DocumentLine::Text).collect();
         Self::from_document_lines(input)

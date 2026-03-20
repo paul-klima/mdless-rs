@@ -3,14 +3,16 @@
 //! Converts mermaid source into styled terminal lines. Returns `None`
 //! on parse/render failure so the caller can fall back to plain code display.
 
-use crate::style::{SpanStyle, StyledLine, StyledSpan};
-use crossterm::style::Color;
-use unicode_width::UnicodeWidthChar;
-
 #[cfg(feature = "ascii")]
 use crate::parser::sanitize_control_chars;
 #[cfg(feature = "ascii")]
+use crate::style::{SpanStyle, StyledLine, StyledSpan};
+#[cfg(feature = "ascii")]
+use crossterm::style::Color;
+#[cfg(feature = "ascii")]
 use regex::Regex;
+#[cfg(feature = "ascii")]
+use unicode_width::UnicodeWidthChar;
 
 /// Attempt to render mermaid `source` as Unicode art constrained to `width` columns.
 ///
@@ -74,6 +76,7 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
 }
 
 /// Truncate `text` to fit within `max_width` display columns (unicode-aware).
+#[cfg(feature = "ascii")]
 fn truncate_to_width(text: &str, max_width: usize) -> String {
     let mut result = String::new();
     let mut current_width = 0;
@@ -201,6 +204,7 @@ pub fn is_arrow_flow(source: &str) -> bool {
 ///
 /// Returns `Some(lines)` if the source is detected as an arrow-flow,
 /// or `None` if it doesn't match the heuristic.
+#[cfg(feature = "ascii")]
 pub fn render_arrow_flow(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     if !is_arrow_flow(source) {
         return None;
@@ -212,6 +216,7 @@ pub fn render_arrow_flow(source: &str, width: usize) -> Option<Vec<StyledLine>> 
 /// Render a list of steps as box-and-arrow ASCII art.
 ///
 /// First step is the title, rest are flow steps. All boxes are the same width.
+#[cfg(feature = "ascii")]
 fn render_boxes(steps: &[String], width: usize) -> Vec<StyledLine> {
     let label_style = SpanStyle {
         fg: Some(Color::DarkGrey),
@@ -291,6 +296,7 @@ fn render_boxes(steps: &[String], width: usize) -> Vec<StyledLine> {
 }
 
 /// Calculate the display width of a string (unicode-aware).
+#[cfg(feature = "ascii")]
 fn unicode_display_width(s: &str) -> usize {
     s.chars()
         .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
@@ -547,17 +553,20 @@ mod tests {
         assert_eq!(sanitize_control_chars(clean), clean);
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_ascii() {
         assert_eq!(truncate_to_width("hello world", 5), "hello");
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_unicode() {
         // Box-drawing chars are 1 column wide
         assert_eq!(truncate_to_width("┌──┐", 3), "┌──");
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_cjk() {
         // CJK chars are 2 columns wide
@@ -688,6 +697,7 @@ mod tests {
         assert!(parse_arrow_flow("").is_none());
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_basic() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
@@ -708,12 +718,14 @@ mod tests {
         assert!(all_text.contains("step3"));
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_not_detected() {
         let source = "just some\nplain text\nno arrows here";
         assert!(render_arrow_flow(source, 80).is_none());
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_width_respected() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
@@ -732,6 +744,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_last_box_no_connector() {
         let source = "Title\n-> step1\n-> step2\n-> last";
@@ -750,6 +763,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_firebase_example() {
         let source = "Firebase Auth (signIn/signUp)\n    \u{2192} getIdToken()\n    \u{2192} Bearer token in prepareHeaders\n    \u{2192} API calls to app-api.example.com\n    \u{2192} baseQueryWithReauth handles token refresh";
@@ -954,6 +968,7 @@ mod tests {
         assert!(all_text.contains("Webapp"));
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_firebase_arrow_flow() {
         let source = "Firebase Auth (signIn/signUp)\n    → getIdToken()\n    → Bearer token in prepareHeaders\n    → API calls to app-api.example.com\n    → baseQueryWithReauth handles token refresh";

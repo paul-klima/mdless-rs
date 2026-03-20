@@ -66,11 +66,13 @@ fn main() -> Result<()> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(80);
-        let lines = parser::render(&content, w);
+        let doc_lines = parser::render(&content, w, &renderer::NoopRenderer);
         let mut stdout = io::stdout();
-        for line in &lines {
-            for span in &line.spans {
-                write!(stdout, "{}", span.to_styled_content(no_color))?;
+        for dl in &doc_lines {
+            if let style::DocumentLine::Text(line) = dl {
+                for span in &line.spans {
+                    write!(stdout, "{}", span.to_styled_content(no_color))?;
+                }
             }
             writeln!(stdout)?;
         }
