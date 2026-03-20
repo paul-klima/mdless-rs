@@ -17,10 +17,42 @@ A terminal markdown pager with syntax highlighting, written in Rust.
 - Task list checkboxes
 - Link URLs displayed inline
 - `NO_COLOR` environment variable support
+- Diagram rendering (ASCII art and inline images, via optional features)
+
+## Feature Flags
+
+mdless-rs supports two optional feature flags for extended rendering capabilities:
+
+- **`ascii`** — Enables rendering of diagrams (e.g. Mermaid) as ASCII art using a text-based backend. Works in any terminal. No additional system dependencies required.
+- **`graphics`** — Enables inline image rendering for both diagrams and Markdown image references (`![alt](path)`). Requires a terminal that supports the Kitty graphics protocol or iTerm2 inline image protocol. Supported image formats: PNG, JPEG, GIF (first frame only), BMP, WebP. Only local file paths are supported; network URLs are not fetched.
+
+The two features are independent and can be combined. When both are enabled, `graphics` takes precedence for terminals that support it and `ascii` is used as a fallback.
+
+## Terminal Compatibility
+
+| Terminal | Protocol | Image Support |
+|----------|----------|---------------|
+| Kitty | Kitty graphics | Full inline images |
+| iTerm2 | iTerm2 inline | Full inline images |
+| WezTerm | Kitty/iTerm2 | Full inline images |
+| Any terminal | Text | Diagrams as ASCII art |
 
 ## Installation
 
-Build from source:
+Build from source with full features (recommended):
+
+```bash
+# Full features (recommended)
+cargo install mdless-rs --features ascii,graphics
+
+# Lightweight (text-only diagrams)
+cargo install mdless-rs --features ascii
+
+# Minimal (no diagram support)
+cargo install mdless-rs
+```
+
+Or build locally:
 
 ```sh
 cargo build --release
