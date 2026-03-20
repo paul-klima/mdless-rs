@@ -6,9 +6,9 @@ description = "A terminal markdown pager with syntax highlighting"
 license = "MIT"
 authors = ["Paul Klima"]
 repository = "https://github.com/axtesys-GmbH/mdless-rs"
-readme = "README.md"
 keywords = ["markdown", "pager", "terminal", "syntax-highlighting", "cli"]
 categories = ["command-line-utilities", "text-processing"]
+readme = "README.md"
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }

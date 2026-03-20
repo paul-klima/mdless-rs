@@ -472,16 +472,17 @@ impl Renderer {
 
                 // Try mermaid rendering when feature is enabled
                 #[cfg(feature = "mermaid")]
-                let rendered_lines = if lang == "mermaid" {
+                let mermaid_lines = if lang == "mermaid" {
                     let available_width = self.content_width().saturating_sub(2);
                     crate::mermaid::render_mermaid(&code, available_width)
                 } else {
                     None
-                }
-                .unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
-
+                };
                 #[cfg(not(feature = "mermaid"))]
-                let rendered_lines = self.highlighter.highlight_code(&code, &lang);
+                let mermaid_lines: Option<Vec<StyledLine>> = None;
+
+                let rendered_lines =
+                    mermaid_lines.unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
 
                 for hl_line in rendered_lines {
                     let mut prefixed: Vec<_> = (0..bq_depth)
