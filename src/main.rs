@@ -1,12 +1,19 @@
 #![allow(missing_docs)]
+#[cfg(feature = "ascii")]
+mod ascii_render;
 mod cli;
+#[cfg(feature = "graphics")]
+mod graphics_render;
 mod help;
 mod highlight;
 mod input;
-#[cfg(feature = "mermaid")]
+#[cfg(any(feature = "ascii", feature = "graphics"))]
 mod mermaid;
 mod pager;
 mod parser;
+#[cfg(feature = "graphics")]
+mod protocols;
+mod renderer;
 mod search;
 mod style;
 mod table;
@@ -53,24 +60,31 @@ fn main() -> Result<()> {
         std::process::exit(1);
     };
 
+    // Detect terminal capabilities and resolve renderer
+    let protocol = renderer::detect_protocol();
+    let diagram_renderer = renderer::resolve_renderer(protocol);
+
     // If stdout is not a terminal (piped output), just render and print
     if !io::stdout().is_terminal() {
         let w = std::env::var("COLUMNS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(80);
-        let lines = parser::render(&content, w);
+        let doc_lines = parser::render(&content, w, diagram_renderer.as_ref());
         let mut stdout = io::stdout();
-        for line in &lines {
-            for span in &line.spans {
-                write!(stdout, "{}", span.to_styled_content(no_color))?;
+        for dl in &doc_lines {
+            if let style::DocumentLine::Text(line) = dl {
+                for span in &line.spans {
+                    write!(stdout, "{}", span.to_styled_content(no_color))?;
+                }
+                writeln!(stdout)?;
             }
-            writeln!(stdout)?;
+            // Skip Image and ImageContinuation in piped output
         }
         return Ok(());
     }
 
     let (width, height) = terminal::size().context("Failed to get terminal size")?;
-    let mut pager = pager::Pager::new(content, filename, no_color, width, height);
+    let mut pager = pager::Pager::new(content, filename, no_color, width, height, diagram_renderer);
     pager.run()
 }

@@ -1,13 +1,18 @@
 use crate::highlight::Highlighter;
-use crate::style::{SpanStyle, StyledLine, StyledSpan};
+use crate::renderer::DiagramRenderer;
+use crate::style::{DocumentLine, SpanStyle, StyledLine, StyledSpan};
 use crate::table::{Alignment, TableState};
 use crate::wrap;
 use crossterm::style::Color;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-/// Render markdown text into styled, wrapped lines for the given terminal width.
-pub fn render(markdown: &str, width: usize) -> Vec<StyledLine> {
-    let mut renderer = Renderer::new(width);
+/// Render markdown text into document lines for the given terminal width.
+///
+/// The `renderer` is used for diagram code blocks (mermaid, arrow-flow) and images.
+/// When the renderer returns `None`, the parser falls back to syntax highlighting
+/// for code blocks and text placeholders for images.
+pub fn render(markdown: &str, width: usize, renderer: &dyn DiagramRenderer) -> Vec<DocumentLine> {
+    let mut r = Renderer::new(width, renderer);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -15,10 +20,10 @@ pub fn render(markdown: &str, width: usize) -> Vec<StyledLine> {
     let parser = Parser::new_ext(markdown, options);
 
     for event in parser {
-        renderer.process_event(event);
+        r.process_event(event);
     }
 
-    renderer.finish()
+    r.finish()
 }
 
 #[derive(Debug, Clone)]
@@ -35,9 +40,12 @@ enum BlockContext {
     Table,
 }
 
-struct Renderer {
+#[allow(clippy::struct_field_names)]
+struct Renderer<'a> {
     width: usize,
     lines: Vec<StyledLine>,
+    doc_lines: Vec<DocumentLine>,
+    diagram_renderer: &'a dyn DiagramRenderer,
     style_stack: Vec<SpanStyle>,
     block_stack: Vec<BlockContext>,
     current_spans: Vec<StyledSpan>,
@@ -59,13 +67,17 @@ struct Renderer {
     task_list_marker: Option<bool>,
     // Link URL tracking
     link_url: Option<String>,
+    // Image rendering state — tracks span count at Tag::Image so we can roll back on success
+    image_span_start: Option<usize>,
 }
 
-impl Renderer {
-    fn new(width: usize) -> Self {
+impl<'a> Renderer<'a> {
+    fn new(width: usize, diagram_renderer: &'a dyn DiagramRenderer) -> Self {
         Self {
             width,
             lines: Vec::new(),
+            doc_lines: Vec::new(),
+            diagram_renderer,
             style_stack: Vec::new(),
             block_stack: Vec::new(),
             current_spans: Vec::new(),
@@ -83,6 +95,14 @@ impl Renderer {
             footnote_spans: Vec::new(),
             task_list_marker: None,
             link_url: None,
+            image_span_start: None,
+        }
+    }
+
+    /// Move accumulated text lines into the `doc_lines` output buffer.
+    fn flush_pending_lines(&mut self) {
+        for line in self.lines.drain(..) {
+            self.doc_lines.push(DocumentLine::Text(line));
         }
     }
 
@@ -369,6 +389,7 @@ impl Renderer {
                 self.link_url = Some(sanitize_control_chars(&dest_url));
             }
             Tag::Image { dest_url, .. } => {
+                self.image_span_start = Some(self.current_spans.len());
                 self.current_spans.push(StyledSpan::new(
                     "[img: ",
                     SpanStyle {
@@ -470,34 +491,37 @@ impl Renderer {
                 let indent = self.block_indent();
                 let bq_depth = self.blockquote_depth();
 
-                // Try mermaid / arrow-flow rendering when feature is enabled
-                #[cfg(feature = "mermaid")]
+                // Try diagram rendering via the pluggable renderer
                 let diagram_lines = if lang == "mermaid" {
                     let available_width = self.content_width().saturating_sub(2);
-                    crate::mermaid::render_mermaid(&code, available_width)
+                    self.diagram_renderer.render_mermaid(&code, available_width)
                 } else if lang.is_empty() {
-                    // Untagged code block — try arrow-flow detection
                     let available_width = self.content_width().saturating_sub(2);
-                    crate::mermaid::render_arrow_flow(&code, available_width)
+                    self.diagram_renderer
+                        .render_arrow_flow(&code, available_width)
                 } else {
                     None
                 };
-                #[cfg(not(feature = "mermaid"))]
-                let diagram_lines: Option<Vec<StyledLine>> = None;
 
-                let rendered_lines =
-                    diagram_lines.unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
-
-                for hl_line in rendered_lines {
-                    let mut prefixed: Vec<_> = (0..bq_depth)
-                        .map(|_| Self::blockquote_gutter_span())
-                        .collect();
-                    if indent > 0 {
-                        prefixed.push(StyledSpan::new(" ".repeat(indent), SpanStyle::default()));
+                if let Some(doc_lines) = diagram_lines {
+                    // Flush any pending text lines, then add diagram output directly
+                    self.flush_pending_lines();
+                    self.doc_lines.extend(doc_lines);
+                } else {
+                    // Fall back to syntax highlighting
+                    let rendered_lines = self.highlighter.highlight_code(&code, &lang);
+                    for hl_line in rendered_lines {
+                        let mut prefixed: Vec<_> = (0..bq_depth)
+                            .map(|_| Self::blockquote_gutter_span())
+                            .collect();
+                        if indent > 0 {
+                            prefixed
+                                .push(StyledSpan::new(" ".repeat(indent), SpanStyle::default()));
+                        }
+                        prefixed.push(StyledSpan::new("  ", SpanStyle::default()));
+                        prefixed.extend(hl_line.spans);
+                        self.lines.push(StyledLine::new(prefixed));
                     }
-                    prefixed.push(StyledSpan::new("  ", SpanStyle::default()));
-                    prefixed.extend(hl_line.spans);
-                    self.lines.push(StyledLine::new(prefixed));
                 }
                 self.push_blank_line();
             }
@@ -527,24 +551,55 @@ impl Renderer {
                 }
             }
             TagEnd::Image => {
-                self.current_spans.push(StyledSpan::new(
-                    "]",
-                    SpanStyle {
-                        fg: Some(Color::Magenta),
-                        ..Default::default()
-                    },
-                ));
-                if let Some(url) = self.link_url.take()
-                    && !url.is_empty()
-                {
+                let url = self.link_url.take().unwrap_or_default();
+                let span_start = self.image_span_start.take();
+
+                // Collect alt text from spans pushed since Tag::Image
+                let alt_text: String = span_start.map_or_else(String::new, |start| {
+                    self.current_spans[start..]
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<String>()
+                        .strip_prefix("[img: ")
+                        .unwrap_or("")
+                        .to_owned()
+                });
+
+                // Try rendering the image via the pluggable renderer
+                let image_lines = if url.is_empty() {
+                    None
+                } else {
+                    self.diagram_renderer
+                        .render_image(&url, &alt_text, self.content_width())
+                };
+
+                if let Some(doc_lines) = image_lines {
+                    // Roll back the spans we pushed for the text fallback
+                    if let Some(start) = span_start {
+                        self.current_spans.truncate(start);
+                    }
+                    self.flush_line();
+                    self.flush_pending_lines();
+                    self.doc_lines.extend(doc_lines);
+                } else {
+                    // Text fallback: keep the "[img: alt]" spans and append URL
                     self.current_spans.push(StyledSpan::new(
-                        format!(" ({url})"),
+                        "]",
                         SpanStyle {
-                            fg: Some(Color::DarkGrey),
-                            dim: true,
+                            fg: Some(Color::Magenta),
                             ..Default::default()
                         },
                     ));
+                    if !url.is_empty() {
+                        self.current_spans.push(StyledSpan::new(
+                            format!(" ({url})"),
+                            SpanStyle {
+                                fg: Some(Color::DarkGrey),
+                                dim: true,
+                                ..Default::default()
+                            },
+                        ));
+                    }
                 }
             }
             TagEnd::Table => {
@@ -598,7 +653,7 @@ impl Renderer {
         }
     }
 
-    fn finish(mut self) -> Vec<StyledLine> {
+    fn finish(mut self) -> Vec<DocumentLine> {
         self.flush_line();
 
         // Append footnotes at the end
@@ -636,7 +691,9 @@ impl Renderer {
             self.lines.push(StyledLine::empty());
         }
 
-        self.lines
+        // Flush all remaining text lines to doc_lines
+        self.flush_pending_lines();
+        self.doc_lines
     }
 }
 
@@ -674,162 +731,133 @@ fn heading_style(level: HeadingLevel) -> SpanStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderer::NoopRenderer;
+
+    /// Helper: extract plain text from `Vec<DocumentLine>`.
+    fn doc_plain_text(doc_lines: &[DocumentLine]) -> String {
+        doc_lines
+            .iter()
+            .filter_map(|dl| match dl {
+                DocumentLine::Text(line) => Some(line.plain_text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Helper: check if any text line satisfies a predicate.
+    fn any_text_line(doc_lines: &[DocumentLine], f: impl Fn(&StyledLine) -> bool) -> bool {
+        doc_lines.iter().any(|dl| match dl {
+            DocumentLine::Text(line) => f(line),
+            _ => false,
+        })
+    }
 
     #[test]
     fn test_simple_paragraph() {
-        let lines = render("Hello world", 80);
+        let lines = render("Hello world", 80, &NoopRenderer);
         assert!(!lines.is_empty());
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("Hello world"));
+        assert!(doc_plain_text(&lines).contains("Hello world"));
     }
 
     #[test]
     fn test_heading() {
-        let lines = render("# Title", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render("# Title", 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("Title"));
         // H1 should have separator
-        assert!(lines.iter().any(|l| l.plain_text().contains('═')));
+        assert!(any_text_line(&lines, |l| l.plain_text().contains('═')));
     }
 
     #[test]
     fn test_bold_italic() {
-        let lines = render("**bold** and *italic*", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render("**bold** and *italic*", 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("bold"));
         assert!(text.contains("italic"));
     }
 
     #[test]
     fn test_code_block() {
-        let lines = render("```rust\nfn main() {}\n```", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("fn main()"));
+        let lines = render("```rust\nfn main() {}\n```", 80, &NoopRenderer);
+        assert!(doc_plain_text(&lines).contains("fn main()"));
     }
 
     #[test]
     fn test_list() {
-        let lines = render("- item 1\n- item 2", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render("- item 1\n- item 2", 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("item 1"));
         assert!(text.contains("item 2"));
     }
 
     #[test]
     fn test_blockquote() {
-        let lines = render("> quoted text", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render("> quoted text", 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("quoted text"));
-        // Should have blockquote gutter
-        assert!(lines.iter().any(|l| l.plain_text().contains('│')));
+        assert!(any_text_line(&lines, |l| l.plain_text().contains('│')));
     }
 
     #[test]
     fn test_table() {
         let md = "| A | B |\n|---|---|\n| 1 | 2 |";
-        let lines = render(md, 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render(md, 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("A"));
         assert!(text.contains("1"));
-        // Should have box drawing chars
         assert!(text.contains("┌"));
     }
 
     #[test]
     fn test_horizontal_rule() {
-        let lines = render("---", 80);
-        assert!(lines.iter().any(|l| l.plain_text().contains('─')));
+        let lines = render("---", 80, &NoopRenderer);
+        assert!(any_text_line(&lines, |l| l.plain_text().contains('─')));
     }
 
     #[test]
     fn test_nested_blockquotes() {
-        let lines = render("> > nested", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render("> > nested", 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("nested"));
-        // Should have two blockquote gutters
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.plain_text().matches('│').count() >= 2)
-        );
+        assert!(any_text_line(&lines, |l| l
+            .plain_text()
+            .matches('│')
+            .count()
+            >= 2));
     }
 
     #[test]
     fn test_ordered_list() {
-        let lines = render("1. first\n2. second", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render("1. first\n2. second", 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("1."));
         assert!(text.contains("2."));
     }
 
     #[test]
     fn test_inline_code() {
-        let lines = render("use `code` here", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("`code`"));
+        let lines = render("use `code` here", 80, &NoopRenderer);
+        assert!(doc_plain_text(&lines).contains("`code`"));
     }
 
     #[test]
     fn test_link_rendering() {
-        let lines = render("[text](http://example.com)", 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render("[text](http://example.com)", 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("text"));
         assert!(text.contains("example.com"));
     }
 
     #[test]
     fn test_narrow_width() {
-        let lines = render("# Hello World\n\nSome text here", 20);
+        let lines = render("# Hello World\n\nSome text here", 20, &NoopRenderer);
         assert!(!lines.is_empty());
     }
 
     #[test]
     fn test_empty_input() {
-        let lines = render("", 80);
+        let lines = render("", 80, &NoopRenderer);
         assert!(!lines.is_empty());
     }
 
@@ -849,19 +877,14 @@ mod tests {
     #[test]
     fn test_sanitize_fast_path() {
         let clean = "normal text";
-        // Fast path: no allocation needed
         assert_eq!(sanitize_control_chars(clean), clean);
     }
 
     #[test]
     fn test_escape_injection_in_text() {
         let md = "before\x1b]0;PWNED\x07after";
-        let lines = render(md, 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render(md, 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
         assert!(text.contains("]0;PWNED"));
@@ -870,12 +893,8 @@ mod tests {
     #[test]
     fn test_escape_injection_in_code_block() {
         let md = "```\n\x1b]0;PWNED\x07\n```";
-        let lines = render(md, 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render(md, 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
     }
@@ -883,33 +902,23 @@ mod tests {
     #[test]
     fn test_escape_injection_in_link_url() {
         let md = "[click](http://example.com\x1b]0;PWNED\x07)";
-        let lines = render(md, 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let lines = render(md, 80, &NoopRenderer);
+        let text = doc_plain_text(&lines);
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_mermaid_code_block_renders_diagram() {
         let md = "```mermaid\ngraph TD;\n    A-->B;\n```\n";
-        let lines = super::render(md, 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        // Should contain the "mermaid" label
+        let renderer = crate::ascii_render::AsciiRenderer;
+        let lines = super::render(md, 80, &renderer);
+        let text = doc_plain_text(&lines);
         assert!(
             text.contains("mermaid"),
             "output should contain mermaid label"
         );
-        // Rendered output should contain box-drawing characters (from figurehead),
-        // not the raw source. If this fails, figurehead couldn't render the input.
         let has_box_drawing = text
             .chars()
             .any(|c| matches!(c, '┌'..='┘' | '─' | '│' | '├' | '┤' | '┬' | '┴' | '┼'));
@@ -922,58 +931,70 @@ mod tests {
     #[test]
     fn test_mermaid_code_block_without_feature_renders_as_code() {
         let md = "```mermaid\ngraph TD;\n    A-->B;\n```\n";
-        let lines = super::render(md, 80);
+        let lines = super::render(md, 80, &NoopRenderer);
         assert!(
             !lines.is_empty(),
             "mermaid code block should produce output"
         );
     }
 
-    #[cfg(feature = "mermaid")]
+    #[test]
+    fn test_noop_renderer_mermaid_is_raw_code() {
+        let noop = crate::renderer::NoopRenderer;
+        let lines = render("```mermaid\ngraph LR\n    A-->B\n```", 80, &noop);
+        let text: String = lines
+            .iter()
+            .filter_map(|l| {
+                if let crate::style::DocumentLine::Text(line) = l {
+                    Some(line.plain_text())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("graph LR") || text.contains("A-->B"),
+            "mermaid should be shown as raw code, got: {text}"
+        );
+    }
+
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_arrow_flow_renders_as_boxes() {
         let md =
             "```\nFirebase Auth\n    → getIdToken()\n    → Bearer token\n    → API calls\n```\n";
-        let lines = super::render(md, 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let renderer = crate::ascii_render::AsciiRenderer;
+        let lines = super::render(md, 80, &renderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("flow"), "should have flow label");
         assert!(text.contains("Firebase Auth"), "should contain title");
         assert!(text.contains('┌'), "should contain box-drawing chars");
         assert!(text.contains('▼'), "should contain arrow connector");
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_untagged_code_not_misdetected() {
         let md =
             "```\nfn example()\n-> Result<(), Error> {\n    do_something()?;\n    Ok(())\n}\n```\n";
-        let lines = super::render(md, 80);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let renderer = crate::ascii_render::AsciiRenderer;
+        let lines = super::render(md, 80, &renderer);
+        let text = doc_plain_text(&lines);
         assert!(
             !text.contains("flow"),
             "Rust code should not be detected as flow"
         );
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_mermaid_sequence_with_br_renders() {
         let md =
             "```mermaid\nsequenceDiagram\n    A->>B: hello<br/>world\n    B-->>A: reply\n```\n";
-        let lines = super::render(md, 120);
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let renderer = crate::ascii_render::AsciiRenderer;
+        let lines = super::render(md, 120, &renderer);
+        let text = doc_plain_text(&lines);
         assert!(text.contains("mermaid"), "should have mermaid label");
         assert!(!text.contains("<br/>"), "br tags should be stripped");
     }
