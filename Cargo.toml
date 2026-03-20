@@ -17,6 +17,11 @@ clap = { version = "4", features = ["derive"] }
 regex = "1"
 unicode-width = "0.2"
 anyhow = "1"
+figurehead = { version = "0.4", optional = true }
+
+[features]
+default = []
+mermaid = ["dep:figurehead"]
 
 [lints.rust]
 unsafe_code = "forbid"
