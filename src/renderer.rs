@@ -92,19 +92,26 @@ pub const fn detect_protocol() -> Option<ImageProtocol> {
 /// Resolve the best available renderer for the given protocol.
 ///
 /// Priority: graphics with protocol > ascii > graphics without protocol > noop.
-/// Branches for `ascii_render` and `graphics_render` will be filled in later tasks.
 #[allow(dead_code)]
-pub fn resolve_renderer(_protocol: Option<ImageProtocol>) -> Box<dyn DiagramRenderer> {
-    // TODO(task-7): when `graphics` feature is enabled and protocol is Some(_),
-    // return Box::new(crate::graphics_render::GraphicsRenderer::new(protocol))
+pub fn resolve_renderer(protocol: Option<ImageProtocol>) -> Box<dyn DiagramRenderer> {
+    // When `graphics` feature is enabled and a protocol is detected, use the
+    // graphics renderer which supports actual image output.
+    #[cfg(feature = "graphics")]
+    if protocol.is_some() {
+        return Box::new(crate::graphics_render::GraphicsRenderer::new(protocol));
+    }
 
+    // Fall back to ASCII renderer if available.
     #[cfg(feature = "ascii")]
     return Box::new(crate::ascii_render::AsciiRenderer);
 
-    // TODO(task-7): when `graphics` feature is enabled (no protocol),
-    // return Box::new(crate::graphics_render::GraphicsRenderer::new(None))
+    // When `graphics` is enabled but no protocol detected, still use it
+    // (encode_image will return None gracefully for unsupported protocols).
+    #[cfg(all(feature = "graphics", not(feature = "ascii")))]
+    return Box::new(crate::graphics_render::GraphicsRenderer::new(protocol));
 
-    #[cfg(not(feature = "ascii"))]
+    // Final fallback: noop renderer.
+    #[cfg(not(any(feature = "ascii", feature = "graphics")))]
     Box::new(NoopRenderer)
 }
 
