@@ -119,6 +119,24 @@ pub fn resolve_renderer(#[allow(unused_variables)] protocol: Option<ImageProtoco
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "ascii", feature = "graphics"))]
+    #[test]
+    fn test_fallback_from_graphics_to_ascii() {
+        // GraphicsRenderer with no protocol returns None for all rendering
+        let graphics = crate::graphics_render::GraphicsRenderer::new(None);
+        let ascii = crate::ascii_render::AsciiRenderer;
+
+        let source = "sequenceDiagram\n    A->>B: hello";
+        let result = graphics
+            .render_mermaid(source, 80)
+            .or_else(|| ascii.render_mermaid(source, 80));
+
+        assert!(
+            result.is_some(),
+            "fallback chain should produce output from ascii renderer"
+        );
+    }
+
     #[test]
     fn test_noop_renderer_returns_none() {
         let renderer = NoopRenderer;

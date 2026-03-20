@@ -110,4 +110,20 @@ mod tests {
         assert!(result_str.contains("m=1"), "should have continuation chunks");
         assert!(result_str.contains("m=0"), "should have final chunk");
     }
+
+    #[test]
+    fn test_kitty_encode_contains_valid_base64() {
+        let data = b"Hello, World!";
+        let result = encode_kitty(data, 5, 3);
+        let result_str = String::from_utf8_lossy(&result);
+        // Extract the base64 payload (between ; and ESC\)
+        if let Some(start) = result_str.find(';') {
+            if let Some(end) = result_str.rfind("\x1b\\") {
+                let payload = &result_str[start + 1..end];
+                let decoded = base64::engine::general_purpose::STANDARD.decode(payload);
+                assert!(decoded.is_ok(), "base64 payload should be valid");
+                assert_eq!(decoded.unwrap_or_default(), data);
+            }
+        }
+    }
 }

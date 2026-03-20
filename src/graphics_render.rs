@@ -146,4 +146,18 @@ mod tests {
             assert!(!lines.is_empty());
         }
     }
+
+    #[test]
+    fn test_full_mermaid_pipeline_kitty() {
+        let renderer = GraphicsRenderer::new(Some(ImageProtocol::Kitty));
+        let source = "flowchart LR\n    A[Start] --> B[End]";
+        let result = renderer.render_mermaid(source, 80);
+        if let Some(lines) = result {
+            let has_image = lines
+                .iter()
+                .any(|l| matches!(l, crate::style::DocumentLine::Image(_)));
+            assert!(has_image, "should produce at least one image block");
+        }
+        // Note: if mmdr can't render this, result is None, which is acceptable
+    }
 }

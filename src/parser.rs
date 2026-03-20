@@ -937,6 +937,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_noop_renderer_mermaid_is_raw_code() {
+        let noop = crate::renderer::NoopRenderer;
+        let lines = render("```mermaid\ngraph LR\n    A-->B\n```", 80, &noop);
+        let text: String = lines
+            .iter()
+            .filter_map(|l| {
+                if let crate::style::DocumentLine::Text(line) = l {
+                    Some(line.plain_text())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("graph LR") || text.contains("A-->B"),
+            "mermaid should be shown as raw code, got: {text}"
+        );
+    }
+
     #[cfg(feature = "ascii")]
     #[test]
     fn test_arrow_flow_renders_as_boxes() {
