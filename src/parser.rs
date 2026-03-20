@@ -626,7 +626,7 @@ impl Renderer {
 /// Strip terminal-unsafe control characters from text.
 /// Preserves TAB (0x09), LF (0x0A), CR (0x0D). Removes ESC, BEL, and all
 /// other C0/C1 control codes that could be used for terminal escape injection.
-fn sanitize_control_chars(text: &str) -> String {
+pub(crate) fn sanitize_control_chars(text: &str) -> String {
     if text.bytes().all(|b| b >= 0x20 || b == b'\t' || b == b'\n' || b == b'\r') {
         return text.to_owned();
     }

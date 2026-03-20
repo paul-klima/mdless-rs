@@ -3,9 +3,10 @@
 //! Converts mermaid source into styled terminal lines. Returns `None`
 //! on parse/render failure so the caller can fall back to plain code display.
 
+use crate::parser::sanitize_control_chars;
 use crate::style::{SpanStyle, StyledLine, StyledSpan};
 use crossterm::style::Color;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::UnicodeWidthChar;
 
 /// Attempt to render mermaid `source` as Unicode art constrained to `width` columns.
 ///
@@ -39,23 +40,12 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     Some(lines)
 }
 
-/// Sanitize control characters from figurehead output.
-/// Mirrors `parser::sanitize_control_chars` — figurehead output is external/untrusted.
-fn sanitize_control_chars(text: &str) -> String {
-    if text.bytes().all(|b| b >= 0x20 || b == b'\t' || b == b'\n' || b == b'\r') {
-        return text.to_owned();
-    }
-    text.chars()
-        .filter(|&c| !c.is_control() || c == '\t' || c == '\n' || c == '\r')
-        .collect()
-}
-
 /// Truncate `text` to fit within `max_width` display columns (unicode-aware).
 fn truncate_to_width(text: &str, max_width: usize) -> String {
     let mut result = String::new();
     let mut current_width = 0;
     for ch in text.chars() {
-        let ch_width = UnicodeWidthStr::width(ch.to_string().as_str());
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
         if current_width + ch_width > max_width {
             break;
         }
