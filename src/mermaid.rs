@@ -86,7 +86,6 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 
 /// Strip a leading arrow pattern from `trimmed` text, returning the remainder.
 /// Checks longer patterns first to avoid prefix conflicts.
-#[allow(dead_code)]
 fn strip_arrow_prefix(trimmed: &str) -> Option<&str> {
     for prefix in &["==>", "-->", "\u{2192}", "->", "=>"] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
@@ -97,7 +96,6 @@ fn strip_arrow_prefix(trimmed: &str) -> Option<&str> {
 }
 
 /// Check if a trimmed line starts with a recognized arrow pattern.
-#[allow(dead_code)]
 fn starts_with_arrow(trimmed: &str) -> bool {
     strip_arrow_prefix(trimmed).is_some()
 }
@@ -106,7 +104,6 @@ fn starts_with_arrow(trimmed: &str) -> bool {
 ///
 /// Returns `Some(steps)` where the first element is the title and the rest
 /// are step labels. Returns `None` if there are fewer than 2 arrow steps.
-#[allow(dead_code)]
 pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = source.lines().collect();
 
@@ -146,7 +143,6 @@ pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
 /// whose first non-whitespace token is an arrow pattern (`→`, `->`, `=>`,
 /// `==>`, `-->`), and none of those lines contain code-like characters
 /// (`{`, `}`, `;`).
-#[allow(dead_code)]
 pub fn is_arrow_flow(source: &str) -> bool {
     let lines: Vec<&str> = source.lines().filter(|l| !l.trim().is_empty()).collect();
 
@@ -177,7 +173,6 @@ pub fn is_arrow_flow(source: &str) -> bool {
 ///
 /// Returns `Some(lines)` if the source is detected as an arrow-flow,
 /// or `None` if it doesn't match the heuristic.
-#[allow(dead_code)]
 pub fn render_arrow_flow(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     if !is_arrow_flow(source) {
         return None;
@@ -276,7 +271,6 @@ fn unicode_display_width(s: &str) -> usize {
 
 /// Extracted note information from a mermaid sequence diagram.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct NoteInfo {
     /// The participant name the note is over.
     pub participant: String,
