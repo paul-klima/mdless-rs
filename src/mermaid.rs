@@ -3,16 +3,20 @@
 //! Converts mermaid source into styled terminal lines. Returns `None`
 //! on parse/render failure so the caller can fall back to plain code display.
 
-use crate::parser::sanitize_control_chars;
 use crate::style::{SpanStyle, StyledLine, StyledSpan};
 use crossterm::style::Color;
-use regex::Regex;
 use unicode_width::UnicodeWidthChar;
+
+#[cfg(feature = "ascii")]
+use crate::parser::sanitize_control_chars;
+#[cfg(feature = "ascii")]
+use regex::Regex;
 
 /// Attempt to render mermaid `source` as Unicode art constrained to `width` columns.
 ///
 /// Returns `Some(lines)` on success (including a "mermaid" label as the first line),
 /// or `None` if figurehead cannot parse/render the input.
+#[cfg(feature = "ascii")]
 pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     // Pre-process: strip <br/>, extract notes
     let (cleaned_source, notes) = preprocess_mermaid(source);
@@ -135,6 +139,30 @@ pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
     }
 
     Some(steps)
+}
+
+/// Convert parsed arrow-flow steps into mermaid flowchart syntax.
+///
+/// Takes the output of `parse_arrow_flow()`: first element is the title,
+/// rest are step labels. Produces a `flowchart TD` with sequential edges.
+#[allow(dead_code)]
+pub fn arrow_flow_to_mermaid(steps: &[String]) -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("flowchart TD\n");
+
+    // Node declarations
+    for (i, step) in steps.iter().enumerate() {
+        let escaped = step.replace('"', "#quot;");
+        let _ = writeln!(output, "    N{i}[\"{escaped}\"]");
+    }
+
+    // Sequential edges
+    for i in 0..steps.len().saturating_sub(1) {
+        let _ = writeln!(output, "    N{i} --> N{}", i + 1);
+    }
+
+    output
 }
 
 /// Check whether `source` looks like an arrow-style flow diagram.
@@ -270,6 +298,7 @@ fn unicode_display_width(s: &str) -> usize {
 }
 
 /// Extracted note information from a mermaid sequence diagram.
+#[cfg(feature = "ascii")]
 #[derive(Debug, Clone)]
 pub struct NoteInfo {
     /// The participant name the note is over.
@@ -280,6 +309,7 @@ pub struct NoteInfo {
     pub after_message_index: usize,
 }
 
+#[cfg(feature = "ascii")]
 enum ExtractedNote {
     SingleParticipant {
         participant: String,
@@ -288,6 +318,7 @@ enum ExtractedNote {
     Unsupported,
 }
 
+#[cfg(feature = "ascii")]
 fn try_extract_note(trimmed: &str, br_re: &Regex) -> Option<ExtractedNote> {
     if !trimmed.starts_with("Note ") {
         return None;
@@ -321,6 +352,7 @@ fn try_extract_note(trimmed: &str, br_re: &Regex) -> Option<ExtractedNote> {
 /// extract `Note over` lines for later injection.
 ///
 /// Returns `(cleaned_source, extracted_notes)`.
+#[cfg(feature = "ascii")]
 pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
     let trimmed = source.trim();
     if !trimmed.starts_with("sequenceDiagram") {
@@ -368,6 +400,7 @@ pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
 ///
 /// Returns `Some(modified_output)` if injection succeeded, or `None` if
 /// injection should be skipped (count mismatch or no notes).
+#[cfg(feature = "ascii")]
 pub fn inject_notes(
     rendered: &str,
     notes: &[NoteInfo],
@@ -425,10 +458,12 @@ pub fn inject_notes(
     Some(result_lines.join("\n"))
 }
 
+#[cfg(feature = "ascii")]
 fn find_participant_column(header: &str, participant: &str) -> Option<usize> {
     header.find(participant)
 }
 
+#[cfg(feature = "ascii")]
 fn format_note_box(note_lines: &[String], indent: usize) -> Vec<String> {
     let max_width = note_lines
         .iter()
@@ -457,6 +492,7 @@ fn format_note_box(note_lines: &[String], indent: usize) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_simple_flowchart() {
         let source = "graph TD;\n    A-->B;";
@@ -472,6 +508,7 @@ mod tests {
         assert!(lines.len() > 1);
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_invalid_mermaid_returns_none() {
         let source = "this is not valid mermaid syntax at all !!!@@@";
@@ -479,6 +516,7 @@ mod tests {
         assert!(result.is_none(), "invalid mermaid should return None");
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_width_truncation() {
         let source = "graph LR;\n    A-->B;\n    B-->C;\n    C-->D;\n    D-->E;";
@@ -496,11 +534,13 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_sanitize_strips_control_chars() {
         assert_eq!(sanitize_control_chars("hello\x1bworld"), "helloworld");
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_sanitize_preserves_normal_text() {
         let clean = "normal box ┌─┐";
@@ -524,6 +564,7 @@ mod tests {
         assert_eq!(truncate_to_width("你好世界", 4), "你好");
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_figurehead_panic_returns_none() {
         // figurehead panics on certain sequence diagrams due to a slice
@@ -725,6 +766,7 @@ mod tests {
         assert!(all_text.contains("baseQueryWithReauth"));
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_strip_br_from_messages() {
         let source = "sequenceDiagram\n    A->>B: hello<br/>world\n    B-->>A: foo<br>bar<BR/>baz";
@@ -734,6 +776,7 @@ mod tests {
         assert!(notes.is_empty());
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_extract_note_over() {
         let source =
@@ -746,6 +789,7 @@ mod tests {
         assert_eq!(notes[0].after_message_index, 0);
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_extract_note_with_br() {
         let source = "sequenceDiagram\n    A->>B: msg\n    Note over B: line1<br/>line2<br/>line3";
@@ -754,6 +798,7 @@ mod tests {
         assert_eq!(notes[0].lines, vec!["line1", "line2", "line3"]);
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_note_left_right_stripped_not_injected() {
         let source = "sequenceDiagram\n    A->>B: msg\n    Note left of A: ignored\n    Note right of B: also ignored";
@@ -763,6 +808,7 @@ mod tests {
         assert!(notes.is_empty());
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_note_over_multi_participant_stripped() {
         let source = "sequenceDiagram\n    A->>B: msg\n    Note over A,B: spanning note";
@@ -771,6 +817,7 @@ mod tests {
         assert!(notes.is_empty());
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_non_sequence_passthrough() {
         let source = "graph TD;\n    A-->B;";
@@ -779,6 +826,7 @@ mod tests {
         assert!(notes.is_empty());
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_message_count_after_preprocess() {
         let source =
@@ -791,6 +839,7 @@ mod tests {
         assert_eq!(msg_count, 3);
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_inject_notes_basic() {
         let rendered = "┌──────┐    ┌─────┐\n│ Alice │    │ Bob │\n└──────┘    └─────┘\n    │───Hello───▶\n    │           │\n    ◀╌╌╌╌Hi╌╌╌╌╌│\n    │           │";
@@ -806,6 +855,7 @@ mod tests {
         assert!(output.contains('┌'), "note should have box border");
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_inject_notes_skipped_on_count_mismatch() {
         let rendered = "┌──────┐\n│ Alice │\n└──────┘\n    │───Hello───▶";
@@ -818,6 +868,7 @@ mod tests {
         assert!(result.is_none(), "should skip injection on count mismatch");
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_inject_notes_empty_notes() {
         let rendered = "some output";
@@ -825,6 +876,7 @@ mod tests {
         assert!(result.is_none());
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_mermaid_with_notes_and_br() {
         let source = "sequenceDiagram\n    participant A\n    participant B\n    A->>B: hello<br/>world\n    Note over A: thinking<br/>hard\n    B-->>A: reply";
@@ -840,6 +892,7 @@ mod tests {
         assert!(all_text.contains('B'));
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_mermaid_br_stripped_from_messages() {
         let source = "sequenceDiagram\n    A->>B: first<br/>second\n    B-->>A: third<br/>fourth\n    A->>B: fifth";
@@ -855,6 +908,7 @@ mod tests {
         assert!(!all_text.contains("<br>"));
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_inject_notes_multiline_note() {
         let rendered = "┌──────┐    ┌─────┐\n│ Alice │    │ Bob │\n└──────┘    └─────┘\n    │───Hello───▶\n    │           │";
@@ -871,6 +925,7 @@ mod tests {
         assert!(output.contains("line3"));
     }
 
+    #[cfg(feature = "ascii")]
     #[test]
     fn test_sepa_sequence_diagram() {
         let source = r#"sequenceDiagram
@@ -916,5 +971,50 @@ mod tests {
         assert!(all_text.contains("baseQueryWithReauth"));
         assert!(all_text.contains('┌'));
         assert!(all_text.contains('▼'));
+    }
+
+    #[test]
+    fn test_arrow_flow_to_mermaid_basic() {
+        let steps = vec![
+            "SEPA Payment Flow".to_string(),
+            "Validate IBAN".to_string(),
+            "Check Balance".to_string(),
+            "Submit Transfer".to_string(),
+        ];
+        let result = arrow_flow_to_mermaid(&steps);
+        assert!(result.contains("flowchart TD"));
+        assert!(result.contains("N0[\"SEPA Payment Flow\"]"));
+        assert!(result.contains("N1[\"Validate IBAN\"]"));
+        assert!(result.contains("N0 --> N1"));
+        assert!(result.contains("N2 --> N3"));
+    }
+
+    #[test]
+    fn test_arrow_flow_to_mermaid_escapes_quotes() {
+        let steps = vec![
+            "Title".to_string(),
+            "Step with \"quotes\"".to_string(),
+            "Another step".to_string(),
+            "Final".to_string(),
+        ];
+        let result = arrow_flow_to_mermaid(&steps);
+        assert!(!result.contains("\"quotes\""), "double quotes inside labels must be escaped");
+        assert!(result.contains("#quot;"));
+    }
+
+    #[test]
+    fn test_arrow_flow_to_mermaid_empty() {
+        let steps: Vec<String> = vec![];
+        let result = arrow_flow_to_mermaid(&steps);
+        assert!(result.contains("flowchart TD"));
+        assert!(!result.contains("-->"));
+    }
+
+    #[test]
+    fn test_arrow_flow_to_mermaid_single() {
+        let steps = vec!["Only Title".to_string()];
+        let result = arrow_flow_to_mermaid(&steps);
+        assert!(result.contains("N0[\"Only Title\"]"));
+        assert!(!result.contains("-->"));
     }
 }
