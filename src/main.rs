@@ -9,6 +9,8 @@ mod search;
 mod style;
 mod table;
 mod wrap;
+#[cfg(feature = "mermaid")]
+mod mermaid;
 
 use std::io::{self, IsTerminal, Read, Write};
 
