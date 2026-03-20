@@ -347,6 +347,99 @@ pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
     (cleaned_lines.join("\n"), notes)
 }
 
+/// Inject note boxes into figurehead's rendered output.
+///
+/// Returns `Some(modified_output)` if injection succeeded, or `None` if
+/// injection should be skipped (count mismatch or no notes).
+#[allow(dead_code)]
+pub fn inject_notes(
+    rendered: &str,
+    notes: &[NoteInfo],
+    expected_message_count: usize,
+) -> Option<String> {
+    if notes.is_empty() {
+        return None;
+    }
+
+    let rendered_lines: Vec<&str> = rendered.lines().collect();
+    let arrow_count = rendered_lines
+        .iter()
+        .filter(|l| (l.contains("───") && l.contains('▶')) || l.contains("╌╌╌"))
+        .count();
+
+    if arrow_count != expected_message_count {
+        return None;
+    }
+
+    let header_line = rendered_lines.first().unwrap_or(&"");
+
+    let mut result_lines: Vec<String> = Vec::new();
+    let mut current_arrow: usize = 0;
+
+    for line in &rendered_lines {
+        result_lines.push((*line).to_owned());
+
+        let is_arrow =
+            (line.contains("───") && line.contains('▶')) || line.contains("╌╌╌");
+
+        if is_arrow {
+            for note in notes {
+                if note.after_message_index == current_arrow {
+                    let indent =
+                        find_participant_column(header_line, &note.participant)
+                            .unwrap_or(4);
+                    let note_box = format_note_box(&note.lines, indent);
+                    for note_line in &note_box {
+                        result_lines.push(note_line.clone());
+                    }
+                }
+            }
+            current_arrow += 1;
+        }
+    }
+
+    for note in notes {
+        if note.after_message_index >= current_arrow {
+            let indent = find_participant_column(header_line, &note.participant)
+                .unwrap_or(4);
+            let note_box = format_note_box(&note.lines, indent);
+            for note_line in &note_box {
+                result_lines.push(note_line.clone());
+            }
+        }
+    }
+
+    Some(result_lines.join("\n"))
+}
+
+fn find_participant_column(header: &str, participant: &str) -> Option<usize> {
+    header.find(participant)
+}
+
+fn format_note_box(note_lines: &[String], indent: usize) -> Vec<String> {
+    let max_width = note_lines
+        .iter()
+        .map(|l| unicode_display_width(l))
+        .max()
+        .unwrap_or(0);
+    let inner_width = max_width + 2;
+    let pad = " ".repeat(indent);
+
+    let mut box_lines = Vec::new();
+
+    box_lines.push(format!("{pad}┌{}┐", "─".repeat(inner_width)));
+
+    for line in note_lines {
+        let line_width = unicode_display_width(line);
+        let right_pad = inner_width.saturating_sub(line_width + 2);
+        box_lines.push(format!("{pad}│ {}{} │", line, " ".repeat(right_pad)));
+    }
+
+    box_lines.push(format!("{pad}└{}┘", "─".repeat(inner_width)));
+
+    box_lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,5 +779,55 @@ mod tests {
             .filter(|l| l.contains("->>") || l.contains("-->>"))
             .count();
         assert_eq!(msg_count, 3);
+    }
+
+    #[test]
+    fn test_inject_notes_basic() {
+        let rendered = "┌──────┐    ┌─────┐\n│ Alice │    │ Bob │\n└──────┘    └─────┘\n    │───Hello───▶\n    │           │\n    ◀╌╌╌╌Hi╌╌╌╌╌│\n    │           │";
+        let notes = vec![NoteInfo {
+            participant: "Alice".to_owned(),
+            lines: vec!["thinking".to_owned()],
+            after_message_index: 0,
+        }];
+        let result = inject_notes(rendered, &notes, 2);
+        assert!(result.is_some());
+        let output = result.unwrap();
+        assert!(output.contains("thinking"), "note text should be injected");
+        assert!(output.contains('┌'), "note should have box border");
+    }
+
+    #[test]
+    fn test_inject_notes_skipped_on_count_mismatch() {
+        let rendered = "┌──────┐\n│ Alice │\n└──────┘\n    │───Hello───▶";
+        let notes = vec![NoteInfo {
+            participant: "Alice".to_owned(),
+            lines: vec!["note".to_owned()],
+            after_message_index: 0,
+        }];
+        let result = inject_notes(rendered, &notes, 3);
+        assert!(result.is_none(), "should skip injection on count mismatch");
+    }
+
+    #[test]
+    fn test_inject_notes_empty_notes() {
+        let rendered = "some output";
+        let result = inject_notes(rendered, &[], 0);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_inject_notes_multiline_note() {
+        let rendered = "┌──────┐    ┌─────┐\n│ Alice │    │ Bob │\n└──────┘    └─────┘\n    │───Hello───▶\n    │           │";
+        let notes = vec![NoteInfo {
+            participant: "Alice".to_owned(),
+            lines: vec!["line1".to_owned(), "line2".to_owned(), "line3".to_owned()],
+            after_message_index: 0,
+        }];
+        let result = inject_notes(rendered, &notes, 1);
+        assert!(result.is_some());
+        let output = result.unwrap();
+        assert!(output.contains("line1"));
+        assert!(output.contains("line2"));
+        assert!(output.contains("line3"));
     }
 }
