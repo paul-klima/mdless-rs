@@ -28,13 +28,19 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     let mut lines = Vec::new();
 
     // "mermaid" label line
-    lines.push(StyledLine::new(vec![StyledSpan::new("mermaid", label_style)]));
+    lines.push(StyledLine::new(vec![StyledSpan::new(
+        "mermaid",
+        label_style,
+    )]));
 
     // Diagram lines — sanitize, truncate, style
     for line in rendered.lines() {
         let clean = sanitize_control_chars(line);
         let truncated = truncate_to_width(&clean, width);
-        lines.push(StyledLine::new(vec![StyledSpan::new(truncated, diagram_style)]));
+        lines.push(StyledLine::new(vec![StyledSpan::new(
+            truncated,
+            diagram_style,
+        )]));
     }
 
     Some(lines)
@@ -63,7 +69,10 @@ mod tests {
     fn test_render_simple_flowchart() {
         let source = "graph TD;\n    A-->B;";
         let result = render_mermaid(source, 80);
-        assert!(result.is_some(), "simple flowchart should render successfully");
+        assert!(
+            result.is_some(),
+            "simple flowchart should render successfully"
+        );
         let lines = result.unwrap();
         // First line should be the "mermaid" label
         assert!(lines[0].plain_text().contains("mermaid"));

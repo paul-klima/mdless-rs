@@ -3,14 +3,14 @@ mod cli;
 mod help;
 mod highlight;
 mod input;
+#[cfg(feature = "mermaid")]
+mod mermaid;
 mod pager;
 mod parser;
 mod search;
 mod style;
 mod table;
 mod wrap;
-#[cfg(feature = "mermaid")]
-mod mermaid;
 
 use std::io::{self, IsTerminal, Read, Write};
 
@@ -34,8 +34,7 @@ fn main() -> Result<()> {
                 MAX_INPUT_BYTES
             );
         }
-        let file = std::fs::File::open(&path)
-            .with_context(|| format!("Failed to open {path}"))?;
+        let file = std::fs::File::open(&path).with_context(|| format!("Failed to open {path}"))?;
         let mut content = String::new();
         file.take(MAX_INPUT_BYTES)
             .read_to_string(&mut content)

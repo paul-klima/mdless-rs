@@ -472,17 +472,16 @@ impl Renderer {
 
                 // Try mermaid rendering when feature is enabled
                 #[cfg(feature = "mermaid")]
-                let mermaid_lines = if lang == "mermaid" {
+                let rendered_lines = if lang == "mermaid" {
                     let available_width = self.content_width().saturating_sub(2);
                     crate::mermaid::render_mermaid(&code, available_width)
                 } else {
                     None
-                };
-                #[cfg(not(feature = "mermaid"))]
-                let mermaid_lines: Option<Vec<StyledLine>> = None;
+                }
+                .unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
 
-                let rendered_lines = mermaid_lines
-                    .unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
+                #[cfg(not(feature = "mermaid"))]
+                let rendered_lines = self.highlighter.highlight_code(&code, &lang);
 
                 for hl_line in rendered_lines {
                     let mut prefixed: Vec<_> = (0..bq_depth)
@@ -639,8 +638,11 @@ impl Renderer {
 /// Strip terminal-unsafe control characters from text.
 /// Preserves TAB (0x09), LF (0x0A), CR (0x0D). Removes ESC, BEL, and all
 /// other C0/C1 control codes that could be used for terminal escape injection.
-pub(crate) fn sanitize_control_chars(text: &str) -> String {
-    if text.bytes().all(|b| b >= 0x20 || b == b'\t' || b == b'\n' || b == b'\r') {
+pub fn sanitize_control_chars(text: &str) -> String {
+    if text
+        .bytes()
+        .all(|b| b >= 0x20 || b == b'\t' || b == b'\n' || b == b'\r')
+    {
         return text.to_owned();
     }
     text.chars()
@@ -828,7 +830,10 @@ mod tests {
 
     #[test]
     fn test_sanitize_strips_esc() {
-        assert_eq!(sanitize_control_chars("hello\x1b]0;PWN\x07world"), "hello]0;PWNworld");
+        assert_eq!(
+            sanitize_control_chars("hello\x1b]0;PWN\x07world"),
+            "hello]0;PWNworld"
+        );
     }
 
     #[test]
@@ -847,7 +852,11 @@ mod tests {
     fn test_escape_injection_in_text() {
         let md = "before\x1b]0;PWNED\x07after";
         let lines = render(md, 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
         assert!(text.contains("]0;PWNED"));
@@ -857,7 +866,11 @@ mod tests {
     fn test_escape_injection_in_code_block() {
         let md = "```\n\x1b]0;PWNED\x07\n```";
         let lines = render(md, 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
     }
@@ -866,7 +879,11 @@ mod tests {
     fn test_escape_injection_in_link_url() {
         let md = "[click](http://example.com\x1b]0;PWNED\x07)";
         let lines = render(md, 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
     }
@@ -876,19 +893,34 @@ mod tests {
     fn test_mermaid_code_block_renders_diagram() {
         let md = "```mermaid\ngraph TD;\n    A-->B;\n```\n";
         let lines = super::render(md, 80);
-        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         // Should contain the "mermaid" label
-        assert!(text.contains("mermaid"), "output should contain mermaid label");
+        assert!(
+            text.contains("mermaid"),
+            "output should contain mermaid label"
+        );
         // Rendered output should contain box-drawing characters (from figurehead),
         // not the raw source. If this fails, figurehead couldn't render the input.
-        let has_box_drawing = text.chars().any(|c| matches!(c, '┌'..='┘' | '─' | '│' | '├' | '┤' | '┬' | '┴' | '┼'));
-        assert!(has_box_drawing, "rendered diagram should contain box-drawing characters");
+        let has_box_drawing = text
+            .chars()
+            .any(|c| matches!(c, '┌'..='┘' | '─' | '│' | '├' | '┤' | '┬' | '┴' | '┼'));
+        assert!(
+            has_box_drawing,
+            "rendered diagram should contain box-drawing characters"
+        );
     }
 
     #[test]
     fn test_mermaid_code_block_without_feature_renders_as_code() {
         let md = "```mermaid\ngraph TD;\n    A-->B;\n```\n";
         let lines = super::render(md, 80);
-        assert!(!lines.is_empty(), "mermaid code block should produce output");
+        assert!(
+            !lines.is_empty(),
+            "mermaid code block should produce output"
+        );
     }
 }
