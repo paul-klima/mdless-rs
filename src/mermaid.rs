@@ -12,7 +12,31 @@ use unicode_width::UnicodeWidthStr;
 /// Returns `Some(lines)` on success (including a "mermaid" label as the first line),
 /// or `None` if figurehead cannot parse/render the input.
 pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
-    None // Stub: always falls back. Implementation in Task 3.
+    let rendered = figurehead::render(source).ok()?;
+
+    let label_style = SpanStyle {
+        fg: Some(Color::DarkGrey),
+        dim: true,
+        ..Default::default()
+    };
+    let diagram_style = SpanStyle {
+        fg: Some(Color::Cyan),
+        ..Default::default()
+    };
+
+    let mut lines = Vec::new();
+
+    // "mermaid" label line
+    lines.push(StyledLine::new(vec![StyledSpan::new("mermaid", label_style)]));
+
+    // Diagram lines — sanitize, truncate, style
+    for line in rendered.lines() {
+        let clean = sanitize_control_chars(line);
+        let truncated = truncate_to_width(&clean, width);
+        lines.push(StyledLine::new(vec![StyledSpan::new(truncated, diagram_style)]));
+    }
+
+    Some(lines)
 }
 
 /// Sanitize control characters from figurehead output.
