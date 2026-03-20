@@ -467,11 +467,24 @@ impl Renderer {
                 let lang = std::mem::take(&mut self.code_lang);
                 self.block_stack.pop();
 
-                let highlighted = self.highlighter.highlight_code(&code, &lang);
                 let indent = self.block_indent();
                 let bq_depth = self.blockquote_depth();
 
-                for hl_line in highlighted {
+                // Try mermaid rendering when feature is enabled
+                #[cfg(feature = "mermaid")]
+                let mermaid_lines = if lang == "mermaid" {
+                    let available_width = self.content_width().saturating_sub(2);
+                    crate::mermaid::render_mermaid(&code, available_width)
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "mermaid"))]
+                let mermaid_lines: Option<Vec<StyledLine>> = None;
+
+                let rendered_lines = mermaid_lines
+                    .unwrap_or_else(|| self.highlighter.highlight_code(&code, &lang));
+
+                for hl_line in rendered_lines {
                     let mut prefixed: Vec<_> = (0..bq_depth)
                         .map(|_| Self::blockquote_gutter_span())
                         .collect();
@@ -856,5 +869,26 @@ mod tests {
         let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
+    }
+
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn test_mermaid_code_block_renders_diagram() {
+        let md = "```mermaid\ngraph TD;\n    A-->B;\n```\n";
+        let lines = super::render(md, 80);
+        let text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        // Should contain the "mermaid" label
+        assert!(text.contains("mermaid"), "output should contain mermaid label");
+        // Rendered output should contain box-drawing characters (from figurehead),
+        // not the raw source. If this fails, figurehead couldn't render the input.
+        let has_box_drawing = text.chars().any(|c| matches!(c, '┌'..='┘' | '─' | '│' | '├' | '┤' | '┬' | '┴' | '┼'));
+        assert!(has_box_drawing, "rendered diagram should contain box-drawing characters");
+    }
+
+    #[test]
+    fn test_mermaid_code_block_without_feature_renders_as_code() {
+        let md = "```mermaid\ngraph TD;\n    A-->B;\n```\n";
+        let lines = super::render(md, 80);
+        assert!(!lines.is_empty(), "mermaid code block should produce output");
     }
 }
