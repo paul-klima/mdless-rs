@@ -5,6 +5,8 @@ mod highlight;
 mod input;
 #[cfg(feature = "ascii")]
 mod mermaid;
+#[cfg(feature = "graphics")]
+mod protocols;
 mod pager;
 mod parser;
 mod renderer;
