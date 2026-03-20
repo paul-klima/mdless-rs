@@ -14,11 +14,29 @@ use unicode_width::UnicodeWidthChar;
 /// Returns `Some(lines)` on success (including a "mermaid" label as the first line),
 /// or `None` if figurehead cannot parse/render the input.
 pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
-    // figurehead can panic on certain inputs (e.g. sequence diagrams with
-    // edge-case layouts), so catch panics and fall back to plain code display.
-    let rendered = std::panic::catch_unwind(|| figurehead::render(source))
+    // Pre-process: strip <br/>, extract notes
+    let (cleaned_source, notes) = preprocess_mermaid(source);
+
+    // Count expected messages in cleaned source for validation
+    let expected_messages = cleaned_source
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.contains("->>") || t.contains("-->>")
+        })
+        .count();
+
+    // figurehead can panic on certain inputs, so catch panics
+    let rendered = std::panic::catch_unwind(|| figurehead::render(&cleaned_source))
         .ok()?
         .ok()?;
+
+    // Post-process: inject notes if possible
+    let final_rendered = if notes.is_empty() {
+        rendered
+    } else {
+        inject_notes(&rendered, &notes, expected_messages).unwrap_or(rendered)
+    };
 
     let label_style = SpanStyle {
         fg: Some(Color::DarkGrey),
@@ -39,7 +57,7 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     )]));
 
     // Diagram lines — sanitize, truncate, style
-    for line in rendered.lines() {
+    for line in final_rendered.lines() {
         let clean = sanitize_control_chars(line);
         let truncated = truncate_to_width(&clean, width);
         lines.push(StyledLine::new(vec![StyledSpan::new(
@@ -303,7 +321,6 @@ fn try_extract_note(trimmed: &str, br_re: &Regex) -> Option<ExtractedNote> {
 /// extract `Note over` lines for later injection.
 ///
 /// Returns `(cleaned_source, extracted_notes)`.
-#[allow(dead_code)]
 pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
     let trimmed = source.trim();
     if !trimmed.starts_with("sequenceDiagram") {
@@ -351,7 +368,6 @@ pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
 ///
 /// Returns `Some(modified_output)` if injection succeeded, or `None` if
 /// injection should be skipped (count mismatch or no notes).
-#[allow(dead_code)]
 pub fn inject_notes(
     rendered: &str,
     notes: &[NoteInfo],
@@ -813,6 +829,36 @@ mod tests {
         let rendered = "some output";
         let result = inject_notes(rendered, &[], 0);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_render_mermaid_with_notes_and_br() {
+        let source = "sequenceDiagram\n    participant A\n    participant B\n    A->>B: hello<br/>world\n    Note over A: thinking<br/>hard\n    B-->>A: reply";
+        let result = render_mermaid(source, 120);
+        assert!(result.is_some(), "sequence with notes should render");
+        let all_text: String = result
+            .unwrap()
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains('A'));
+        assert!(all_text.contains('B'));
+    }
+
+    #[test]
+    fn test_render_mermaid_br_stripped_from_messages() {
+        let source = "sequenceDiagram\n    A->>B: first<br/>second\n    B-->>A: third<br/>fourth\n    A->>B: fifth";
+        let result = render_mermaid(source, 120);
+        assert!(result.is_some());
+        let all_text: String = result
+            .unwrap()
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!all_text.contains("<br/>"));
+        assert!(!all_text.contains("<br>"));
     }
 
     #[test]
