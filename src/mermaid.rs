@@ -227,7 +227,11 @@ fn render_boxes(steps: &[String], width: usize) -> Vec<StyledLine> {
         lines.push(StyledLine::new(vec![StyledSpan::new(top, box_style)]));
 
         // Content
-        let content = format!("\u{2502} {}{} \u{2502}", display_text, " ".repeat(pad_right));
+        let content = format!(
+            "\u{2502} {}{} \u{2502}",
+            display_text,
+            " ".repeat(pad_right)
+        );
         lines.push(StyledLine::new(vec![StyledSpan::new(
             truncate_to_width(&content, width),
             box_style,
@@ -250,7 +254,9 @@ fn render_boxes(steps: &[String], width: usize) -> Vec<StyledLine> {
             let pipe_line = format!("{}\u{2502}", " ".repeat(pipe_pad));
             lines.push(StyledLine::new(vec![StyledSpan::new(pipe_line, box_style)]));
             let arrow_line = format!("{}\u{25bc}", " ".repeat(pipe_pad));
-            lines.push(StyledLine::new(vec![StyledSpan::new(arrow_line, box_style)]));
+            lines.push(StyledLine::new(vec![StyledSpan::new(
+                arrow_line, box_style,
+            )]));
         } else {
             // Last box: plain bottom
             let bottom = format!("\u{2514}{}\u{2518}", "\u{2500}".repeat(inner_width));
@@ -395,15 +401,13 @@ pub fn inject_notes(
     for line in &rendered_lines {
         result_lines.push((*line).to_owned());
 
-        let is_arrow =
-            (line.contains("───") && line.contains('▶')) || line.contains("╌╌╌");
+        let is_arrow = (line.contains("───") && line.contains('▶')) || line.contains("╌╌╌");
 
         if is_arrow {
             for note in notes {
                 if note.after_message_index == current_arrow {
                     let indent =
-                        find_participant_column(header_line, &note.participant)
-                            .unwrap_or(4);
+                        find_participant_column(header_line, &note.participant).unwrap_or(4);
                     let note_box = format_note_box(&note.lines, indent);
                     for note_line in &note_box {
                         result_lines.push(note_line.clone());
@@ -416,8 +420,7 @@ pub fn inject_notes(
 
     for note in notes {
         if note.after_message_index >= current_arrow {
-            let indent = find_participant_column(header_line, &note.participant)
-                .unwrap_or(4);
+            let indent = find_participant_column(header_line, &note.participant).unwrap_or(4);
             let note_box = format_note_box(&note.lines, indent);
             for note_line in &note_box {
                 result_lines.push(note_line.clone());
@@ -627,10 +630,7 @@ mod tests {
         let flow = parse_arrow_flow(source);
         assert!(flow.is_some());
         let steps = flow.unwrap();
-        assert_eq!(
-            steps,
-            vec!["Flow", "step1", "step2", "step3", "step4"]
-        );
+        assert_eq!(steps, vec!["Flow", "step1", "step2", "step3", "step4"]);
     }
 
     #[test]
@@ -639,10 +639,7 @@ mod tests {
         let flow = parse_arrow_flow(source);
         assert!(flow.is_some());
         let steps = flow.unwrap();
-        assert_eq!(
-            steps,
-            vec!["Flow", "step1 continued", "step2", "step3"]
-        );
+        assert_eq!(steps, vec!["Flow", "step1 continued", "step2", "step3"]);
     }
 
     #[test]
@@ -745,7 +742,8 @@ mod tests {
 
     #[test]
     fn test_extract_note_over() {
-        let source = "sequenceDiagram\n    A->>B: msg1\n    Note over A: note text\n    B-->>A: msg2";
+        let source =
+            "sequenceDiagram\n    A->>B: msg1\n    Note over A: note text\n    B-->>A: msg2";
         let (cleaned, notes) = preprocess_mermaid(source);
         assert!(!cleaned.contains("Note over"));
         assert_eq!(notes.len(), 1);
@@ -789,9 +787,11 @@ mod tests {
 
     #[test]
     fn test_message_count_after_preprocess() {
-        let source = "sequenceDiagram\n    A->>B: m1\n    Note over A: note\n    B-->>A: m2\n    A->>B: m3";
+        let source =
+            "sequenceDiagram\n    A->>B: m1\n    Note over A: note\n    B-->>A: m2\n    A->>B: m3";
         let (cleaned, _) = preprocess_mermaid(source);
-        let msg_count = cleaned.lines()
+        let msg_count = cleaned
+            .lines()
             .filter(|l| l.contains("->>") || l.contains("-->>"))
             .count();
         assert_eq!(msg_count, 3);
@@ -875,5 +875,52 @@ mod tests {
         assert!(output.contains("line1"));
         assert!(output.contains("line2"));
         assert!(output.contains("line3"));
+    }
+
+    #[test]
+    fn test_sepa_sequence_diagram() {
+        let source = r#"sequenceDiagram
+    participant User
+    participant Webapp
+    participant SDK
+    participant API
+    User->>Webapp: confirmPayment(clientSecret)
+    Note over Webapp: buildPaymentData()<br/>Extract IBAN<br/>Build billing details
+    Webapp->>SDK: ConfirmPaymentIntentParams
+    SDK->>API: POST /v1/payment_methods
+    API-->>SDK: status processing
+    SDK-->>Webapp: PaymentIntent result
+    Webapp-->>User: Handle result"#;
+        let result = render_mermaid(source, 120);
+        assert!(result.is_some(), "SEPA sequence should render");
+        let lines = result.unwrap();
+        assert!(lines.len() > 5, "should produce multiple lines");
+        let all_text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("mermaid"));
+        assert!(all_text.contains("User"));
+        assert!(all_text.contains("Webapp"));
+    }
+
+    #[test]
+    fn test_firebase_arrow_flow() {
+        let source = "Firebase Auth (signIn/signUp)\n    → getIdToken()\n    → Bearer token in prepareHeaders\n    → API calls to app-api.example.com\n    → baseQueryWithReauth handles token refresh";
+        let result = render_arrow_flow(source, 80);
+        assert!(result.is_some(), "Firebase flow should render");
+        let lines = result.unwrap();
+        let all_text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("flow"));
+        assert!(all_text.contains("Firebase Auth"));
+        assert!(all_text.contains("getIdToken()"));
+        assert!(all_text.contains("baseQueryWithReauth"));
+        assert!(all_text.contains('┌'));
+        assert!(all_text.contains('▼'));
     }
 }

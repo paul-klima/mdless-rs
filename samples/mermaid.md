@@ -66,3 +66,27 @@ pie title Pets
     "Cats" : 85
     "Rats" : 15
 ```
+
+## Sequence Diagram with Notes and BR
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Webapp
+    participant SDK
+    User->>Webapp: confirmPayment<br/>with params
+    Note over Webapp: buildPaymentData()<br/>Extract IBAN<br/>Build billing
+    Webapp->>SDK: ConfirmParams
+    SDK-->>Webapp: result
+    Webapp-->>User: Handle result
+```
+
+## Arrow-Style Flow (untagged code block)
+
+```
+Firebase Auth (signIn/signUp)
+    → getIdToken()
+    → Bearer token in prepareHeaders
+    → API calls to app-api.example.com
+    → baseQueryWithReauth handles token refresh
+```

@@ -932,7 +932,8 @@ mod tests {
     #[cfg(feature = "mermaid")]
     #[test]
     fn test_arrow_flow_renders_as_boxes() {
-        let md = "```\nFirebase Auth\n    → getIdToken()\n    → Bearer token\n    → API calls\n```\n";
+        let md =
+            "```\nFirebase Auth\n    → getIdToken()\n    → Bearer token\n    → API calls\n```\n";
         let lines = super::render(md, 80);
         let text: String = lines
             .iter()
@@ -948,7 +949,8 @@ mod tests {
     #[cfg(feature = "mermaid")]
     #[test]
     fn test_untagged_code_not_misdetected() {
-        let md = "```\nfn example()\n-> Result<(), Error> {\n    do_something()?;\n    Ok(())\n}\n```\n";
+        let md =
+            "```\nfn example()\n-> Result<(), Error> {\n    do_something()?;\n    Ok(())\n}\n```\n";
         let lines = super::render(md, 80);
         let text: String = lines
             .iter()
