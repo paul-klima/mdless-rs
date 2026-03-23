@@ -55,9 +55,7 @@ impl DiagramRenderer for NoopRenderer {
 #[cfg(feature = "graphics")]
 fn detect_protocol_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<ImageProtocol> {
     // Kitty: KITTY_WINDOW_ID set, or TERM=xterm-kitty
-    if lookup("KITTY_WINDOW_ID").is_some()
-        || lookup("TERM").as_deref() == Some("xterm-kitty")
-    {
+    if lookup("KITTY_WINDOW_ID").is_some() || lookup("TERM").as_deref() == Some("xterm-kitty") {
         return Some(ImageProtocol::Kitty);
     }
 
@@ -193,7 +191,10 @@ mod tests {
                 _ => None,
             }
         };
-        assert_eq!(detect_protocol_from_lookup(lookup), Some(ImageProtocol::Kitty));
+        assert_eq!(
+            detect_protocol_from_lookup(lookup),
+            Some(ImageProtocol::Kitty)
+        );
     }
 
     #[cfg(feature = "graphics")]
@@ -205,7 +206,10 @@ mod tests {
                 _ => None,
             }
         };
-        assert_eq!(detect_protocol_from_lookup(lookup), Some(ImageProtocol::Kitty));
+        assert_eq!(
+            detect_protocol_from_lookup(lookup),
+            Some(ImageProtocol::Kitty)
+        );
     }
 
     #[cfg(feature = "graphics")]
@@ -217,7 +221,10 @@ mod tests {
                 _ => None,
             }
         };
-        assert_eq!(detect_protocol_from_lookup(lookup), Some(ImageProtocol::ITerm2));
+        assert_eq!(
+            detect_protocol_from_lookup(lookup),
+            Some(ImageProtocol::ITerm2)
+        );
     }
 
     #[cfg(feature = "graphics")]
@@ -229,7 +236,10 @@ mod tests {
                 _ => None,
             }
         };
-        assert_eq!(detect_protocol_from_lookup(lookup), Some(ImageProtocol::ITerm2));
+        assert_eq!(
+            detect_protocol_from_lookup(lookup),
+            Some(ImageProtocol::ITerm2)
+        );
     }
 
     #[cfg(feature = "graphics")]
