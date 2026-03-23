@@ -49,6 +49,38 @@ impl DiagramRenderer for NoopRenderer {
     }
 }
 
+/// Detect protocol using the given env-var lookup function.
+///
+/// Testable core logic — accepts any `Fn(&str) -> Option<String>`.
+#[cfg(feature = "graphics")]
+fn detect_protocol_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<ImageProtocol> {
+    // Kitty: KITTY_WINDOW_ID set, or TERM=xterm-kitty
+    if lookup("KITTY_WINDOW_ID").is_some()
+        || lookup("TERM").as_deref() == Some("xterm-kitty")
+    {
+        return Some(ImageProtocol::Kitty);
+    }
+
+    // iTerm2: TERM_PROGRAM=iTerm.app or LC_TERMINAL=iTerm2
+    if lookup("TERM_PROGRAM").as_deref() == Some("iTerm.app")
+        || lookup("LC_TERMINAL").as_deref() == Some("iTerm2")
+    {
+        return Some(ImageProtocol::ITerm2);
+    }
+
+    // Sixel detection deferred
+    None
+}
+
+/// Detect protocol from environment variables only (no TTY check).
+///
+/// Used by `--info` to report correctly even when stdout is redirected.
+#[cfg(feature = "graphics")]
+#[allow(dead_code)]
+pub fn detect_protocol_from_env() -> Option<ImageProtocol> {
+    detect_protocol_from_lookup(|name| std::env::var(name).ok())
+}
+
 /// Detect the image protocol supported by the current terminal.
 ///
 /// When the `graphics` feature is compiled and stdout is a terminal, probes
@@ -62,22 +94,7 @@ pub fn detect_protocol() -> Option<ImageProtocol> {
         return None;
     }
 
-    // Kitty: KITTY_WINDOW_ID set, or TERM=xterm-kitty
-    if std::env::var("KITTY_WINDOW_ID").is_ok()
-        || std::env::var("TERM").ok().as_deref() == Some("xterm-kitty")
-    {
-        return Some(ImageProtocol::Kitty);
-    }
-
-    // iTerm2: TERM_PROGRAM=iTerm.app or LC_TERMINAL=iTerm2
-    if std::env::var("TERM_PROGRAM").ok().as_deref() == Some("iTerm.app")
-        || std::env::var("LC_TERMINAL").ok().as_deref() == Some("iTerm2")
-    {
-        return Some(ImageProtocol::ITerm2);
-    }
-
-    // Sixel detection deferred
-    None
+    detect_protocol_from_env()
 }
 
 /// Detect the image protocol supported by the current terminal.
@@ -86,6 +103,15 @@ pub fn detect_protocol() -> Option<ImageProtocol> {
 #[cfg(not(feature = "graphics"))]
 #[allow(dead_code)]
 pub const fn detect_protocol() -> Option<ImageProtocol> {
+    None
+}
+
+/// Detect protocol from environment variables only (no TTY check).
+///
+/// Returns `None` when the `graphics` feature is not compiled.
+#[cfg(not(feature = "graphics"))]
+#[allow(dead_code)]
+pub const fn detect_protocol_from_env() -> Option<ImageProtocol> {
     None
 }
 
@@ -156,5 +182,67 @@ mod tests {
         let proto = ImageProtocol::Kitty;
         assert_eq!(proto, ImageProtocol::Kitty);
         assert_ne!(proto, ImageProtocol::ITerm2);
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn test_detect_protocol_from_lookup_kitty_window_id() {
+        let lookup = |name: &str| -> Option<String> {
+            match name {
+                "KITTY_WINDOW_ID" => Some("1".to_owned()),
+                _ => None,
+            }
+        };
+        assert_eq!(detect_protocol_from_lookup(lookup), Some(ImageProtocol::Kitty));
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn test_detect_protocol_from_lookup_xterm_kitty() {
+        let lookup = |name: &str| -> Option<String> {
+            match name {
+                "TERM" => Some("xterm-kitty".to_owned()),
+                _ => None,
+            }
+        };
+        assert_eq!(detect_protocol_from_lookup(lookup), Some(ImageProtocol::Kitty));
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn test_detect_protocol_from_lookup_iterm2() {
+        let lookup = |name: &str| -> Option<String> {
+            match name {
+                "TERM_PROGRAM" => Some("iTerm.app".to_owned()),
+                _ => None,
+            }
+        };
+        assert_eq!(detect_protocol_from_lookup(lookup), Some(ImageProtocol::ITerm2));
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn test_detect_protocol_from_lookup_lc_terminal() {
+        let lookup = |name: &str| -> Option<String> {
+            match name {
+                "LC_TERMINAL" => Some("iTerm2".to_owned()),
+                _ => None,
+            }
+        };
+        assert_eq!(detect_protocol_from_lookup(lookup), Some(ImageProtocol::ITerm2));
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn test_detect_protocol_from_lookup_none() {
+        let lookup = |_: &str| -> Option<String> { None };
+        assert_eq!(detect_protocol_from_lookup(lookup), None);
+    }
+
+    #[cfg(not(feature = "graphics"))]
+    #[test]
+    fn test_detect_protocol_from_env_no_graphics() {
+        let result = detect_protocol_from_env();
+        assert_eq!(result, None);
     }
 }
