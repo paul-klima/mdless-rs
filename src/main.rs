@@ -2,18 +2,14 @@
 #[cfg(feature = "ascii")]
 mod ascii_render;
 mod cli;
-#[cfg(feature = "graphics")]
-mod graphics_render;
 mod help;
 mod highlight;
 mod info;
 mod input;
-#[cfg(any(feature = "ascii", feature = "graphics"))]
+#[cfg(feature = "ascii")]
 mod mermaid;
 mod pager;
 mod parser;
-#[cfg(feature = "graphics")]
-mod protocols;
 mod renderer;
 mod search;
 mod style;
@@ -64,9 +60,8 @@ fn main() -> Result<()> {
         std::process::exit(1);
     };
 
-    // Detect terminal capabilities and resolve renderer
-    let protocol = renderer::detect_protocol();
-    let diagram_renderer = renderer::resolve_renderer(protocol);
+    // Resolve diagram renderer
+    let diagram_renderer = renderer::resolve_renderer();
 
     // If stdout is not a terminal (piped output), just render and print
     if !io::stdout().is_terminal() {
@@ -77,13 +72,11 @@ fn main() -> Result<()> {
         let doc_lines = parser::render(&content, w, diagram_renderer.as_ref());
         let mut stdout = io::stdout();
         for dl in &doc_lines {
-            if let style::DocumentLine::Text(line) = dl {
-                for span in &line.spans {
-                    write!(stdout, "{}", span.to_styled_content(no_color))?;
-                }
-                writeln!(stdout)?;
+            let style::DocumentLine::Text(line) = dl;
+            for span in &line.spans {
+                write!(stdout, "{}", span.to_styled_content(no_color))?;
             }
-            // Skip Image and ImageContinuation in piped output
+            writeln!(stdout)?;
         }
         return Ok(());
     }

@@ -255,19 +255,8 @@ impl Pager {
 
         for (row, line_idx) in (start..end).enumerate() {
             queue!(stdout, cursor::MoveTo(0, row as u16))?;
-            match &self.document.doc_lines[line_idx] {
-                DocumentLine::Text(line) => {
-                    self.draw_line(stdout, line, line_idx)?;
-                }
-                DocumentLine::Image(block) => {
-                    // Emit raw escape sequence bytes for the image
-                    stdout.write_all(&block.raw_bytes)?;
-                }
-                DocumentLine::ImageContinuation => {
-                    // Continuation rows are handled by the terminal protocol;
-                    // nothing to render — the image occupies this space.
-                }
-            }
+            let DocumentLine::Text(line) = &self.document.doc_lines[line_idx];
+            self.draw_line(stdout, line, line_idx)?;
         }
 
         Ok(())

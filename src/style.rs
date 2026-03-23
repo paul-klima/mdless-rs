@@ -127,36 +127,15 @@ impl StyledLine {
     }
 }
 
-/// A line in a rendered document — either styled text or an opaque image block.
+/// A line in a rendered document.
 #[derive(Debug, Clone)]
 pub enum DocumentLine {
     /// A normal styled text line.
     Text(StyledLine),
-    /// First row of an image block — carries the escape sequence bytes.
-    #[allow(dead_code)]
-    Image(ImageBlock),
-    /// Continuation row of an image block — pager skips these during rendering.
-    ImageContinuation,
-}
-
-/// An opaque image block rendered via terminal graphics protocol.
-#[derive(Debug, Clone)]
-pub struct ImageBlock {
-    /// Pre-encoded terminal escape sequences (Kitty APC, iTerm2 OSC, sixel DCS).
-    #[allow(dead_code)]
-    pub raw_bytes: Vec<u8>,
-    /// Number of terminal rows this image occupies.
-    pub rows: usize,
-    /// Alt text for search indexing and fallback display.
-    pub alt_text: String,
-    /// Original source path for re-rendering on resize.
-    #[allow(dead_code)]
-    pub source_path: String,
 }
 
 pub struct Document {
     /// All document content — one entry per terminal row.
-    /// Image blocks are expanded: first row has `raw_bytes`, subsequent rows are `ImageContinuation`.
     pub doc_lines: Vec<DocumentLine>,
     #[allow(dead_code)]
     pub plain_text: String,
@@ -171,30 +150,11 @@ impl Document {
         let mut plain_line_offsets = Vec::new();
 
         for doc_line in input_lines {
-            match &doc_line {
-                DocumentLine::Text(line) => {
-                    plain_line_offsets.push(plain_text.len());
-                    plain_text.push_str(&line.plain_text());
-                    plain_text.push('\n');
-                    doc_lines.push(doc_line);
-                }
-                DocumentLine::Image(block) => {
-                    let offset = plain_text.len();
-                    plain_text.push_str(&block.alt_text);
-                    plain_text.push('\n');
-                    let rows = block.rows.max(1);
-                    plain_line_offsets.push(offset);
-                    doc_lines.push(doc_line);
-                    for _ in 1..rows {
-                        plain_line_offsets.push(offset);
-                        doc_lines.push(DocumentLine::ImageContinuation);
-                    }
-                }
-                DocumentLine::ImageContinuation => {
-                    plain_line_offsets.push(plain_text.len());
-                    doc_lines.push(doc_line);
-                }
-            }
+            let DocumentLine::Text(ref line) = doc_line;
+            plain_line_offsets.push(plain_text.len());
+            plain_text.push_str(&line.plain_text());
+            plain_text.push('\n');
+            doc_lines.push(doc_line);
         }
 
         Self {
@@ -297,36 +257,6 @@ mod tests {
     fn test_document_line_text_variant() {
         let line = DocumentLine::Text(StyledLine::new(vec![StyledSpan::plain("hello")]));
         assert!(matches!(line, DocumentLine::Text(_)));
-    }
-
-    #[test]
-    fn test_image_block_creation() {
-        let block = ImageBlock {
-            raw_bytes: vec![0x1b, 0x5f],
-            rows: 5,
-            alt_text: "diagram".to_string(),
-            source_path: "test.png".to_string(),
-        };
-        assert_eq!(block.rows, 5);
-        assert_eq!(block.alt_text, "diagram");
-    }
-
-    #[test]
-    fn test_document_from_document_lines_with_image() {
-        let lines = vec![
-            DocumentLine::Text(StyledLine::new(vec![StyledSpan::plain("before")])),
-            DocumentLine::Image(ImageBlock {
-                raw_bytes: vec![],
-                rows: 3,
-                alt_text: "a diagram".to_string(),
-                source_path: String::new(),
-            }),
-            DocumentLine::Text(StyledLine::new(vec![StyledSpan::plain("after")])),
-        ];
-        let doc = Document::from_document_lines(lines);
-        // Image with rows=3 expands to 3 entries: 1 Image + 2 ImageContinuation
-        assert_eq!(doc.doc_lines.len(), 5); // 1 text + 3 image rows + 1 text
-        assert_eq!(doc.plain_line_offsets.len(), 5);
     }
 
     #[test]

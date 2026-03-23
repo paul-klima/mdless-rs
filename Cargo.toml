@@ -19,17 +19,10 @@ regex = "1"
 unicode-width = "0.2"
 anyhow = "1"
 figurehead = { version = "0.4", optional = true }
-mermaid-rs-renderer = { version = "0.2", default-features = false, features = ["png"], optional = true }
-viuer = { version = "0.11", optional = true }
-image = { version = "0.25", optional = true }
-base64 = { version = "0.22", optional = true }
-resvg = { version = "0.46", optional = true }
-usvg = { version = "0.46", optional = true }
 
 [features]
 default = []
 ascii = ["dep:figurehead"]
-graphics = ["dep:mermaid-rs-renderer", "dep:viuer", "dep:image", "dep:base64", "dep:resvg", "dep:usvg"]
 
 [lints.rust]
 unsafe_code = "forbid"

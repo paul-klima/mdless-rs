@@ -12,10 +12,6 @@ impl DiagramRenderer for AsciiRenderer {
         Some(lines.into_iter().map(DocumentLine::Text).collect())
     }
 
-    fn render_image(&self, _path: &str, _alt: &str, _width: usize) -> Option<Vec<DocumentLine>> {
-        None // ASCII renderer cannot display images
-    }
-
     fn render_arrow_flow(&self, source: &str, width: usize) -> Option<Vec<DocumentLine>> {
         let lines = crate::mermaid::render_arrow_flow(source, width)?;
         Some(lines.into_iter().map(DocumentLine::Text).collect())
@@ -25,12 +21,6 @@ impl DiagramRenderer for AsciiRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_ascii_render_image_returns_none() {
-        let renderer = AsciiRenderer;
-        assert!(renderer.render_image("test.png", "alt", 80).is_none());
-    }
 
     #[test]
     fn test_ascii_render_arrow_flow() {

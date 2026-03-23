@@ -67,8 +67,6 @@ struct Renderer<'a> {
     task_list_marker: Option<bool>,
     // Link URL tracking
     link_url: Option<String>,
-    // Image rendering state — tracks span count at Tag::Image so we can roll back on success
-    image_span_start: Option<usize>,
 }
 
 impl<'a> Renderer<'a> {
@@ -95,7 +93,6 @@ impl<'a> Renderer<'a> {
             footnote_spans: Vec::new(),
             task_list_marker: None,
             link_url: None,
-            image_span_start: None,
         }
     }
 
@@ -388,17 +385,6 @@ impl<'a> Renderer<'a> {
                 });
                 self.link_url = Some(sanitize_control_chars(&dest_url));
             }
-            Tag::Image { dest_url, .. } => {
-                self.image_span_start = Some(self.current_spans.len());
-                self.current_spans.push(StyledSpan::new(
-                    "[img: ",
-                    SpanStyle {
-                        fg: Some(Color::Magenta),
-                        ..Default::default()
-                    },
-                ));
-                self.link_url = Some(sanitize_control_chars(&dest_url));
-            }
             Tag::Table(alignments) => {
                 self.flush_line();
                 let aligns: Vec<Alignment> = alignments.into_iter().map(Alignment::from).collect();
@@ -550,58 +536,6 @@ impl<'a> Renderer<'a> {
                     }
                 }
             }
-            TagEnd::Image => {
-                let url = self.link_url.take().unwrap_or_default();
-                let span_start = self.image_span_start.take();
-
-                // Collect alt text from spans pushed since Tag::Image
-                let alt_text: String = span_start.map_or_else(String::new, |start| {
-                    self.current_spans[start..]
-                        .iter()
-                        .map(|s| s.text.as_str())
-                        .collect::<String>()
-                        .strip_prefix("[img: ")
-                        .unwrap_or("")
-                        .to_owned()
-                });
-
-                // Try rendering the image via the pluggable renderer
-                let image_lines = if url.is_empty() {
-                    None
-                } else {
-                    self.diagram_renderer
-                        .render_image(&url, &alt_text, self.content_width())
-                };
-
-                if let Some(doc_lines) = image_lines {
-                    // Roll back the spans we pushed for the text fallback
-                    if let Some(start) = span_start {
-                        self.current_spans.truncate(start);
-                    }
-                    self.flush_line();
-                    self.flush_pending_lines();
-                    self.doc_lines.extend(doc_lines);
-                } else {
-                    // Text fallback: keep the "[img: alt]" spans and append URL
-                    self.current_spans.push(StyledSpan::new(
-                        "]",
-                        SpanStyle {
-                            fg: Some(Color::Magenta),
-                            ..Default::default()
-                        },
-                    ));
-                    if !url.is_empty() {
-                        self.current_spans.push(StyledSpan::new(
-                            format!(" ({url})"),
-                            SpanStyle {
-                                fg: Some(Color::DarkGrey),
-                                dim: true,
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                }
-            }
             TagEnd::Table => {
                 if let Some(table) = self.table_state.take() {
                     let table_lines = crate::table::render_table(&table, self.content_width());
@@ -737,9 +671,9 @@ mod tests {
     fn doc_plain_text(doc_lines: &[DocumentLine]) -> String {
         doc_lines
             .iter()
-            .filter_map(|dl| match dl {
-                DocumentLine::Text(line) => Some(line.plain_text()),
-                _ => None,
+            .map(|dl| {
+                let DocumentLine::Text(line) = dl;
+                line.plain_text()
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -747,9 +681,9 @@ mod tests {
 
     /// Helper: check if any text line satisfies a predicate.
     fn any_text_line(doc_lines: &[DocumentLine], f: impl Fn(&StyledLine) -> bool) -> bool {
-        doc_lines.iter().any(|dl| match dl {
-            DocumentLine::Text(line) => f(line),
-            _ => false,
+        doc_lines.iter().any(|dl| {
+            let DocumentLine::Text(line) = dl;
+            f(line)
         })
     }
 
@@ -944,12 +878,9 @@ mod tests {
         let lines = render("```mermaid\ngraph LR\n    A-->B\n```", 80, &noop);
         let text: String = lines
             .iter()
-            .filter_map(|l| {
-                if let crate::style::DocumentLine::Text(line) = l {
-                    Some(line.plain_text())
-                } else {
-                    None
-                }
+            .map(|l| {
+                let crate::style::DocumentLine::Text(line) = l;
+                line.plain_text()
             })
             .collect::<Vec<_>>()
             .join("\n");
