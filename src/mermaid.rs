@@ -1131,4 +1131,43 @@ mod tests {
         assert!(result.contains("+String beakColor"));
         assert!(result.contains("+swim()"));
     }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_class_diagram_ignores_non_class() {
+        let source = "sequenceDiagram\n    A->>B: hello";
+        assert_eq!(preprocess_class_diagram(source), source);
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_class_diagram_no_shorthand() {
+        let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish";
+        assert_eq!(preprocess_class_diagram(source), source);
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_class_diagram_mixed_with_body() {
+        let source = "classDiagram\n    class Animal {\n        +name: string\n    }\n    Duck : +swim()";
+        let result = preprocess_class_diagram(source);
+        // Existing class body should be preserved
+        assert!(result.contains("class Animal {"));
+        assert!(result.contains("+name: string"));
+        // Shorthand should be converted
+        assert!(result.contains("class Duck {"));
+        assert!(result.contains("+swim()"));
+        // Shorthand line should be removed
+        assert!(!result.contains("Duck : +swim()"));
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_class_diagram_shorthand_only_class() {
+        let source = "classDiagram\n    Foo : +bar()\n    Foo : +baz: string";
+        let result = preprocess_class_diagram(source);
+        assert!(result.contains("class Foo {"));
+        assert!(result.contains("+bar()"));
+        assert!(result.contains("+baz: string"));
+    }
 }
