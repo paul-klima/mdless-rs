@@ -5,6 +5,7 @@ mod cli;
 #[cfg(feature = "graphics")]
 mod graphics_render;
 mod help;
+mod info;
 mod highlight;
 mod input;
 #[cfg(any(feature = "ascii", feature = "graphics"))]
