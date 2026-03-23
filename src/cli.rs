@@ -5,6 +5,10 @@ use clap::Parser;
 pub struct Args {
     /// Markdown file to display
     pub file: Option<String>,
+
+    /// Show detected terminal capabilities and exit
+    #[arg(long)]
+    pub info: bool,
 }
 
 pub fn parse() -> Args {
@@ -32,5 +36,18 @@ mod tests {
     fn test_version_flag() {
         let result = Args::try_parse_from(["mdless-rs", "--version"]);
         assert!(result.is_err()); // --version causes early exit/error
+    }
+
+    #[test]
+    fn test_info_flag() {
+        let args = Args::try_parse_from(["mdless-rs", "--info"]).unwrap();
+        assert!(args.info);
+    }
+
+    #[test]
+    fn test_info_flag_with_file() {
+        let args = Args::try_parse_from(["mdless-rs", "--info", "test.md"]).unwrap();
+        assert!(args.info);
+        assert_eq!(args.file, Some("test.md".to_string()));
     }
 }
