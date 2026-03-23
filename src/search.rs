@@ -81,18 +81,16 @@ fn find_matches(regex: &Regex, document: &Document) -> Vec<SearchMatch> {
     let mut matches = Vec::new();
 
     for (line_idx, doc_line) in document.doc_lines.iter().enumerate() {
-        if let DocumentLine::Text(line) = doc_line {
-            let plain = line.plain_text();
-            for mat in regex.find_iter(&plain) {
-                matches.push(SearchMatch {
-                    line_idx,
-                    start_col: mat.start(),
-                    end_col: mat.end(),
-                });
-            }
+        let DocumentLine::Text(line) = doc_line;
+        let plain = line.plain_text();
+        for mat in regex.find_iter(&plain) {
+            matches.push(SearchMatch {
+                line_idx,
+                start_col: mat.start(),
+                end_col: mat.end(),
+            });
         }
     }
-
     matches
 }
 

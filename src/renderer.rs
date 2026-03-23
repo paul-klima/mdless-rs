@@ -9,6 +9,7 @@ pub trait DiagramRenderer {
 }
 
 /// Fallback renderer that produces nothing.
+#[allow(dead_code)]
 pub struct NoopRenderer;
 
 impl DiagramRenderer for NoopRenderer {
