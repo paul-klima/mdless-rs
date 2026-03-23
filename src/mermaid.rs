@@ -527,7 +527,10 @@ fn preprocess_class_diagram(source: &str) -> String {
             let member = caps[2].trim().to_owned();
 
             // Find or create entry for this class
-            if let Some(entry) = class_members.iter_mut().find(|(name, _)| name == class_name) {
+            if let Some(entry) = class_members
+                .iter_mut()
+                .find(|(name, _)| name == class_name)
+            {
                 entry.1.push(member);
             } else {
                 class_members.push((class_name.to_owned(), vec![member]));
@@ -1107,7 +1110,11 @@ mod tests {
         );
         let lines = result.unwrap();
         assert!(lines[0].plain_text().contains("mermaid"));
-        let all_text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        let all_text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
         // Should contain class names rendered by figurehead
         assert!(all_text.contains("Animal"), "should contain Animal class");
         assert!(all_text.contains("Duck"), "should contain Duck class");
@@ -1149,7 +1156,8 @@ mod tests {
     #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_mixed_with_body() {
-        let source = "classDiagram\n    class Animal {\n        +name: string\n    }\n    Duck : +swim()";
+        let source =
+            "classDiagram\n    class Animal {\n        +name: string\n    }\n    Duck : +swim()";
         let result = preprocess_class_diagram(source);
         // Existing class body should be preserved
         assert!(result.contains("class Animal {"));
