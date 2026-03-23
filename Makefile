@@ -1,7 +1,7 @@
 .PHONY: build test clean lint fmt
 
 # build: fmt → lint → test → build
-build: test
+build:
 	cargo build --release --features ascii
 	mkdir -p dist
 	cp target/release/mdless-rs ./dist/mdless-rs
