@@ -494,6 +494,63 @@ fn format_note_box(note_lines: &[String], indent: usize) -> Vec<String> {
     box_lines
 }
 
+/// Pre-process classDiagram source: convert `ClassName : member` shorthand
+/// into `class ClassName { members }` body syntax that figurehead understands.
+///
+/// Returns the source unchanged if it's not a classDiagram or has no shorthand lines.
+#[cfg(feature = "ascii")]
+fn preprocess_class_diagram(source: &str) -> String {
+    let trimmed = source.trim();
+    if !trimmed.starts_with("classDiagram") {
+        return source.to_owned();
+    }
+
+    // Pattern: `  ClassName : member_text`
+    // Relationship lines use operators like <|--, -->, *--, etc. without `: `
+    // so this pattern only matches shorthand member declarations.
+    let Ok(shorthand_re) = Regex::new(r"^\s*(\w+)\s*:\s+(.+)$") else {
+        return source.to_owned();
+    };
+
+    // Ordered collection: Vec of (class_name, members) preserving insertion order
+    let mut class_members: Vec<(String, Vec<String>)> = Vec::new();
+    let mut result_lines: Vec<String> = Vec::new();
+    let mut found_shorthand = false;
+
+    for line in source.lines() {
+        if let Some(caps) = shorthand_re.captures(line) {
+            found_shorthand = true;
+            let class_name = &caps[1];
+            let member = caps[2].trim().to_owned();
+
+            // Find or create entry for this class
+            if let Some(entry) = class_members.iter_mut().find(|(name, _)| name == class_name) {
+                entry.1.push(member);
+            } else {
+                class_members.push((class_name.to_owned(), vec![member]));
+            }
+        } else {
+            result_lines.push(line.to_owned());
+        }
+    }
+
+    if !found_shorthand {
+        return source.to_owned();
+    }
+
+    // Append class blocks for collected members
+    for (name, members) in &class_members {
+        result_lines.push(String::new());
+        result_lines.push(format!("    class {name} {{"));
+        for member in members {
+            result_lines.push(format!("        {member}"));
+        }
+        result_lines.push("    }".to_owned());
+    }
+
+    result_lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,5 +1091,24 @@ mod tests {
         let result = arrow_flow_to_mermaid(&steps);
         assert!(result.contains("N0[\"Only Title\"]"));
         assert!(!result.contains("-->"));
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_class_diagram_shorthand() {
+        let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish\n    Animal : +int age\n    Animal : +String gender\n    Duck : +String beakColor\n    Duck : +swim()";
+        let result = preprocess_class_diagram(source);
+        // Relationships should be preserved
+        assert!(result.contains("Animal <|-- Duck"));
+        assert!(result.contains("Animal <|-- Fish"));
+        // Shorthand lines should be removed
+        assert!(!result.contains("Animal : +int age"));
+        // Class blocks should be appended
+        assert!(result.contains("class Animal {"));
+        assert!(result.contains("+int age"));
+        assert!(result.contains("+String gender"));
+        assert!(result.contains("class Duck {"));
+        assert!(result.contains("+String beakColor"));
+        assert!(result.contains("+swim()"));
     }
 }
