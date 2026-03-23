@@ -3,12 +3,20 @@ use crossterm::style::Color;
 
 pub fn help_lines() -> Vec<StyledLine> {
     let title_style = SpanStyle {
-        fg: Some(Color::Cyan),
+        fg: Some(Color::Rgb {
+            r: 126,
+            g: 178,
+            b: 148,
+        }),
         bold: true,
         ..Default::default()
     };
     let key_style = SpanStyle {
-        fg: Some(Color::Yellow),
+        fg: Some(Color::Rgb {
+            r: 210,
+            g: 168,
+            b: 120,
+        }),
         bold: true,
         ..Default::default()
     };

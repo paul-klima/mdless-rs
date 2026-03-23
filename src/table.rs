@@ -44,13 +44,20 @@ impl TableState {
 )]
 pub fn render_table(table: &TableState, max_width: usize) -> Vec<StyledLine> {
     let border_style = SpanStyle {
-        fg: Some(Color::DarkGrey),
-        dim: true,
+        fg: Some(Color::Rgb {
+            r: 70,
+            g: 75,
+            b: 80,
+        }),
         ..Default::default()
     };
     let header_style = SpanStyle {
         bold: true,
-        fg: Some(Color::Cyan),
+        fg: Some(Color::Rgb {
+            r: 130,
+            g: 170,
+            b: 210,
+        }),
         ..Default::default()
     };
 

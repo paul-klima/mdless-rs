@@ -54,18 +54,30 @@ impl SpanStyle {
     }
 
     pub const fn with_search_highlight(mut self) -> Self {
-        self.bg = Some(Color::Yellow);
-        self.fg = Some(Color::Black);
+        self.bg = Some(Color::Rgb {
+            r: 100,
+            g: 80,
+            b: 30,
+        });
+        self.fg = Some(Color::Rgb {
+            r: 240,
+            g: 235,
+            b: 220,
+        });
         self
     }
 
     pub const fn with_current_search_highlight(mut self) -> Self {
         self.bg = Some(Color::Rgb {
-            r: 255,
-            g: 140,
-            b: 0,
+            r: 180,
+            g: 120,
+            b: 30,
         });
-        self.fg = Some(Color::Black);
+        self.fg = Some(Color::Rgb {
+            r: 240,
+            g: 235,
+            b: 220,
+        });
         self
     }
 }
@@ -237,8 +249,22 @@ mod tests {
     #[test]
     fn test_with_search_highlight() {
         let style = SpanStyle::default().with_search_highlight();
-        assert_eq!(style.bg, Some(Color::Yellow));
-        assert_eq!(style.fg, Some(Color::Black));
+        assert_eq!(
+            style.bg,
+            Some(Color::Rgb {
+                r: 100,
+                g: 80,
+                b: 30
+            })
+        );
+        assert_eq!(
+            style.fg,
+            Some(Color::Rgb {
+                r: 240,
+                g: 235,
+                b: 220
+            })
+        );
     }
 
     #[test]

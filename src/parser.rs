@@ -135,9 +135,13 @@ impl<'a> Renderer<'a> {
 
     fn blockquote_gutter_span() -> StyledSpan {
         StyledSpan::new(
-            "│ ",
+            "▎ ",
             SpanStyle {
-                fg: Some(Color::DarkGrey),
+                fg: Some(Color::Rgb {
+                    r: 80,
+                    g: 100,
+                    b: 120,
+                }),
                 ..Default::default()
             },
         )
@@ -229,7 +233,11 @@ impl<'a> Renderer<'a> {
             Event::Code(code) => {
                 let code = sanitize_control_chars(&code);
                 let style = SpanStyle {
-                    fg: Some(Color::Yellow),
+                    fg: Some(Color::Rgb {
+                        r: 210,
+                        g: 160,
+                        b: 100,
+                    }),
                     ..Default::default()
                 };
                 if self.table_state.is_some() {
@@ -253,8 +261,11 @@ impl<'a> Renderer<'a> {
                 self.push_prefixed_line(vec![StyledSpan::new(
                     hr,
                     SpanStyle {
-                        fg: Some(Color::DarkGrey),
-                        dim: true,
+                        fg: Some(Color::Rgb {
+                            r: 70,
+                            g: 75,
+                            b: 80,
+                        }),
                         ..Default::default()
                     },
                 )]);
@@ -268,7 +279,11 @@ impl<'a> Renderer<'a> {
                 self.current_spans.push(StyledSpan::new(
                     format!("[^{label}]"),
                     SpanStyle {
-                        fg: Some(Color::Cyan),
+                        fg: Some(Color::Rgb {
+                            r: 100,
+                            g: 170,
+                            b: 150,
+                        }),
                         ..Default::default()
                     },
                 ));
@@ -334,8 +349,11 @@ impl<'a> Renderer<'a> {
                 };
 
                 let bullet_style = SpanStyle {
-                    fg: Some(Color::Cyan),
-                    bold: true,
+                    fg: Some(Color::Rgb {
+                        r: 100,
+                        g: 170,
+                        b: 150,
+                    }),
                     ..Default::default()
                 };
                 self.current_spans
@@ -379,7 +397,11 @@ impl<'a> Renderer<'a> {
             }
             Tag::Link { dest_url, .. } => {
                 self.style_stack.push(SpanStyle {
-                    fg: Some(Color::Blue),
+                    fg: Some(Color::Rgb {
+                        r: 110,
+                        g: 166,
+                        b: 220,
+                    }),
                     underline: true,
                     ..Default::default()
                 });
@@ -424,12 +446,15 @@ impl<'a> Renderer<'a> {
                 // Add separator for h1/h2
                 match level {
                     HeadingLevel::H1 => {
-                        let sep = "═".repeat(self.content_width());
+                        let sep = "━".repeat(self.content_width());
                         self.push_prefixed_line(vec![StyledSpan::new(
                             sep,
                             SpanStyle {
-                                fg: Some(Color::Magenta),
-                                bold: true,
+                                fg: Some(Color::Rgb {
+                                    r: 180,
+                                    g: 142,
+                                    b: 100,
+                                }),
                                 ..Default::default()
                             },
                         )]);
@@ -439,7 +464,11 @@ impl<'a> Renderer<'a> {
                         self.push_prefixed_line(vec![StyledSpan::new(
                             sep,
                             SpanStyle {
-                                fg: Some(Color::Green),
+                                fg: Some(Color::Rgb {
+                                    r: 70,
+                                    g: 75,
+                                    b: 80,
+                                }),
                                 ..Default::default()
                             },
                         )]);
@@ -495,6 +524,14 @@ impl<'a> Renderer<'a> {
                     self.doc_lines.extend(doc_lines);
                 } else {
                     // Fall back to syntax highlighting
+                    let code_border_style = SpanStyle {
+                        fg: Some(Color::Rgb {
+                            r: 70,
+                            g: 75,
+                            b: 80,
+                        }),
+                        ..Default::default()
+                    };
                     let rendered_lines = self.highlighter.highlight_code(&code, &lang);
                     for hl_line in rendered_lines {
                         let mut prefixed: Vec<_> = (0..bq_depth)
@@ -504,7 +541,7 @@ impl<'a> Renderer<'a> {
                             prefixed
                                 .push(StyledSpan::new(" ".repeat(indent), SpanStyle::default()));
                         }
-                        prefixed.push(StyledSpan::new("  ", SpanStyle::default()));
+                        prefixed.push(StyledSpan::new(" ▎ ", code_border_style));
                         prefixed.extend(hl_line.spans);
                         self.lines.push(StyledLine::new(prefixed));
                     }
@@ -522,7 +559,11 @@ impl<'a> Renderer<'a> {
                     let url_span = StyledSpan::new(
                         format!(" ({url})"),
                         SpanStyle {
-                            fg: Some(Color::DarkGrey),
+                            fg: Some(Color::Rgb {
+                                r: 100,
+                                g: 100,
+                                b: 110,
+                            }),
                             dim: true,
                             ..Default::default()
                         },
@@ -572,7 +613,11 @@ impl<'a> Renderer<'a> {
                 // Render footnote content
                 let mut fn_lines = Vec::new();
                 let fn_label_style = SpanStyle {
-                    fg: Some(Color::Cyan),
+                    fg: Some(Color::Rgb {
+                        r: 100,
+                        g: 170,
+                        b: 150,
+                    }),
                     bold: true,
                     ..Default::default()
                 };
@@ -597,8 +642,11 @@ impl<'a> Renderer<'a> {
             self.lines.push(StyledLine::new(vec![StyledSpan::new(
                 sep,
                 SpanStyle {
-                    fg: Some(Color::DarkGrey),
-                    dim: true,
+                    fg: Some(Color::Rgb {
+                        r: 70,
+                        g: 75,
+                        b: 80,
+                    }),
                     ..Default::default()
                 },
             )]));
@@ -647,17 +695,41 @@ pub fn sanitize_control_chars(text: &str) -> String {
 }
 
 fn heading_style(level: HeadingLevel) -> SpanStyle {
-    let (fg, bold) = match level {
-        HeadingLevel::H1 => (Color::Magenta, true),
-        HeadingLevel::H2 => (Color::Green, true),
-        HeadingLevel::H3 => (Color::Cyan, true),
-        HeadingLevel::H4 => (Color::Blue, true),
-        HeadingLevel::H5 => (Color::Yellow, true),
-        HeadingLevel::H6 => (Color::Red, true),
+    let fg = match level {
+        HeadingLevel::H1 => Color::Rgb {
+            r: 224,
+            g: 220,
+            b: 210,
+        },
+        HeadingLevel::H2 => Color::Rgb {
+            r: 126,
+            g: 178,
+            b: 148,
+        },
+        HeadingLevel::H3 => Color::Rgb {
+            r: 130,
+            g: 170,
+            b: 210,
+        },
+        HeadingLevel::H4 => Color::Rgb {
+            r: 176,
+            g: 154,
+            b: 210,
+        },
+        HeadingLevel::H5 => Color::Rgb {
+            r: 210,
+            g: 168,
+            b: 120,
+        },
+        HeadingLevel::H6 => Color::Rgb {
+            r: 140,
+            g: 140,
+            b: 150,
+        },
     };
     SpanStyle {
         fg: Some(fg),
-        bold,
+        bold: true,
         ..Default::default()
     }
 }
@@ -700,7 +772,7 @@ mod tests {
         let text = doc_plain_text(&lines);
         assert!(text.contains("Title"));
         // H1 should have separator
-        assert!(any_text_line(&lines, |l| l.plain_text().contains('═')));
+        assert!(any_text_line(&lines, |l| l.plain_text().contains('━')));
     }
 
     #[test]
@@ -730,7 +802,7 @@ mod tests {
         let lines = render("> quoted text", 80, &NoopRenderer);
         let text = doc_plain_text(&lines);
         assert!(text.contains("quoted text"));
-        assert!(any_text_line(&lines, |l| l.plain_text().contains('│')));
+        assert!(any_text_line(&lines, |l| l.plain_text().contains('▎')));
     }
 
     #[test]
@@ -756,7 +828,7 @@ mod tests {
         assert!(text.contains("nested"));
         assert!(any_text_line(&lines, |l| l
             .plain_text()
-            .matches('│')
+            .matches('▎')
             .count()
             >= 2));
     }

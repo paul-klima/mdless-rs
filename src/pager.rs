@@ -353,8 +353,16 @@ impl Pager {
         queue!(stdout, cursor::MoveTo(0, row))?;
 
         let status_style = SpanStyle {
-            fg: Some(crossterm::style::Color::Black),
-            bg: Some(crossterm::style::Color::White),
+            fg: Some(crossterm::style::Color::Rgb {
+                r: 160,
+                g: 160,
+                b: 165,
+            }),
+            bg: Some(crossterm::style::Color::Rgb {
+                r: 40,
+                g: 42,
+                b: 46,
+            }),
             ..Default::default()
         };
 
