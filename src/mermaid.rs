@@ -364,6 +364,9 @@ pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
     if trimmed.starts_with("classDiagram") {
         return (preprocess_class_diagram(source), Vec::new());
     }
+    if trimmed.starts_with("flowchart ") || trimmed.starts_with("graph ") {
+        return (preprocess_flowchart(source), Vec::new());
+    }
     if !trimmed.starts_with("sequenceDiagram") {
         return (source.to_owned(), Vec::new());
     }
@@ -371,11 +374,37 @@ pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
     let Ok(br_re) = Regex::new(r"(?i)<br\s*/?>") else {
         return (source.to_owned(), Vec::new());
     };
+    let Ok(self_msg_re) = Regex::new(r"^\s*(\w+)\s*(->>|-->>)\s*(\w+)\s*:\s*(.+)$") else {
+        return (source.to_owned(), Vec::new());
+    };
+
+    // First pass: convert self-messages to Note over lines
+    let converted_source: String = source
+        .lines()
+        .map(|line| {
+            self_msg_re.captures(line).map_or_else(
+                || line.to_owned(),
+                |caps| {
+                    let sender = &caps[1];
+                    let receiver = &caps[3];
+                    let message = &caps[4];
+                    if sender == receiver {
+                        format!("    Note over {sender}: {message}")
+                    } else {
+                        line.to_owned()
+                    }
+                },
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Second pass: existing logic (br strip, note extraction)
     let mut cleaned_lines = Vec::new();
     let mut notes = Vec::new();
     let mut message_index: usize = 0;
 
-    for line in source.lines() {
+    for line in converted_source.lines() {
         let trimmed_line = line.trim();
 
         if let Some(note) = try_extract_note(trimmed_line, &br_re) {
@@ -555,6 +584,38 @@ fn preprocess_class_diagram(source: &str) -> String {
     }
 
     result_lines.join("\n")
+}
+
+/// Pre-process flowchart source: strip double quotes from node labels,
+/// replace literal `\n` (backslash + n) with spaces, and remove style directives.
+///
+/// Returns the source unchanged if it's not a flowchart or has nothing to transform.
+#[cfg(feature = "ascii")]
+fn preprocess_flowchart(source: &str) -> String {
+    let mut result = String::with_capacity(source.len());
+
+    for line in source.lines() {
+        let trimmed = line.trim();
+
+        // Strip style directive lines
+        if trimmed.starts_with("style ")
+            || trimmed.starts_with("classDef ")
+            || trimmed.starts_with("linkStyle ")
+            || trimmed.starts_with("class ")
+        {
+            continue;
+        }
+
+        if !result.is_empty() {
+            result.push('\n');
+        }
+
+        // Strip double quotes and replace \n literal in node labels
+        let processed = line.replace('"', "").replace("\\n", " ");
+        result.push_str(&processed);
+    }
+
+    result
 }
 
 #[cfg(test)]
@@ -1177,5 +1238,114 @@ mod tests {
         assert!(result.contains("class Foo {"));
         assert!(result.contains("+bar()"));
         assert!(result.contains("+baz: string"));
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_flowchart_strips_quotes() {
+        let source = "flowchart TD\n    A[\"Stripe API response\"] --> B[\"lpms.json processing\"]";
+        let result = preprocess_flowchart(source);
+        assert!(result.contains("A[Stripe API response]"));
+        assert!(result.contains("B[lpms.json processing]"));
+        assert!(!result.contains('"'));
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_flowchart_replaces_newline_literal() {
+        let source = "flowchart TD\n    A[\"line1\\nline2\\nline3\"]";
+        let result = preprocess_flowchart(source);
+        assert!(result.contains("A[line1 line2 line3]"));
+        assert!(!result.contains("\\n"));
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_flowchart_strips_style_directives() {
+        let source = "flowchart TD\n    A[Start] --> B[End]\n    style A fill:#ff9900,color:#000\n    classDef highlight fill:#cc3300\n    linkStyle 0 stroke:#ff3\n    class B highlight";
+        let result = preprocess_flowchart(source);
+        assert!(result.contains("A[Start] --> B[End]"));
+        assert!(!result.contains("style A"));
+        assert!(!result.contains("classDef"));
+        assert!(!result.contains("linkStyle"));
+        assert!(!result.contains("class B"));
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_flowchart_passthrough_no_quotes() {
+        let source = "flowchart TD\n    A[Start] --> B[End]";
+        let result = preprocess_flowchart(source);
+        assert_eq!(result, source);
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_self_message_to_note() {
+        let source = "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>User: Select SEPA\n    User->>Webapp: confirmPayment";
+        let (cleaned, notes) = preprocess_mermaid(source);
+        // Self-message should be converted to Note over
+        assert!(!cleaned.contains("User->>User"));
+        // The real message should remain
+        assert!(cleaned.contains("User->>Webapp: confirmPayment"));
+        // Should have extracted a note from the converted self-message
+        assert!(!notes.is_empty());
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_render_flowchart_with_quoted_labels() {
+        let source = "flowchart TD\n    A[\"Start here\"] --> B[\"End here\"]";
+        let result = render_mermaid(source, 80);
+        assert!(
+            result.is_some(),
+            "flowchart with quoted labels should render"
+        );
+        let lines = result.unwrap();
+        let all_text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("Start here"),
+            "should contain label text, not just node ID"
+        );
+        assert!(
+            all_text.contains("End here"),
+            "should contain label text, not just node ID"
+        );
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_render_sequence_with_self_messages() {
+        let source = "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>User: Select SEPA\n    User->>Webapp: confirmPayment\n    Webapp-->>User: result";
+        let result = render_mermaid(source, 120);
+        assert!(
+            result.is_some(),
+            "sequence with self-messages should render (not panic)"
+        );
+        let lines = result.unwrap();
+        let all_text: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("User"), "should contain User participant");
+        assert!(
+            all_text.contains("Webapp"),
+            "should contain Webapp participant"
+        );
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_preprocess_flowchart_dispatches() {
+        let source = "flowchart TD\n    A[\"label\"] --> B[\"other\"]";
+        let (cleaned, notes) = preprocess_mermaid(source);
+        assert!(notes.is_empty());
+        assert!(cleaned.contains("A[label]"));
+        assert!(!cleaned.contains('"'));
     }
 }
