@@ -361,6 +361,9 @@ fn try_extract_note(trimmed: &str, br_re: &Regex) -> Option<ExtractedNote> {
 #[cfg(feature = "ascii")]
 pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
     let trimmed = source.trim();
+    if trimmed.starts_with("classDiagram") {
+        return (preprocess_class_diagram(source), Vec::new());
+    }
     if !trimmed.starts_with("sequenceDiagram") {
         return (source.to_owned(), Vec::new());
     }
@@ -1091,6 +1094,23 @@ mod tests {
         let result = arrow_flow_to_mermaid(&steps);
         assert!(result.contains("N0[\"Only Title\"]"));
         assert!(!result.contains("-->"));
+    }
+
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_render_class_diagram() {
+        let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish\n    Animal : +int age\n    Animal : +String gender\n    Duck : +String beakColor\n    Duck : +swim()";
+        let result = render_mermaid(source, 80);
+        assert!(
+            result.is_some(),
+            "classDiagram with shorthand should render successfully"
+        );
+        let lines = result.unwrap();
+        assert!(lines[0].plain_text().contains("mermaid"));
+        let all_text: String = lines.iter().map(|l| l.plain_text()).collect::<Vec<_>>().join("\n");
+        // Should contain class names rendered by figurehead
+        assert!(all_text.contains("Animal"), "should contain Animal class");
+        assert!(all_text.contains("Duck"), "should contain Duck class");
     }
 
     #[cfg(feature = "ascii")]
