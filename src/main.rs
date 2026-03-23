@@ -30,6 +30,9 @@ const MAX_INPUT_BYTES: u64 = 100 * 1024 * 1024;
 
 fn main() -> Result<()> {
     let args = cli::parse();
+    if args.info {
+        return info::print_info();
+    }
     let no_color = std::env::var("NO_COLOR").is_ok();
 
     let (content, filename) = if let Some(path) = args.file {
