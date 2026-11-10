@@ -831,7 +831,7 @@ mod tests {
         assert!(lines[0].plain_text().contains("flow"));
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains('\u{250c}'));
@@ -877,7 +877,7 @@ mod tests {
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         let connector_count = all_text.chars().filter(|&c| c == '\u{252c}').count();
@@ -896,7 +896,7 @@ mod tests {
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("Firebase Auth"));
@@ -1023,7 +1023,7 @@ mod tests {
         let all_text: String = result
             .unwrap()
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains('A'));
@@ -1039,7 +1039,7 @@ mod tests {
         let all_text: String = result
             .unwrap()
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!all_text.contains("<br/>"));
@@ -1066,7 +1066,7 @@ mod tests {
     #[cfg(feature = "ascii")]
     #[test]
     fn test_sepa_sequence_diagram() {
-        let source = r#"sequenceDiagram
+        let source = r"sequenceDiagram
     participant User
     participant Webapp
     participant SDK
@@ -1077,14 +1077,14 @@ mod tests {
     SDK->>API: POST /v1/payment_methods
     API-->>SDK: status processing
     SDK-->>Webapp: PaymentIntent result
-    Webapp-->>User: Handle result"#;
+    Webapp-->>User: Handle result";
         let result = render_mermaid(source, 120);
         assert!(result.is_some(), "SEPA sequence should render");
         let lines = result.unwrap();
         assert!(lines.len() > 5, "should produce multiple lines");
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("mermaid"));
@@ -1101,7 +1101,7 @@ mod tests {
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("flow"));
@@ -1115,10 +1115,10 @@ mod tests {
     #[test]
     fn test_arrow_flow_to_mermaid_basic() {
         let steps = vec![
-            "SEPA Payment Flow".to_string(),
-            "Validate IBAN".to_string(),
-            "Check Balance".to_string(),
-            "Submit Transfer".to_string(),
+            "SEPA Payment Flow".to_owned(),
+            "Validate IBAN".to_owned(),
+            "Check Balance".to_owned(),
+            "Submit Transfer".to_owned(),
         ];
         let result = arrow_flow_to_mermaid(&steps);
         assert!(result.contains("flowchart TD"));
@@ -1131,10 +1131,10 @@ mod tests {
     #[test]
     fn test_arrow_flow_to_mermaid_escapes_quotes() {
         let steps = vec![
-            "Title".to_string(),
-            "Step with \"quotes\"".to_string(),
-            "Another step".to_string(),
-            "Final".to_string(),
+            "Title".to_owned(),
+            "Step with \"quotes\"".to_owned(),
+            "Another step".to_owned(),
+            "Final".to_owned(),
         ];
         let result = arrow_flow_to_mermaid(&steps);
         assert!(
@@ -1154,7 +1154,7 @@ mod tests {
 
     #[test]
     fn test_arrow_flow_to_mermaid_single() {
-        let steps = vec!["Only Title".to_string()];
+        let steps = vec!["Only Title".to_owned()];
         let result = arrow_flow_to_mermaid(&steps);
         assert!(result.contains("N0[\"Only Title\"]"));
         assert!(!result.contains("-->"));
@@ -1173,7 +1173,7 @@ mod tests {
         assert!(lines[0].plain_text().contains("mermaid"));
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         // Should contain class names rendered by figurehead
@@ -1304,7 +1304,7 @@ mod tests {
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
@@ -1329,7 +1329,7 @@ mod tests {
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("User"), "should contain User participant");
