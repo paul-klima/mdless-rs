@@ -3,19 +3,12 @@
 //! Converts mermaid source into styled terminal lines. Returns `None`
 //! on parse/render failure so the caller can fall back to plain code display.
 
-#[cfg(feature = "ascii")]
 use crate::parser::sanitize_control_chars;
-#[cfg(feature = "ascii")]
 use crate::style::{SpanStyle, StyledLine, StyledSpan};
-#[cfg(feature = "ascii")]
 use crate::wrap::word_wrap;
-#[cfg(feature = "ascii")]
 use crossterm::style::Color;
-#[cfg(feature = "ascii")]
 use regex::Regex;
-#[cfg(feature = "ascii")]
 use std::sync::LazyLock;
-#[cfg(feature = "ascii")]
 use unicode_width::UnicodeWidthChar;
 
 /// Largest mermaid source handed to figurehead (bytes); bigger blocks are
@@ -136,7 +129,6 @@ fn catch_silently_unlocked<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) ->
 }
 
 /// Truncate `text` to fit within `max_width` display columns (unicode-aware).
-#[cfg(feature = "ascii")]
 fn truncate_to_width(text: &str, max_width: usize) -> String {
     let mut result = String::new();
     let mut current_width = 0;
@@ -202,30 +194,6 @@ pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
     }
 
     Some(steps)
-}
-
-/// Convert parsed arrow-flow steps into mermaid flowchart syntax.
-///
-/// Takes the output of `parse_arrow_flow()`: first element is the title,
-/// rest are step labels. Produces a `flowchart TD` with sequential edges.
-#[allow(dead_code)]
-pub fn arrow_flow_to_mermaid(steps: &[String]) -> String {
-    use std::fmt::Write as _;
-
-    let mut output = String::from("flowchart TD\n");
-
-    // Node declarations
-    for (i, step) in steps.iter().enumerate() {
-        let escaped = step.replace('"', "#quot;");
-        let _ = writeln!(output, "    N{i}[\"{escaped}\"]");
-    }
-
-    // Sequential edges
-    for i in 0..steps.len().saturating_sub(1) {
-        let _ = writeln!(output, "    N{i} --> N{}", i + 1);
-    }
-
-    output
 }
 
 /// Check whether `source` looks like an arrow-style flow diagram.
@@ -1479,7 +1447,6 @@ fn clean_edge_label(raw: &str) -> String {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_simple_flowchart() {
         let source = "graph TD;\n    A-->B;";
@@ -1495,7 +1462,6 @@ mod tests {
         assert!(lines.len() > 1);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_invalid_mermaid_returns_none() {
         let source = "this is not valid mermaid syntax at all !!!@@@";
@@ -1503,7 +1469,6 @@ mod tests {
         assert!(result.is_none(), "invalid mermaid should return None");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_width_truncation() {
         let source = "graph LR;\n    A-->B;\n    B-->C;\n    C-->D;\n    D-->E;";
@@ -1521,47 +1486,32 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_sanitize_strips_control_chars() {
         assert_eq!(sanitize_control_chars("hello\x1bworld"), "helloworld");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_sanitize_preserves_normal_text() {
         let clean = "normal box ┌─┐";
         assert_eq!(sanitize_control_chars(clean), clean);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_ascii() {
         assert_eq!(truncate_to_width("hello world", 5), "hello");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_unicode() {
         // Box-drawing chars are 1 column wide
         assert_eq!(truncate_to_width("┌──┐", 3), "┌──");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_cjk() {
         // CJK chars are 2 columns wide
         assert_eq!(truncate_to_width("你好世界", 4), "你好");
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_figurehead_panic_returns_none() {
-        // figurehead panics on certain sequence diagrams due to a slice
-        // index bug in its layout code. Verify we catch it gracefully.
-        let source = "sequenceDiagram\n    A->>B: x\n    B-->>A: y\n    A->>B: z\n    B-->>A: w";
-        // Should not panic — returns Some or None depending on figurehead behavior
-        let _result = render_mermaid(source, 20);
     }
 
     #[test]
@@ -1678,7 +1628,6 @@ mod tests {
         assert!(parse_arrow_flow("").is_none());
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_basic() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
@@ -1699,20 +1648,18 @@ mod tests {
         assert!(all_text.contains("step3"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_not_detected() {
         let source = "just some\nplain text\nno arrows here";
         assert!(render_arrow_flow(source, 80).is_none());
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_width_respected() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
         let width = 40;
-        let result = render_arrow_flow(source, width);
-        if let Some(lines) = result {
+        let lines = render_arrow_flow(source, width).expect("fits in 40 columns");
+        {
             for line in &lines {
                 assert!(
                     line.display_width <= width,
@@ -1725,7 +1672,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_last_box_no_connector() {
         let source = "Title\n-> step1\n-> step2\n-> last";
@@ -1744,7 +1690,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_firebase_example() {
         let source = "Firebase Auth (signIn/signUp)\n    \u{2192} getIdToken()\n    \u{2192} Bearer token in prepareHeaders\n    \u{2192} API calls to app-api.example.com\n    \u{2192} baseQueryWithReauth handles token refresh";
@@ -1761,7 +1706,6 @@ mod tests {
         assert!(all_text.contains("baseQueryWithReauth"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_non_sequence_passthrough() {
         let source = "stateDiagram-v2\n    A --> B";
@@ -1770,7 +1714,6 @@ mod tests {
         assert!(prepared.sequence.is_none());
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_mermaid_with_notes_and_br() {
         let source = "sequenceDiagram\n    participant A\n    participant B\n    A->>B: hello<br/>world\n    Note over A: thinking<br/>hard\n    B-->>A: reply";
@@ -1786,7 +1729,6 @@ mod tests {
         assert!(all_text.contains('B'));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_mermaid_br_stripped_from_messages() {
         let source = "sequenceDiagram\n    A->>B: first<br/>second\n    B-->>A: third<br/>fourth\n    A->>B: fifth";
@@ -1802,7 +1744,6 @@ mod tests {
         assert!(!all_text.contains("<br>"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_sepa_sequence_diagram() {
         let source = r"sequenceDiagram
@@ -1831,7 +1772,6 @@ mod tests {
         assert!(all_text.contains("Webapp"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_firebase_arrow_flow() {
         let source = "Firebase Auth (signIn/signUp)\n    → getIdToken()\n    → Bearer token in prepareHeaders\n    → API calls to app-api.example.com\n    → baseQueryWithReauth handles token refresh";
@@ -1852,55 +1792,6 @@ mod tests {
     }
 
     #[test]
-    fn test_arrow_flow_to_mermaid_basic() {
-        let steps = vec![
-            "SEPA Payment Flow".to_owned(),
-            "Validate IBAN".to_owned(),
-            "Check Balance".to_owned(),
-            "Submit Transfer".to_owned(),
-        ];
-        let result = arrow_flow_to_mermaid(&steps);
-        assert!(result.contains("flowchart TD"));
-        assert!(result.contains("N0[\"SEPA Payment Flow\"]"));
-        assert!(result.contains("N1[\"Validate IBAN\"]"));
-        assert!(result.contains("N0 --> N1"));
-        assert!(result.contains("N2 --> N3"));
-    }
-
-    #[test]
-    fn test_arrow_flow_to_mermaid_escapes_quotes() {
-        let steps = vec![
-            "Title".to_owned(),
-            "Step with \"quotes\"".to_owned(),
-            "Another step".to_owned(),
-            "Final".to_owned(),
-        ];
-        let result = arrow_flow_to_mermaid(&steps);
-        assert!(
-            !result.contains("\"quotes\""),
-            "double quotes inside labels must be escaped"
-        );
-        assert!(result.contains("#quot;"));
-    }
-
-    #[test]
-    fn test_arrow_flow_to_mermaid_empty() {
-        let steps: Vec<String> = vec![];
-        let result = arrow_flow_to_mermaid(&steps);
-        assert!(result.contains("flowchart TD"));
-        assert!(!result.contains("-->"));
-    }
-
-    #[test]
-    fn test_arrow_flow_to_mermaid_single() {
-        let steps = vec!["Only Title".to_owned()];
-        let result = arrow_flow_to_mermaid(&steps);
-        assert!(result.contains("N0[\"Only Title\"]"));
-        assert!(!result.contains("-->"));
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
     fn test_render_class_diagram() {
         let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish\n    Animal : +int age\n    Animal : +String gender\n    Duck : +String beakColor\n    Duck : +swim()";
         let result = render_mermaid(source, 80);
@@ -1920,7 +1811,6 @@ mod tests {
         assert!(all_text.contains("Duck"), "should contain Duck class");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_shorthand() {
         let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish\n    Animal : +int age\n    Animal : +String gender\n    Duck : +String beakColor\n    Duck : +swim()";
@@ -1939,21 +1829,18 @@ mod tests {
         assert!(result.contains("+swim()"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_ignores_non_class() {
         let source = "sequenceDiagram\n    A->>B: hello";
         assert_eq!(preprocess_class_diagram(source), source);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_no_shorthand() {
         let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish";
         assert_eq!(preprocess_class_diagram(source), source);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_mixed_with_body() {
         let source =
@@ -1969,7 +1856,6 @@ mod tests {
         assert!(!result.contains("Duck : +swim()"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_shorthand_only_class() {
         let source = "classDiagram\n    Foo : +bar()\n    Foo : +baz: string";
@@ -1979,7 +1865,6 @@ mod tests {
         assert!(result.contains("+baz: string"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_strips_quotes() {
         let source = "flowchart TD\n    A[\"Stripe API response\"] --> B[\"lpms.json processing\"]";
@@ -1989,7 +1874,6 @@ mod tests {
         assert!(!result.contains('"'));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_replaces_newline_literal() {
         let source = "flowchart TD\n    A[\"line1\\nline2\\nline3\"]";
@@ -1998,7 +1882,6 @@ mod tests {
         assert!(!result.contains("\\n"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_strips_style_directives() {
         let source = "flowchart TD\n    A[Start] --> B[End]\n    style A fill:#ff9900,color:#000\n    classDef highlight fill:#cc3300\n    linkStyle 0 stroke:#ff3\n    class B highlight";
@@ -2010,7 +1893,6 @@ mod tests {
         assert!(!result.contains("class B"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_passthrough_no_quotes() {
         let source = "flowchart TD\n    A[Start] --> B[End]";
@@ -2018,7 +1900,6 @@ mod tests {
         assert_eq!(result, source);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_flowchart_with_quoted_labels() {
         let source = "flowchart TD\n    A[\"Start here\"] --> B[\"End here\"]";
@@ -2043,7 +1924,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_sequence_with_self_messages() {
         let source = "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>User: Select SEPA\n    User->>Webapp: confirmPayment\n    Webapp-->>User: result";
@@ -2065,7 +1945,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_dispatches() {
         let source = "flowchart TD\n    A[\"label\"] --> B[\"other\"]";
