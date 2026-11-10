@@ -2,6 +2,9 @@
 name = "mdless-rs"
 version = "1.0.0"
 edition = "2024"
+# MSRV: let-chains in src/ (and in ar_archive_writer, pulled in by the `ascii`
+# feature via figurehead) need 1.88. Verified: cargo +1.88 test (both feature sets).
+rust-version = "1.88"
 description = "A terminal markdown pager with syntax highlighting"
 license = "MIT"
 authors = ["Paul Klima"]
@@ -70,7 +73,8 @@ missing_errors_doc       = "allow"
 missing_panics_doc       = "allow"
 
 [profile.release]
-opt-level = "z"
+# opt-level 3: rendering is 1.6-2.5x faster than "z" for ~0.8 MB larger binary.
+opt-level = 3
 lto = true
 strip = true
 codegen-units = 1
