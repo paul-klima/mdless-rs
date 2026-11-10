@@ -32,7 +32,7 @@ box-drawing text that works in any terminal, over SSH, and in `tmux`.
   flowcharts, sequence, class, state and git-graph diagrams, plus "arrow-flow"
   step lists
 - Syntax-highlighted code blocks (via syntect)
-- Search with match highlighting (literal, case-sensitive)
+- Search with match highlighting (literal, smart-case), heading navigation with `[` / `]`
 - Word wrap with proper Unicode support
 - Tables with box-drawing borders
 - Blockquote rendering with gutters
@@ -133,27 +133,34 @@ is rendered once and printed without the pager.
 ## Key Bindings
 
 <!-- KEYS-TABLE -->
+Most motion keys accept a count prefix, like `less`/vi: `5j`, `3n`, `2]`, and `50g` jumps to line 50.
+
 | Key | Action |
 |-----|--------|
-| j / Down / Enter | Scroll down one line |
-| k / Up | Scroll up one line |
+| j / Down / Enter / Ctrl+E / Ctrl+N | Scroll down one line |
+| k / Up / Ctrl+Y / Ctrl+P | Scroll up one line |
 | d / Ctrl+D | Half page down |
 | u / Ctrl+U | Half page up |
-| f / Space / PgDn | Page down |
-| b / PgUp | Page up |
-| g / Home | Go to top |
-| G / End | Go to bottom |
-| / | Start search |
-| n | Next match |
-| N | Previous match |
-| Esc / Ctrl+C | Cancel search (while typing a search) |
-| h | Toggle help |
+| f / Space / PgDn / Ctrl+F | Page down |
+| b / PgUp / Ctrl+B | Page up |
+| g / Home | Go to top (`Ng`: go to line N) |
+| G / End | Go to bottom (`NG`: go to line N) |
+| ] / [ | Next / previous heading |
+| / | Start search (empty Enter repeats the last search) |
+| n / N | Next / previous match, starting from the visible screen |
+| Esc | Clear search highlighting / close help |
+| h / ? / H | Toggle help (j/k scroll it; Esc or q closes it) |
+| Ctrl+L | Redraw the screen |
+| Ctrl+Z | Suspend (resume with `fg`) |
 | q / Ctrl+C | Quit |
+
+In the search prompt: Ctrl+U clears the query, Ctrl+W deletes a word, and Backspace on an empty prompt or Esc/Ctrl+C cancels.
+Search is **literal** (not a regex) and **smart-case**: it ignores case unless the query contains an uppercase letter.
 
 ## Environment Variables
 
-- `NO_COLOR` - When set, disables all color output.
-- `COLUMNS` - Used as terminal width when output is piped.
+- `NO_COLOR` - When set to a non-empty value, disables colors. The status bar and search matches then use reverse video.
+- `COLUMNS` - Overrides the output width when output is piped (clamped to 20–1000). Piped output is plain text without escape codes.
 
 ## Development
 

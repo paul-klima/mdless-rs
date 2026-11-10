@@ -45,7 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (review follow-up)
 
-<!-- Filled in as the 2026-11-10 review tasks (docs/review/TASKS.md) are merged. -->
+See `docs/review/` for the full review and `docs/review/TASKS.md` for task status.
+
+- Task-list checkboxes now appear on the correct item; nested lists are indented correctly, with a hanging indent and depth-dependent bullets.
+- Syntax-highlighted comments no longer bleed into the next line; the syntect sets are loaded once per process.
+- Long words, code lines (tabs expanded, ` ↪ ` continuation) and tables now always fit the terminal width; tables truncate with `…` (CJK-safe) and switch to a stacked layout when narrow.
+- Hardened control-character sanitizing (DEL, C1, bidi, `\r`) for document text and file names; nesting depth is capped, so deeply nested input can no longer exhaust memory.
+- YAML frontmatter (e.g. OKF) renders as metadata instead of a heading; GFM alerts, image placeholders, HTML text, `<br>`, footnote numbering and autolinks are fixed.
+- Pager: the status bar and search prompt fit the width; lines are clipped; frames are buffered; resizes are coalesced; the terminal is restored on SIGTERM/SIGHUP/SIGINT and by a drop guard; Ctrl-Z suspends.
+- New keys: Ctrl-F/B/E/Y, `?`/`H`, Esc, count prefixes (`50g`, `5j`), `[`/`]` heading navigation, Ctrl-L. Search is smart-case, with "not found" and "wrapped" messages.
+- `NO_COLOR` uses reverse video for the status bar and matches; piped output is plain text; a broken pipe exits quietly; `-` reads stdin; invalid UTF-8 input is accepted lossily.
 
 ## [1.0.0] - 2026-03-14
 

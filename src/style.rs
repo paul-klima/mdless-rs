@@ -1,4 +1,4 @@
-use crossterm::style::{Attribute, Color, ContentStyle, StyledContent};
+use crossterm::style::{Attribute, Color, ContentStyle};
 
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -98,11 +98,6 @@ impl StyledSpan {
 
     pub fn plain(text: impl Into<String>) -> Self {
         Self::new(text, SpanStyle::default())
-    }
-
-    pub fn to_styled_content(&self, no_color: bool) -> StyledContent<String> {
-        let cs = self.style.to_content_style(no_color);
-        StyledContent::new(cs, self.text.clone())
     }
 
     pub fn display_width(&self) -> usize {
