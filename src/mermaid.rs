@@ -18,12 +18,26 @@ use std::sync::LazyLock;
 #[cfg(feature = "ascii")]
 use unicode_width::UnicodeWidthChar;
 
+/// Largest mermaid source handed to figurehead (bytes); bigger blocks are
+/// shown as raw code. Bounds figurehead's time and memory (review S7).
+pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
+/// Largest mermaid / arrow-flow source (lines) that is rendered as a diagram.
+pub const MAX_SOURCE_LINES: usize = 2000;
+
+/// Is `source` small enough to render as a diagram?
+fn within_budget(source: &str) -> bool {
+    source.len() <= MAX_SOURCE_BYTES && source.lines().nth(MAX_SOURCE_LINES).is_none()
+}
+
 /// Attempt to render mermaid `source` as Unicode art constrained to `width` columns.
 ///
 /// Returns `Some(lines)` on success (including a "mermaid" label as the first line),
 /// or `None` if figurehead cannot parse/render the input (or panics, or the
 /// output is missing content), so the caller can show the raw source.
 pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
+    if !within_budget(source) {
+        return None;
+    }
     let prepared = preprocess_mermaid(source);
 
     // figurehead can panic on certain inputs: contain it without running
@@ -252,7 +266,7 @@ pub fn is_arrow_flow(source: &str) -> bool {
 /// or `None` if it doesn't match the heuristic or `width` is too narrow
 /// for even a one-character box.
 pub fn render_arrow_flow(source: &str, width: usize) -> Option<Vec<StyledLine>> {
-    if !is_arrow_flow(source) {
+    if !within_budget(source) || !is_arrow_flow(source) {
         return None;
     }
     let steps = parse_arrow_flow(source)?;
@@ -396,6 +410,9 @@ struct SeqMessage<'a> {
     text: &'a str,
 }
 
+/// How many `-` positions [`parse_seq_message`] tries per line.
+const MAX_ARROW_CANDIDATES: usize = 64;
+
 /// Sequence arrows, longest first (mermaid syntax).
 const SEQ_ARROWS: [&str; 8] = ["-->>", "--x", "--)", "-->", "->>", "-x", "-)", "->"];
 
@@ -404,7 +421,9 @@ const SEQ_ARROWS: [&str; 8] = ["-->>", "--x", "--)", "-->", "->>", "-x", "-)", "
 /// Activation markers (`->>+B`, `-->>-A`) are dropped from the target.
 fn parse_seq_message(line: &str) -> Option<SeqMessage<'_>> {
     let line = line.trim();
-    for (pos, _) in line.match_indices('-') {
+    // Only the first few `-` can start the arrow of a real message; the
+    // bound keeps a line full of dashes linear (each candidate scans for `:`).
+    for (pos, _) in line.match_indices('-').take(MAX_ARROW_CANDIDATES) {
         let Some(arrow) = SEQ_ARROWS.iter().find(|a| line[pos..].starts_with(*a)) else {
             continue;
         };
@@ -1357,12 +1376,13 @@ fn find_edge_arrow(s: &str, pos: usize) -> Option<(FlowEdge, usize)> {
                 },
                 close_end,
             ));
-        } else if !in_quote && b == closer_char {
-            // e.g. a second `--` that is not a valid closer: give up instead
-            // of rescanning (keeps this linear)
-            if bytes.get(i + 1) == Some(&closer_char) {
-                return None;
-            }
+        } else if !in_quote
+            && closer_char != b'.'
+            && bytes.get(i + 1) == Some(&b)
+            && b == closer_char
+        {
+            // a second `--`/`==` that is not a valid closer: ambiguous, give up
+            return None;
         }
         i += 1;
     }
@@ -2176,6 +2196,14 @@ mod flowchart_tests {
     }
 
     #[test]
+    fn dots_inside_dotted_label() {
+        assert_eq!(
+            convert_edge_labels("A -. wait... .-> B"),
+            vec!["A -.->|wait...| B"]
+        );
+    }
+
+    #[test]
     fn leftmost_arrow_wins() {
         // review F8: `A -- x ==> B --> C` must not pick ` -->` as the closer
         assert_eq!(
@@ -2820,5 +2848,70 @@ mod width_tests {
         let text = doc_text(&narrow).join("\n");
         assert!(text.contains("graph LR"), "{text}");
         assert!(!text.contains('┌'), "{text}");
+    }
+}
+
+/// Tests for input budgets and linear-time preprocessing (T5.7, review S6/S7).
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use std::fmt::Write as _;
+    use std::time::{Duration, Instant};
+
+    /// Generous bound for debug builds; release is far faster.
+    const BUDGET: Duration = Duration::from_secs(3);
+
+    fn timed<R>(f: impl FnOnce() -> R) -> (R, Duration) {
+        let start = Instant::now();
+        let r = f();
+        (r, start.elapsed())
+    }
+
+    #[test]
+    fn oversized_diagram_falls_back_quickly() {
+        let mut src = String::from("graph TD\n");
+        for i in 0..5000 {
+            writeln!(src, "    N{i} --> N{}", i + 1).unwrap();
+        }
+        let (r, t) = timed(|| render_mermaid(&src, 200));
+        assert!(r.is_none(), "over the line budget: raw code");
+        assert!(t < Duration::from_millis(100), "{t:?}");
+
+        let big_line = format!("graph LR\n    A[{}]", "x".repeat(MAX_SOURCE_BYTES));
+        assert!(
+            render_mermaid(&big_line, 200).is_none(),
+            "over the byte budget"
+        );
+    }
+
+    #[test]
+    fn diagram_within_budget_still_renders() {
+        let mut src = String::from("graph TD\n");
+        for i in 0..200 {
+            writeln!(src, "    N{i} --> N{}", i + 1).unwrap();
+        }
+        let (r, t) = timed(|| render_mermaid(&src, 200));
+        assert!(r.is_some());
+        assert!(t < BUDGET, "{t:?}");
+    }
+
+    #[test]
+    #[allow(clippy::integer_division)]
+    fn preprocessing_is_linear_on_adversarial_lines() {
+        let n = MAX_SOURCE_BYTES - 100;
+        let cases = [
+            format!("graph LR\nA{}", "<".repeat(n)),
+            format!("graph LR\nA{}", " -- x".repeat(n / 5)),
+            format!("graph LR\nA{}", "<b".repeat(n / 2)),
+            format!("graph LR\nA[{}", "[".repeat(n)),
+            format!("sequenceDiagram\nA{}", "-".repeat(n)),
+            format!("sequenceDiagram\nA{}B: x", "-x".repeat(n / 2)),
+            format!("sequenceDiagram\nNote over A: {}", "<br>".repeat(n / 4)),
+            format!("classDiagram\n{}", "A : +x\n".repeat(n / 7)),
+        ];
+        for src in &cases {
+            let (_, t) = timed(|| preprocess_mermaid(src));
+            assert!(t < BUDGET, "{:?}… took {t:?}", &src[..20]);
+        }
     }
 }
