@@ -14,6 +14,9 @@ mod renderer;
 mod search;
 mod style;
 mod table;
+// Wired into main in T7.4.
+#[allow(dead_code)]
+mod termcaps;
 // Wired into the renderer in T7.4.
 #[allow(dead_code)]
 mod theme;
