@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clickable links (OSC 8): where supported, link text is a hyperlink and the
   `(url)` suffix is hidden.
 - Code blocks are drawn as a full-width panel with a language label.
+- Structured, calm diagram colours: Mermaid and arrow-flow output is
+  classified cell by cell into borders, lines, arrowheads, node text, titles
+  (participants, class names, the arrow-flow title), labels and notes, each
+  with its own theme style. Borders and lines are quiet, node text uses the
+  text colour, only arrowheads carry the accent, labels are muted italic and
+  sequence notes are warm. Every built-in theme defines these roles
+  (`classic` keeps the 1.x cyan diagrams).
 
 - Mermaid diagrams rendered as Unicode box-drawing text via the `figurehead`
   crate, behind the optional `ascii` feature: flowcharts (`graph`/`flowchart`),
