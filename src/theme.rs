@@ -1,0 +1,1013 @@
+//! Themes: semantic colour roles, colour maths and the built-in palettes.
+//!
+//! The renderer never uses colours directly, only the roles of the
+//! [`Theme`] returned by [`current`]. Colours are stored as RGB (or, for the
+//! `ansi` theme, as the 16 named ANSI colours) and converted to the
+//! terminal's colour depth when they are written (see [`ColorDepth`]).
+//!
+//! `dark` and `light` are not hand-picked palettes: they are the adaptive
+//! derivation ([`Theme::derived`]) applied to a reference background and
+//! foreground, so `auto` with a known terminal bg/fg looks the same as the
+//! fixed theme on its reference colours.
+
+use std::fmt;
+use std::sync::{LazyLock, OnceLock};
+
+use crossterm::style::Color;
+
+use crate::style::SpanStyle;
+
+// ---------------------------------------------------------------------------
+// Colour maths
+// ---------------------------------------------------------------------------
+
+/// An sRGB colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub const fn color(self) -> Color {
+        Color::Rgb {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+        }
+    }
+
+    /// The RGB value of a `Color::Rgb`; `None` for named/indexed colours.
+    pub const fn from_color(color: Color) -> Option<Self> {
+        match color {
+            Color::Rgb { r, g, b } => Some(Self::new(r, g, b)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Rgb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+/// Round and clamp a channel value to `0..=255`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn channel(x: f64) -> u8 {
+    x.round().clamp(0.0, 255.0) as u8
+}
+
+/// Linear interpolation in sRGB: `t = 0` gives `a`, `t = 1` gives `b`.
+pub fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| channel((f64::from(y) - f64::from(x)).mul_add(t, f64::from(x)));
+    Rgb::new(lerp(a.r, b.r), lerp(a.g, b.g), lerp(a.b, b.b))
+}
+
+fn linear(c: u8) -> f64 {
+    let c = f64::from(c) / 255.0;
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG relative luminance (0 = black, 1 = white).
+pub fn luminance(c: Rgb) -> f64 {
+    0.0722f64.mul_add(
+        linear(c.b),
+        0.2126f64.mul_add(linear(c.r), 0.7152 * linear(c.g)),
+    )
+}
+
+/// WCAG contrast ratio between two colours (1 ..= 21).
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// HSL to RGB. `h` in degrees, `s` and `l` in `0..=1`.
+#[allow(clippy::many_single_char_names)]
+pub fn hsl(h: f64, s: f64, l: f64) -> Rgb {
+    let h = h.rem_euclid(360.0) / 60.0;
+    let c = (1.0 - 2.0f64.mul_add(l, -1.0).abs()) * s;
+    let x = c * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match h {
+        h if h < 1.0 => (c, x, 0.0),
+        h if h < 2.0 => (x, c, 0.0),
+        h if h < 3.0 => (0.0, c, x),
+        h if h < 4.0 => (0.0, x, c),
+        h if h < 5.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    Rgb::new(
+        channel((r + m) * 255.0),
+        channel((g + m) * 255.0),
+        channel((b + m) * 255.0),
+    )
+}
+
+/// RGB to HSL: `(hue in degrees, saturation, lightness)`.
+#[allow(clippy::many_single_char_names)]
+pub fn to_hsl(c: Rgb) -> (f64, f64, f64) {
+    let r = f64::from(c.r) / 255.0;
+    let g = f64::from(c.g) / 255.0;
+    let b = f64::from(c.b) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = f64::midpoint(max, min);
+    let d = max - min;
+    if d < 1e-9 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - 2.0f64.mul_add(l, -1.0).abs());
+    let h = if (max - r).abs() < 1e-9 {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if (max - g).abs() < 1e-9 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0, s, l)
+}
+
+/// Target contrast for derived foreground colours.
+const MIN_CONTRAST: f64 = 4.5;
+const IDEAL_CONTRAST: f64 = 5.0;
+
+/// A colour of the given hue and saturation whose contrast against `bg` is
+/// at least 4.5:1 and as close to 5:1 as possible (searching the lightness).
+/// If no lightness reaches 4.5:1, the one with the highest contrast is used.
+pub fn readable(bg: Rgb, hue: f64, sat: f64) -> Rgb {
+    let mut best: Option<(f64, Rgb)> = None; // (distance from ideal, colour)
+    let mut strongest = (0.0, Rgb::new(0, 0, 0));
+    for step in 0..=400u16 {
+        let c = hsl(hue, sat, f64::from(step) / 400.0);
+        let cr = contrast(c, bg);
+        if cr > strongest.0 {
+            strongest = (cr, c);
+        }
+        if cr >= MIN_CONTRAST {
+            let dist = (cr - IDEAL_CONTRAST).abs();
+            if best.is_none_or(|(d, _)| dist < d) {
+                best = Some((dist, c));
+            }
+        }
+    }
+    best.map_or(strongest.1, |(_, c)| c)
+}
+
+/// `mix(bg, fg, t)`, with `t` raised until the contrast against `bg` is at
+/// least `min` (or `fg` is reached).
+pub fn mix_with_contrast(bg: Rgb, fg: Rgb, t: f64, min: f64) -> Rgb {
+    let mut t = t;
+    loop {
+        let c = mix(bg, fg, t);
+        if t >= 1.0 || contrast(c, bg) >= min {
+            return c;
+        }
+        t = (t + 0.01).min(1.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colour depth
+// ---------------------------------------------------------------------------
+
+/// How many colours the terminal can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDepth {
+    /// No colours at all (`NO_COLOR`, `mono`): only attributes are written.
+    Mono,
+    /// The 16 named ANSI colours.
+    Ansi16,
+    /// The xterm 256-colour palette.
+    Ansi256,
+    /// 24-bit RGB.
+    TrueColor,
+}
+
+impl fmt::Display for ColorDepth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Mono => "none",
+            Self::Ansi16 => "16 colours",
+            Self::Ansi256 => "256 colours",
+            Self::TrueColor => "truecolor (24-bit)",
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Theme names
+// ---------------------------------------------------------------------------
+
+/// The selectable themes (`--theme`, `MDLESS_THEME`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ThemeName {
+    Auto,
+    Dark,
+    Light,
+    Ansi,
+    Mono,
+    Classic,
+}
+
+impl ThemeName {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Dark,
+        Self::Light,
+        Self::Ansi,
+        Self::Mono,
+        Self::Classic,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Ansi => "ansi",
+            Self::Mono => "mono",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "adapts to the terminal's background and foreground (default)",
+            Self::Dark => "calm palette for dark backgrounds",
+            Self::Light => "calm palette for light backgrounds",
+            Self::Ansi => "16 ANSI colours only; follows the terminal's own palette",
+            Self::Mono => "no colours, attributes only (used for NO_COLOR)",
+            Self::Classic => "the colourful 1.x palette",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim();
+        Self::ALL
+            .into_iter()
+            .find(|t| t.as_str().eq_ignore_ascii_case(name))
+    }
+}
+
+impl fmt::Display for ThemeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Theme
+// ---------------------------------------------------------------------------
+
+/// How syntax-highlighted code is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxMode {
+    /// syntect's RGB token colours, muted toward `Syntax::toward`.
+    Rgb,
+    /// Each token mapped to the nearest of the 6 ANSI hues.
+    Ansi,
+    /// No colours; only italic (comments) is kept.
+    Mono,
+}
+
+/// Syntax-highlighting settings of a theme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Syntax {
+    /// Name of the syntect theme (one of syntect's default themes).
+    pub theme: &'static str,
+    pub mode: SyntaxMode,
+    /// How far token colours are pulled toward `toward` (0 = unchanged).
+    pub mute: f64,
+    /// The text colour token colours are muted toward.
+    pub toward: Option<Rgb>,
+}
+
+/// A complete theme: one style per semantic role.
+///
+/// Roles are [`SpanStyle`]s rather than bare colours so that themes without
+/// colours (`mono`) or with only ANSI colours can use attributes (dim, bold)
+/// for the same role.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Theme {
+    /// The theme this was built as (`Auto` = derived from the terminal's colours).
+    pub name: ThemeName,
+    /// Whether the theme is meant for a dark background.
+    pub dark: bool,
+    /// Reference (or detected) background and foreground, if known.
+    pub bg: Option<Rgb>,
+    pub fg: Option<Rgb>,
+
+    pub text: SpanStyle,
+    pub muted: SpanStyle,
+    pub subtle: SpanStyle,
+    pub accent: SpanStyle,
+
+    /// Code panel background; `None` = draw a gutter instead of a panel.
+    pub code_bg: Option<Color>,
+    /// Gutter in front of code lines when there is no panel.
+    pub code_gutter: SpanStyle,
+    /// Plain (unhighlighted) code text.
+    pub code_text: SpanStyle,
+    /// Language label on a code panel.
+    pub code_label: SpanStyle,
+    /// Inline `code`. With a background it is padded instead of back-ticked.
+    pub inline_code: SpanStyle,
+
+    /// H1..H6.
+    pub headings: [SpanStyle; 6],
+    /// Rule under H1, and the glyph it is drawn with.
+    pub h1_rule: SpanStyle,
+    pub h1_rule_glyph: &'static str,
+    /// Rule under H2 (`None` = no rule).
+    pub h2_rule: Option<SpanStyle>,
+    /// Thematic breaks and the footnote separator.
+    pub rule: SpanStyle,
+
+    pub quote_bar: SpanStyle,
+    pub quote_glyph: &'static str,
+    pub quote_text: SpanStyle,
+
+    pub bullet: SpanStyle,
+    pub task_open: SpanStyle,
+    pub task_done_marker: SpanStyle,
+    pub task_done: SpanStyle,
+    /// Checkbox glyphs: `[open, done]`, each including the trailing space.
+    pub task_glyphs: [&'static str; 2],
+
+    pub link: SpanStyle,
+    pub link_url: SpanStyle,
+    pub image: SpanStyle,
+    pub footnote: SpanStyle,
+    pub meta_key: SpanStyle,
+    pub meta_value: SpanStyle,
+    pub meta_bar: SpanStyle,
+    pub table_border: SpanStyle,
+    pub table_header: SpanStyle,
+    pub html: SpanStyle,
+    pub kbd: SpanStyle,
+    pub mark: SpanStyle,
+
+    /// GFM alerts: note, tip, important, warning, caution.
+    pub alerts: [SpanStyle; 5],
+
+    pub search_match: SpanStyle,
+    pub search_current: SpanStyle,
+    pub status_bar: SpanStyle,
+    pub status_name: SpanStyle,
+    pub status_dim: SpanStyle,
+    pub help_title: SpanStyle,
+    pub help_key: SpanStyle,
+    pub help_text: SpanStyle,
+
+    pub diagram_line: SpanStyle,
+    pub diagram_text: SpanStyle,
+
+    pub syntax: Syntax,
+}
+
+const PLAIN: SpanStyle = SpanStyle::PLAIN;
+
+/// Reference colours of the fixed `dark` and `light` themes.
+pub const DARK_BG: Rgb = Rgb::new(0x1c, 0x1e, 0x22);
+pub const DARK_FG: Rgb = Rgb::new(0xd4, 0xd7, 0xdc);
+pub const LIGHT_BG: Rgb = Rgb::new(0xfa, 0xfa, 0xfa);
+pub const LIGHT_FG: Rgb = Rgb::new(0x2a, 0x2d, 0x33);
+
+const fn fg(c: Rgb) -> SpanStyle {
+    SpanStyle::fg(c.color())
+}
+
+impl Theme {
+    /// The calm palette derived from a background and foreground colour.
+    pub fn derived(name: ThemeName, bg: Rgb, text_fg: Rgb) -> Self {
+        let dark = luminance(bg) < 0.5;
+        let muted = mix_with_contrast(bg, text_fg, 0.62, MIN_CONTRAST);
+        let subtle = mix_with_contrast(bg, text_fg, 0.30, 1.8);
+        let rule = mix(bg, text_fg, 0.20);
+        let code_bg = mix(bg, text_fg, if dark { 0.06 } else { 0.045 });
+        let inline_bg = mix(bg, text_fg, 0.10);
+        let status_bg = mix(bg, text_fg, 0.08);
+        let accent = readable(bg, 212.0, 0.38);
+        let warm = readable(bg, 35.0, 0.35);
+        let alert = |hue: f64| fg(readable(bg, hue, 0.35));
+
+        let accent_s = fg(accent);
+        let muted_s = fg(muted);
+        let subtle_s = fg(subtle);
+        Self {
+            name,
+            dark,
+            bg: Some(bg),
+            fg: Some(text_fg),
+            text: PLAIN,
+            muted: muted_s,
+            subtle: subtle_s,
+            accent: accent_s,
+            code_bg: Some(code_bg.color()),
+            code_gutter: subtle_s,
+            code_text: PLAIN,
+            code_label: subtle_s,
+            inline_code: fg(warm).on(inline_bg.color()),
+            headings: [
+                accent_s.bold(),
+                accent_s.bold(),
+                PLAIN.bold(),
+                muted_s.bold(),
+                muted_s.italic(),
+                subtle_s.italic(),
+            ],
+            h1_rule: fg(rule),
+            h1_rule_glyph: "─",
+            h2_rule: None,
+            rule: fg(rule),
+            quote_bar: subtle_s,
+            quote_glyph: "▏ ",
+            quote_text: muted_s,
+            bullet: subtle_s,
+            task_open: subtle_s,
+            task_done_marker: accent_s,
+            task_done: muted_s,
+            task_glyphs: ["☐ ", "☑ "],
+            link: accent_s.underline(),
+            link_url: subtle_s,
+            image: muted_s.italic(),
+            footnote: accent_s,
+            meta_key: muted_s,
+            meta_value: PLAIN,
+            meta_bar: subtle_s,
+            table_border: subtle_s,
+            table_header: PLAIN.bold(),
+            html: muted_s,
+            kbd: PLAIN.bold().on(inline_bg.color()),
+            mark: alert(40.0).bold(),
+            alerts: [
+                accent_s,
+                alert(145.0),
+                alert(270.0),
+                alert(40.0),
+                alert(0.0),
+            ],
+            search_match: PLAIN.on(mix(bg, warm, 0.28).color()),
+            search_current: fg(bg).on(warm.color()),
+            status_bar: muted_s.on(status_bg.color()),
+            status_name: PLAIN.on(status_bg.color()),
+            status_dim: subtle_s.on(status_bg.color()),
+            help_title: PLAIN.bold(),
+            help_key: accent_s,
+            help_text: PLAIN,
+            diagram_line: subtle_s,
+            diagram_text: accent_s,
+            syntax: Syntax {
+                theme: if dark {
+                    "base16-ocean.dark"
+                } else {
+                    "InspiredGitHub"
+                },
+                mode: SyntaxMode::Rgb,
+                mute: 0.35,
+                toward: Some(text_fg),
+            },
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self::derived(ThemeName::Dark, DARK_BG, DARK_FG)
+    }
+
+    pub fn light() -> Self {
+        Self::derived(ThemeName::Light, LIGHT_BG, LIGHT_FG)
+    }
+
+    /// Only the 16 named ANSI colours, so the terminal's own palette applies.
+    pub const fn ansi() -> Self {
+        let muted = PLAIN.dim();
+        let subtle = SpanStyle::fg(Color::DarkGrey);
+        let accent = SpanStyle::fg(Color::Blue);
+        let code = SpanStyle::fg(Color::DarkCyan);
+        Self {
+            name: ThemeName::Ansi,
+            dark: true,
+            bg: None,
+            fg: None,
+            text: PLAIN,
+            muted,
+            subtle,
+            accent,
+            code_bg: None,
+            code_gutter: subtle,
+            code_text: PLAIN,
+            code_label: subtle,
+            inline_code: code,
+            headings: [
+                accent.bold(),
+                accent.bold(),
+                PLAIN.bold(),
+                muted.bold(),
+                PLAIN.italic(),
+                muted.italic(),
+            ],
+            h1_rule: subtle,
+            h1_rule_glyph: "─",
+            h2_rule: None,
+            rule: subtle,
+            quote_bar: subtle,
+            quote_glyph: "▏ ",
+            quote_text: muted,
+            bullet: subtle,
+            task_open: subtle,
+            task_done_marker: accent,
+            task_done: muted,
+            task_glyphs: ["☐ ", "☑ "],
+            link: accent.underline(),
+            link_url: subtle,
+            image: muted.italic(),
+            footnote: accent,
+            meta_key: muted,
+            meta_value: PLAIN,
+            meta_bar: subtle,
+            table_border: subtle,
+            table_header: PLAIN.bold(),
+            html: muted,
+            kbd: PLAIN.bold(),
+            mark: SpanStyle::fg(Color::DarkYellow).bold(),
+            alerts: [
+                accent,
+                SpanStyle::fg(Color::DarkGreen),
+                SpanStyle::fg(Color::DarkMagenta),
+                SpanStyle::fg(Color::DarkYellow),
+                SpanStyle::fg(Color::DarkRed),
+            ],
+            search_match: SpanStyle::fg(Color::Black).on(Color::DarkYellow),
+            search_current: SpanStyle::fg(Color::Black).on(Color::DarkCyan).bold(),
+            status_bar: PLAIN,
+            status_name: PLAIN.bold(),
+            status_dim: subtle,
+            help_title: PLAIN.bold(),
+            help_key: accent,
+            help_text: PLAIN,
+            diagram_line: subtle,
+            diagram_text: accent,
+            syntax: Syntax {
+                theme: "base16-ocean.dark",
+                mode: SyntaxMode::Ansi,
+                mute: 0.0,
+                toward: None,
+            },
+        }
+    }
+
+    /// No colours at all: bold, italic, dim and underline only.
+    pub const fn mono() -> Self {
+        let muted = PLAIN.dim();
+        Self {
+            name: ThemeName::Mono,
+            dark: true,
+            bg: None,
+            fg: None,
+            text: PLAIN,
+            muted,
+            subtle: muted,
+            accent: PLAIN,
+            code_bg: None,
+            code_gutter: muted,
+            code_text: PLAIN,
+            code_label: muted,
+            inline_code: PLAIN,
+            headings: [
+                PLAIN.bold(),
+                PLAIN.bold(),
+                PLAIN.bold(),
+                PLAIN.bold(),
+                PLAIN.italic(),
+                muted.italic(),
+            ],
+            h1_rule: muted,
+            h1_rule_glyph: "─",
+            h2_rule: None,
+            rule: muted,
+            quote_bar: muted,
+            quote_glyph: "▏ ",
+            quote_text: PLAIN,
+            bullet: PLAIN,
+            task_open: PLAIN,
+            task_done_marker: PLAIN,
+            task_done: muted,
+            task_glyphs: ["☐ ", "☑ "],
+            link: PLAIN.underline(),
+            link_url: muted,
+            image: PLAIN.italic(),
+            footnote: PLAIN,
+            meta_key: muted,
+            meta_value: PLAIN,
+            meta_bar: muted,
+            table_border: muted,
+            table_header: PLAIN.bold(),
+            html: muted,
+            kbd: PLAIN.bold(),
+            mark: PLAIN.bold(),
+            alerts: [PLAIN; 5],
+            // The pager draws search matches and the status bar in reverse
+            // video for `mono` (see `Theme::is_mono`).
+            search_match: PLAIN,
+            search_current: PLAIN.bold().underline(),
+            status_bar: PLAIN,
+            status_name: PLAIN,
+            status_dim: PLAIN,
+            help_title: PLAIN.bold(),
+            help_key: PLAIN.bold(),
+            help_text: PLAIN,
+            diagram_line: PLAIN,
+            diagram_text: PLAIN,
+            syntax: Syntax {
+                theme: "InspiredGitHub",
+                mode: SyntaxMode::Mono,
+                mute: 0.0,
+                toward: None,
+            },
+        }
+    }
+
+    /// The 1.x palette (commit `e1b5101`).
+    pub fn classic() -> Self {
+        let rgb = |r, g, b| fg(Rgb::new(r, g, b));
+        let rule = rgb(70, 75, 80);
+        let muted = rgb(140, 140, 150);
+        let subtle = rgb(100, 100, 110).dim();
+        let accent = rgb(110, 166, 220);
+        let green = rgb(126, 178, 148);
+        let blue = rgb(130, 170, 210);
+        let purple = rgb(176, 154, 210);
+        let orange = rgb(210, 168, 120);
+        let teal = rgb(100, 170, 150);
+        let search_fg = Rgb::new(240, 235, 220).color();
+        let status_bg = Rgb::new(40, 42, 46).color();
+        Self {
+            name: ThemeName::Classic,
+            dark: true,
+            bg: Some(DARK_BG),
+            fg: Some(DARK_FG),
+            text: PLAIN,
+            muted,
+            subtle,
+            accent,
+            code_bg: None,
+            code_gutter: rule,
+            code_text: PLAIN,
+            code_label: subtle,
+            inline_code: rgb(210, 160, 100),
+            headings: [
+                rgb(224, 220, 210).bold(),
+                green.bold(),
+                blue.bold(),
+                purple.bold(),
+                orange.bold(),
+                muted.bold(),
+            ],
+            h1_rule: rgb(180, 142, 100),
+            h1_rule_glyph: "━",
+            h2_rule: Some(rule),
+            rule,
+            quote_bar: rgb(80, 100, 120),
+            quote_glyph: "▎ ",
+            quote_text: PLAIN,
+            bullet: teal,
+            task_open: teal,
+            task_done_marker: teal,
+            task_done: PLAIN,
+            task_glyphs: ["[ ] ", "[✓] "],
+            link: accent.underline(),
+            link_url: subtle,
+            image: rgb(190, 140, 200),
+            footnote: teal,
+            meta_key: rgb(126, 150, 140),
+            meta_value: muted,
+            meta_bar: rule,
+            table_border: rule,
+            table_header: blue.bold(),
+            html: PLAIN.dim(),
+            kbd: PLAIN.bold().on(Rgb::new(60, 63, 68).color()),
+            mark: rgb(230, 200, 120).bold(),
+            alerts: [accent, green, purple, orange, rgb(220, 110, 110)],
+            search_match: SpanStyle::fg(search_fg).on(Rgb::new(100, 80, 30).color()),
+            search_current: SpanStyle::fg(search_fg).on(Rgb::new(180, 120, 30).color()),
+            status_bar: rgb(160, 160, 165).on(status_bg),
+            status_name: rgb(160, 160, 165).on(status_bg),
+            status_dim: rgb(160, 160, 165).on(status_bg).dim(),
+            help_title: green.bold(),
+            help_key: orange.bold(),
+            help_text: PLAIN,
+            diagram_line: SpanStyle::fg(Color::DarkGrey).dim(),
+            diagram_text: SpanStyle::fg(Color::Cyan),
+            syntax: Syntax {
+                theme: "base16-ocean.dark",
+                mode: SyntaxMode::Rgb,
+                mute: 0.0,
+                toward: None,
+            },
+        }
+    }
+
+    /// The built-in theme with this name. `Auto` without terminal colours
+    /// gives `dark`.
+    pub fn builtin(name: ThemeName) -> Self {
+        match name {
+            ThemeName::Auto | ThemeName::Dark => Self::dark(),
+            ThemeName::Light => Self::light(),
+            ThemeName::Ansi => Self::ansi(),
+            ThemeName::Mono => Self::mono(),
+            ThemeName::Classic => Self::classic(),
+        }
+    }
+
+    /// `mono` uses reverse video for search matches and the status bar.
+    pub fn is_mono(&self) -> bool {
+        self.name == ThemeName::Mono
+    }
+
+    /// Style of a heading level (1..=6).
+    pub fn heading(&self, level: usize) -> SpanStyle {
+        self.headings[level.clamp(1, 6) - 1]
+    }
+}
+
+/// What is known about the terminal when choosing a theme.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThemeContext {
+    /// `NO_COLOR` is set.
+    pub no_color: bool,
+    /// The terminal has only 16 colours.
+    pub only_16_colors: bool,
+    /// Background and foreground reported by the terminal (OSC 11/10).
+    pub colors: Option<(Rgb, Rgb)>,
+    /// Light/dark hint without exact colours (`COLORFGBG`); `Some(true)` = light.
+    pub light_hint: Option<bool>,
+}
+
+/// Pick the theme to use.
+///
+/// `NO_COLOR` forces `mono`. On a 16-colour terminal every RGB theme becomes
+/// `ansi`. `auto` derives the palette from the terminal's colours if they
+/// are known, else uses the light/dark hint, else `dark`.
+pub fn resolve(choice: ThemeName, ctx: &ThemeContext) -> Theme {
+    if ctx.no_color || choice == ThemeName::Mono {
+        return Theme::mono();
+    }
+    if ctx.only_16_colors || choice == ThemeName::Ansi {
+        return Theme::ansi();
+    }
+    match choice {
+        ThemeName::Auto => match (ctx.colors, ctx.light_hint) {
+            (Some((bg, fg)), _) => Theme::derived(ThemeName::Auto, bg, fg),
+            (None, Some(true)) => Theme::light(),
+            (None, _) => Theme::dark(),
+        },
+        other => Theme::builtin(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The process-wide theme
+// ---------------------------------------------------------------------------
+
+static CURRENT: OnceLock<Theme> = OnceLock::new();
+static FALLBACK: LazyLock<Theme> = LazyLock::new(Theme::dark);
+
+/// Set the theme for this process. Only the first call has an effect.
+pub fn set_current(theme: Theme) {
+    let _ = CURRENT.set(theme);
+}
+
+/// The theme set with [`set_current`], or `dark` if none was set (tests).
+pub fn current() -> &'static Theme {
+    CURRENT.get().unwrap_or_else(|| &FALLBACK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLACK: Rgb = Rgb::new(0, 0, 0);
+    const WHITE: Rgb = Rgb::new(255, 255, 255);
+    const MID_GREY: Rgb = Rgb::new(0x80, 0x80, 0x80);
+
+    fn rgb_of(style: SpanStyle) -> Option<Rgb> {
+        style.fg.and_then(Rgb::from_color)
+    }
+
+    #[test]
+    fn test_mix_endpoints_and_middle() {
+        let a = Rgb::new(0, 100, 200);
+        let b = Rgb::new(200, 100, 0);
+        assert_eq!(mix(a, b, 0.0), a);
+        assert_eq!(mix(a, b, 1.0), b);
+        assert_eq!(mix(a, b, 0.5), Rgb::new(100, 100, 100));
+        assert_eq!(mix(a, b, 7.0), b, "t is clamped");
+    }
+
+    #[test]
+    fn test_luminance_and_contrast() {
+        assert!(luminance(BLACK).abs() < 1e-9);
+        assert!((luminance(WHITE) - 1.0).abs() < 1e-9);
+        assert!((contrast(BLACK, WHITE) - 21.0).abs() < 1e-9);
+        assert!((contrast(WHITE, BLACK) - 21.0).abs() < 1e-9);
+        assert!((contrast(MID_GREY, MID_GREY) - 1.0).abs() < 1e-9);
+        // Known value: #767676 on white is 4.54:1.
+        let c = contrast(Rgb::new(0x76, 0x76, 0x76), WHITE);
+        assert!((c - 4.54).abs() < 0.01, "{c}");
+    }
+
+    #[test]
+    fn test_hsl_round_trip() {
+        assert_eq!(hsl(0.0, 1.0, 0.5), Rgb::new(255, 0, 0));
+        assert_eq!(hsl(120.0, 1.0, 0.5), Rgb::new(0, 255, 0));
+        assert_eq!(hsl(240.0, 1.0, 0.5), Rgb::new(0, 0, 255));
+        assert_eq!(hsl(0.0, 0.0, 1.0), WHITE);
+        for c in [
+            Rgb::new(12, 200, 99),
+            Rgb::new(250, 10, 128),
+            Rgb::new(30, 30, 30),
+        ] {
+            let (h, s, l) = to_hsl(c);
+            let back = hsl(h, s, l);
+            let close = |x: u8, y: u8| x.abs_diff(y) <= 1;
+            assert!(
+                close(back.r, c.r) && close(back.g, c.g) && close(back.b, c.b),
+                "{c} -> {back}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_readable_meets_contrast_on_any_background() {
+        for bg in [DARK_BG, LIGHT_BG, BLACK, WHITE, MID_GREY] {
+            for hue in [0.0, 35.0, 40.0, 145.0, 212.0, 270.0] {
+                let c = readable(bg, hue, 0.38);
+                let cr = contrast(c, bg);
+                assert!(cr >= MIN_CONTRAST, "hue {hue} on {bg}: {c} has {cr:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_readable_is_close_to_ideal() {
+        let cr = contrast(readable(DARK_BG, 212.0, 0.38), DARK_BG);
+        assert!((MIN_CONTRAST..5.5).contains(&cr), "{cr}");
+    }
+
+    /// Foreground roles that carry content must reach 4.5:1 against the
+    /// theme's background; `subtle` (structure) at least 1.8:1.
+    fn assert_theme_contrast(theme: &Theme) {
+        let bg = theme.bg.expect("rgb theme has a bg");
+        let mut roles: Vec<(&str, SpanStyle)> = vec![
+            ("muted", theme.muted),
+            ("accent", theme.accent),
+            ("inline_code", theme.inline_code),
+            ("quote_text", theme.quote_text),
+            ("link", theme.link),
+            ("image", theme.image),
+            ("footnote", theme.footnote),
+            ("meta_key", theme.meta_key),
+            ("meta_value", theme.meta_value),
+            ("table_header", theme.table_header),
+            ("mark", theme.mark),
+            ("help_key", theme.help_key),
+            ("diagram_text", theme.diagram_text),
+        ];
+        for (i, h) in theme.headings.iter().take(5).enumerate() {
+            roles.push((["h1", "h2", "h3", "h4", "h5"][i], *h));
+        }
+        for (i, a) in theme.alerts.iter().enumerate() {
+            roles.push((["note", "tip", "important", "warning", "caution"][i], *a));
+        }
+        for (name, style) in roles {
+            if let Some(c) = rgb_of(style) {
+                let cr = contrast(c, bg);
+                assert!(cr >= MIN_CONTRAST, "{}: {name} {c} = {cr:.2}", theme.name);
+            }
+        }
+        let subtle = rgb_of(theme.subtle).expect("subtle has a colour");
+        assert!(contrast(subtle, bg) >= 1.8, "{}: subtle", theme.name);
+    }
+
+    #[test]
+    fn test_builtin_themes_contrast() {
+        assert_theme_contrast(&Theme::dark());
+        assert_theme_contrast(&Theme::light());
+        assert_theme_contrast(&Theme::classic());
+        for (bg, fg) in [
+            (BLACK, WHITE),
+            (WHITE, BLACK),
+            (MID_GREY, BLACK),
+            (Rgb::new(0x00, 0x2b, 0x36), Rgb::new(0x83, 0x94, 0x96)), // solarized dark
+            (Rgb::new(0xfd, 0xf6, 0xe3), Rgb::new(0x65, 0x7b, 0x83)), // solarized light
+        ] {
+            let theme = Theme::derived(ThemeName::Auto, bg, fg);
+            for style in [theme.accent, theme.inline_code, theme.alerts[4]] {
+                let c = rgb_of(style).unwrap();
+                assert!(contrast(c, bg) >= MIN_CONTRAST, "{c} on {bg}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_classic_keeps_1x_palette() {
+        let t = Theme::classic();
+        assert_eq!(rgb_of(t.headings[1]), Some(Rgb::new(126, 178, 148)));
+        assert_eq!(rgb_of(t.inline_code), Some(Rgb::new(210, 160, 100)));
+        assert_eq!(rgb_of(t.h1_rule), Some(Rgb::new(180, 142, 100)));
+        assert_eq!(t.h1_rule_glyph, "━");
+        assert!(t.h2_rule.is_some());
+        assert!(t.syntax.mute.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_dark_and_light_are_calm() {
+        for t in [Theme::dark(), Theme::light()] {
+            // H1/H2 share the accent; H3 has no colour; body text has none.
+            assert_eq!(t.headings[0].fg, t.accent.fg);
+            assert_eq!(t.headings[1].fg, t.accent.fg);
+            assert_eq!(t.headings[2].fg, None);
+            assert_eq!(t.text, SpanStyle::PLAIN);
+            assert!(t.code_bg.is_some());
+            assert!(t.h2_rule.is_none());
+        }
+        assert!(Theme::dark().dark);
+        assert!(!Theme::light().dark);
+        assert_eq!(Theme::light().syntax.theme, "InspiredGitHub");
+    }
+
+    #[test]
+    fn test_mono_and_ansi_have_no_rgb() {
+        for t in [Theme::mono(), Theme::ansi()] {
+            assert!(t.code_bg.is_none());
+            for s in [t.accent, t.muted, t.subtle, t.inline_code, t.link] {
+                assert!(rgb_of(s).is_none(), "{}", t.name);
+            }
+        }
+        let m = Theme::mono();
+        for s in [m.accent, m.inline_code, m.link, m.headings[0], m.alerts[0]] {
+            assert!(s.fg.is_none() && s.bg.is_none());
+        }
+    }
+
+    #[test]
+    fn test_resolve() {
+        let ctx = ThemeContext::default();
+        assert_eq!(resolve(ThemeName::Auto, &ctx).name, ThemeName::Dark);
+        assert_eq!(resolve(ThemeName::Classic, &ctx).name, ThemeName::Classic);
+        let light = ThemeContext {
+            light_hint: Some(true),
+            ..ctx
+        };
+        assert_eq!(resolve(ThemeName::Auto, &light).name, ThemeName::Light);
+        assert_eq!(resolve(ThemeName::Dark, &light).name, ThemeName::Dark);
+        let known = ThemeContext {
+            colors: Some((WHITE, BLACK)),
+            ..light
+        };
+        let t = resolve(ThemeName::Auto, &known);
+        assert_eq!(t.name, ThemeName::Auto);
+        assert!(!t.dark);
+        let no_color = ThemeContext {
+            no_color: true,
+            ..known
+        };
+        assert_eq!(resolve(ThemeName::Classic, &no_color).name, ThemeName::Mono);
+        let c16 = ThemeContext {
+            only_16_colors: true,
+            ..ctx
+        };
+        assert_eq!(resolve(ThemeName::Auto, &c16).name, ThemeName::Ansi);
+        assert_eq!(resolve(ThemeName::Light, &c16).name, ThemeName::Ansi);
+        assert_eq!(resolve(ThemeName::Mono, &c16).name, ThemeName::Mono);
+    }
+
+    #[test]
+    fn test_theme_name_parse() {
+        assert_eq!(ThemeName::parse("Light"), Some(ThemeName::Light));
+        assert_eq!(ThemeName::parse(" mono "), Some(ThemeName::Mono));
+        assert_eq!(ThemeName::parse("solarized"), None);
+        for t in ThemeName::ALL {
+            assert_eq!(ThemeName::parse(t.as_str()), Some(t));
+        }
+    }
+
+    #[test]
+    fn test_current_falls_back_to_dark() {
+        // `set_current` is never called in unit tests.
+        assert_eq!(current().name, ThemeName::Dark);
+    }
+}

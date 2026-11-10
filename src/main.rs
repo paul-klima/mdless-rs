@@ -14,6 +14,9 @@ mod renderer;
 mod search;
 mod style;
 mod table;
+// Wired into the renderer in T7.4.
+#[allow(dead_code)]
+mod theme;
 mod wrap;
 
 use std::io::{self, BufWriter, IsTerminal, Read, Write};

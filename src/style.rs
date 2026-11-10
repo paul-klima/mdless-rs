@@ -13,6 +13,50 @@ pub struct SpanStyle {
 }
 
 impl SpanStyle {
+    /// No colours, no attributes (usable in `const` context, unlike `Default`).
+    pub const PLAIN: Self = Self {
+        fg: None,
+        bg: None,
+        bold: false,
+        italic: false,
+        underline: false,
+        strikethrough: false,
+        dim: false,
+    };
+
+    /// Only a foreground colour.
+    pub const fn fg(color: Color) -> Self {
+        Self {
+            fg: Some(color),
+            ..Self::PLAIN
+        }
+    }
+
+    pub const fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+
+    pub const fn italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+
+    pub const fn dim(mut self) -> Self {
+        self.dim = true;
+        self
+    }
+
+    pub const fn underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+
+    pub const fn on(mut self, bg: Color) -> Self {
+        self.bg = Some(bg);
+        self
+    }
+
     pub fn to_content_style(self, no_color: bool) -> ContentStyle {
         let mut s = ContentStyle::new();
         if !no_color {
