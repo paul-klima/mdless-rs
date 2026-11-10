@@ -278,16 +278,21 @@ fn render_boxes(steps: &[String], width: usize, styles: &DiagramStyles) -> Optio
     if width < MIN_FLOW_WIDTH || steps.is_empty() {
         return None;
     }
-    let label_style = styles.caption;
-    let box_style = styles.node;
-    let line = |text: String| StyledLine::new(vec![StyledSpan::new(text, box_style)]);
+    let line = |segments: &[(&str, Role)]| {
+        StyledLine::new(
+            segments
+                .iter()
+                .map(|(text, role)| StyledSpan::new(*text, role.style(styles)))
+                .collect(),
+        )
+    };
 
     // `│ text │`: 4 columns of borders and padding
     let max_text = width - 4;
     let wrapped: Vec<Vec<String>> = steps
         .iter()
         .map(|step| {
-            word_wrap(&[StyledSpan::new(step.as_str(), box_style)], max_text, 0, 0)
+            word_wrap(&[StyledSpan::plain(step.as_str())], max_text, 0, 0)
                 .iter()
                 .map(StyledLine::plain_text)
                 .collect()
@@ -304,25 +309,36 @@ fn render_boxes(steps: &[String], width: usize, styles: &DiagramStyles) -> Optio
     #[allow(clippy::integer_division)]
     let center = inner_width / 2;
 
-    let mut lines = vec![StyledLine::new(vec![StyledSpan::new("flow", label_style)])];
+    // Roles: outlines border, the first step (the title) title, the other
+    // steps node, connectors line, arrowheads arrow.
+    let mut lines = vec![line(&[("flow", Role::Caption)])];
     let last_idx = wrapped.len() - 1;
     for (i, step_lines) in wrapped.iter().enumerate() {
-        lines.push(line(format!("┌{}┐", "─".repeat(inner_width))));
+        let text_role = if i == 0 { Role::Title } else { Role::Node };
+        let top = format!("┌{}┐", "─".repeat(inner_width));
+        lines.push(line(&[(&top, Role::Border)]));
         for text in step_lines {
             let pad = text_width.saturating_sub(unicode_display_width(text));
-            lines.push(line(format!("│ {text}{} │", " ".repeat(pad))));
+            let padded = format!("{text}{}", " ".repeat(pad));
+            lines.push(line(&[
+                ("│ ", Role::Border),
+                (&padded, text_role),
+                (" │", Role::Border),
+            ]));
         }
         if i < last_idx {
-            lines.push(line(format!(
+            let bottom = format!(
                 "└{}┬{}┘",
                 "─".repeat(center),
                 "─".repeat(inner_width - center - 1)
-            )));
+            );
+            lines.push(line(&[(&bottom, Role::Border)]));
             let pipe_pad = " ".repeat(center + 1); // +1 for the └ column
-            lines.push(line(format!("{pipe_pad}│")));
-            lines.push(line(format!("{pipe_pad}▼")));
+            lines.push(line(&[(&format!("{pipe_pad}│"), Role::Line)]));
+            lines.push(line(&[(&pipe_pad, Role::Line), ("▼", Role::Arrow)]));
         } else {
-            lines.push(line(format!("└{}┘", "─".repeat(inner_width))));
+            let bottom = format!("└{}┘", "─".repeat(inner_width));
+            lines.push(line(&[(&bottom, Role::Border)]));
         }
     }
     Some(lines)
@@ -3086,6 +3102,27 @@ mod role_tests {
             .find(|s| s.text.contains("┌─") && s.style != ds.border)
             .unwrap();
         assert_eq!(note_top.style, ds.note_border);
+    }
+
+    #[test]
+    fn arrow_flow_roles() {
+        let ds = test_styles();
+        let lines =
+            render_arrow_flow("Payment\n-> Validate\n-> Process\n-> Done", 80, &ds).unwrap();
+        assert_eq!(lines[0].spans[0].style, ds.caption);
+        assert_eq!(style_of(&lines, "Payment"), ds.title);
+        assert_eq!(style_of(&lines, "Validate"), ds.node);
+        assert_eq!(style_of(&lines, "Done"), ds.node);
+        assert_eq!(style_of(&lines, "┌"), ds.border);
+        assert_eq!(style_of(&lines, "┬"), ds.border);
+        assert_eq!(style_of(&lines, "│ "), ds.border);
+        assert_eq!(style_of(&lines, "▼"), ds.arrow);
+        let connector = lines.iter().find(|l| l.plain_text().trim() == "│").unwrap();
+        assert_eq!(connector.spans[0].style, ds.line);
+        let roles = all_roles(&ds);
+        for span in lines.iter().flat_map(|l| &l.spans) {
+            assert!(roles.contains(&span.style), "{span:?}");
+        }
     }
 
     #[test]
