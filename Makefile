@@ -1,23 +1,36 @@
-.PHONY: build test clean lint fmt
+.PHONY: build release ci test lint fmt clean
 
-# build: fmt → lint → test → build
+# Set CARGO to use a different cargo binary/toolchain (e.g. `make CARGO="cargo +1.88" ci`).
+CARGO ?= cargo
+
+# build: fast release build only — it does NOT run checks.
+# `make ci` is the quality gate; `make release` runs ci and then build.
 build:
-	cargo build --release --features ascii
+	$(CARGO) build --locked --release --features ascii
 	mkdir -p dist
 	cp target/release/mdless-rs ./dist/mdless-rs
 
-# test all feature combinations
-test: lint
-	cargo test
-	cargo test --features ascii
+# release: full quality gate, then the release build
+release: ci build
 
-# lint depends on fmt
-lint: fmt
-	cargo clippy --features ascii -- -D warnings
+# ci: everything CI runs (.github/workflows/ci.yml) — fmt, clippy on all
+# targets for both feature sets, tests for both feature sets
+ci: fmt lint test
 
-# fmt runs first (feature-agnostic)
+# test both feature sets (plain `cargo test` skips all mermaid/ascii tests)
+test:
+	$(CARGO) test --locked
+	$(CARGO) test --locked --features ascii
+
+# clippy on all targets (incl. tests) for both feature sets;
+# clippy.toml permits unwrap/expect/panic/print inside tests
+lint:
+	$(CARGO) clippy --locked --all-targets -- -D warnings
+	$(CARGO) clippy --locked --all-targets --features ascii -- -D warnings
+
+# formatting check (feature-agnostic)
 fmt:
-	cargo fmt -- --check
+	$(CARGO) fmt -- --check
 
 # clean all artifacts
 clean:
