@@ -12,6 +12,8 @@ use crossterm::style::Color;
 #[cfg(feature = "ascii")]
 use regex::Regex;
 #[cfg(feature = "ascii")]
+use std::sync::LazyLock;
+#[cfg(feature = "ascii")]
 use unicode_width::UnicodeWidthChar;
 
 /// Attempt to render mermaid `source` as Unicode art constrained to `width` columns.
@@ -354,21 +356,52 @@ fn try_extract_note(trimmed: &str, br_re: &Regex) -> Option<ExtractedNote> {
     None
 }
 
+/// Remove a leading YAML front-matter block (`---` … `---`) and `%%`
+/// comment / directive lines; figurehead understands neither.
+fn strip_front_matter_and_comments(source: &str) -> String {
+    let mut lines = source.lines().peekable();
+    while lines.peek().is_some_and(|l| l.trim().is_empty()) {
+        lines.next();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        let rest: Vec<&str> = lines.collect();
+        // Only treat it as front matter if it is closed.
+        if let Some(close) = rest.iter().skip(1).position(|l| l.trim() == "---") {
+            kept.extend(&rest[close + 2..]);
+        } else {
+            kept.extend(&rest);
+        }
+    } else {
+        kept.extend(lines);
+    }
+    kept.retain(|l| !l.trim_start().starts_with("%%"));
+    kept.join("\n")
+}
+
+/// The diagram type keyword: the first word of the first non-blank line
+/// (call after [`strip_front_matter_and_comments`]).
+fn diagram_keyword(source: &str) -> &str {
+    source
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| l.split_whitespace().next())
+        .map_or("", |w| w.trim_end_matches(';'))
+}
+
 /// Pre-process mermaid source: strip `<br/>` variants from messages,
 /// extract `Note over` lines for later injection.
 ///
 /// Returns `(cleaned_source, extracted_notes)`.
 #[cfg(feature = "ascii")]
 pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
-    let trimmed = source.trim();
-    if trimmed.starts_with("classDiagram") {
-        return (preprocess_class_diagram(source), Vec::new());
-    }
-    if trimmed.starts_with("flowchart ") || trimmed.starts_with("graph ") {
-        return (preprocess_flowchart(source), Vec::new());
-    }
-    if !trimmed.starts_with("sequenceDiagram") {
-        return (source.to_owned(), Vec::new());
+    let body = strip_front_matter_and_comments(source);
+    let source = body.as_str();
+    match diagram_keyword(source) {
+        "classDiagram" => return (preprocess_class_diagram(source), Vec::new()),
+        "flowchart" | "graph" => return (preprocess_flowchart(source), Vec::new()),
+        "sequenceDiagram" => {}
+        _ => return (source.to_owned(), Vec::new()),
     }
 
     let Ok(br_re) = Regex::new(r"(?i)<br\s*/?>") else {
@@ -586,29 +619,36 @@ fn preprocess_class_diagram(source: &str) -> String {
     result_lines.join("\n")
 }
 
-/// Pre-process flowchart source: strip double quotes from node labels,
-/// replace literal `\n` (backslash + n) with spaces, and remove style directives.
+/// Pre-process flowchart source into the subset figurehead parses reliably.
 ///
-/// Returns the source unchanged if it's not a flowchart or has nothing to transform.
-#[cfg(feature = "ascii")]
+/// Per line, in order:
+/// - drops `%%` comments, `style`/`classDef`/`linkStyle`/`class`/`click`
+///   directives and `direction` lines (figurehead ignores or rejects them);
+/// - drops `subgraph …`/`end` wrappers (the inner nodes and edges are kept,
+///   the grouping is lost);
+/// - replaces literal `\n` and `<br>` variants with a space and strips simple
+///   inline HTML tags (`<b>`, `<i>`, …);
+/// - splits `;`-separated statements and rewrites each statement with
+///   [`convert_edge_labels`]: one edge per line, `&` groups expanded, and
+///   `-- text -->`, `-. text .->`, `== text ==>` labels turned into
+///   `-->|text|` form;
+/// - strips double quotes (`A["label"]` → `A[label]`).
+///
+/// Lines that cannot be tokenized are passed through unchanged (minus
+/// quotes) so figurehead can still try them.
 fn preprocess_flowchart(source: &str) -> String {
-    let mut result = String::with_capacity(source.len());
+    let mut out: Vec<String> = Vec::new();
     let mut subgraph_depth: usize = 0;
 
     for line in source.lines() {
         let trimmed = line.trim();
-
-        // Strip style directive lines
-        if trimmed.starts_with("style ")
-            || trimmed.starts_with("classDef ")
-            || trimmed.starts_with("linkStyle ")
-            || trimmed.starts_with("class ")
-        {
+        if trimmed.is_empty() || trimmed.starts_with("%%") {
             continue;
         }
 
         // Strip subgraph wrappers (figurehead can't parse them, inner nodes are fine)
-        if trimmed.starts_with("subgraph ") || trimmed == "subgraph" {
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        if first_word == "subgraph" {
             subgraph_depth += 1;
             continue;
         }
@@ -616,154 +656,471 @@ fn preprocess_flowchart(source: &str) -> String {
             subgraph_depth -= 1;
             continue;
         }
-
-        if !result.is_empty() {
-            result.push('\n');
+        if is_flowchart_directive(first_word) {
+            continue;
         }
 
-        // Strip double quotes and replace \n literal in node labels
-        let mut processed = line.replace('"', "").replace("\\n", " ");
+        // `\n` literal, <br> and simple HTML tags inside labels
+        let cleaned = strip_html_tags(&strip_br_tags(&line.replace("\\n", " ")));
 
-        // Strip <br/> variants → space
-        processed = strip_br_tags(&processed);
-
-        // Strip HTML tags (e.g. <i>, </i>, <b>, </b>)
-        processed = strip_html_tags(&processed);
-
-        // Convert edge labels: -- text --> to -->|text|
-        processed = convert_edge_labels(&processed);
-
-        result.push_str(&processed);
-    }
-
-    result
-}
-
-/// Replace `<br/>`, `<br>`, `<br />` (case-insensitive) with a space.
-fn strip_br_tags(line: &str) -> String {
-    let mut result = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == b'<' {
-            // Try to match <br/>, <br>, <br /> (case-insensitive)
-            if let Some(end) = match_br_tag(line, i) {
-                result.push(' ');
-                i = end;
+        for statement in split_statements(&cleaned) {
+            let statement = statement.trim();
+            if statement.is_empty() {
                 continue;
             }
+            let word = statement.split_whitespace().next().unwrap_or("");
+            if word == "graph" || word == "flowchart" {
+                out.push(statement.to_owned());
+                continue;
+            }
+            if is_flowchart_directive(word) {
+                continue;
+            }
+            for edge in convert_edge_labels(statement) {
+                out.push(format!("    {}", edge.replace('"', "")));
+            }
         }
-        result.push(line[i..].chars().next().unwrap_or(' '));
-        i += line[i..].chars().next().map_or(1, char::len_utf8);
     }
 
-    result
+    out.join("\n")
 }
 
-/// If `line[start..]` begins with a `<br>` variant, return the index past the closing `>`.
-fn match_br_tag(line: &str, start: usize) -> Option<usize> {
-    let rest = &line[start..];
-    let lower = rest.to_ascii_lowercase();
-    for pat in &["<br/>", "<br>", "<br />"] {
-        if lower.starts_with(pat) {
-            return Some(start + pat.len());
+/// Statements figurehead cannot use (styling, interaction, sub-layout).
+fn is_flowchart_directive(word: &str) -> bool {
+    matches!(
+        word,
+        "style" | "classDef" | "linkStyle" | "class" | "click" | "direction"
+    )
+}
+
+/// Split a line at `;` outside brackets and quotes.
+fn split_statements(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth: usize = 0;
+    let mut in_quote = false;
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b'[' | b'(' | b'{' if !in_quote => depth += 1,
+            b']' | b')' | b'}' if !in_quote => depth = depth.saturating_sub(1),
+            // ASCII byte, so `i` and `i + 1` are char boundaries
+            b';' if !in_quote && depth == 0 => {
+                parts.push(&line[start..i]);
+                start = i + 1;
+            }
+            _ => {}
         }
     }
-    None
+    parts.push(&line[start..]);
+    parts
+}
+
+/// Matches `<br>`, `<br/>`, `<br />`, `<BR  />` … (compiled once).
+static BR_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>").ok());
+
+/// Replace `<br>` variants (case-insensitive, any inner whitespace) with a space.
+fn strip_br_tags(line: &str) -> String {
+    BR_RE.as_ref().map_or_else(
+        || line.to_owned(),
+        |re| re.replace_all(line, " ").into_owned(),
+    )
 }
 
 /// Strip simple HTML tags like `<i>`, `</i>`, `<b>`, `</b>`, `<em>`, `</em>`, etc.
+/// Anything else that starts with `<` is kept verbatim.
 fn strip_html_tags(line: &str) -> String {
     let mut result = String::with_capacity(line.len());
-    let mut chars = line.chars();
+    let mut rest = line;
 
-    while let Some(ch) = chars.next() {
-        if ch == '<' {
-            // Peek ahead to see if this looks like a simple HTML tag
-            let mut tag = String::new();
-            let mut found_close = false;
-            for inner in chars.by_ref() {
-                if inner == '>' {
-                    found_close = true;
-                    break;
-                }
-                tag.push(inner);
-            }
-            if found_close && is_simple_html_tag(&tag) {
-                // Skip the tag entirely
-            } else {
-                // Not a recognized tag, keep it
+    while let Some(lt) = rest.find('<') {
+        result.push_str(&rest[..lt]);
+        let after = &rest[lt + 1..];
+        // Only look a short way ahead: simple tags are at most `</strong>`.
+        let close = after.as_bytes().iter().take(8).position(|&b| b == b'>');
+        match close {
+            Some(gt) if is_simple_html_tag(&after[..gt]) => rest = &after[gt + 1..],
+            _ => {
                 result.push('<');
-                result.push_str(&tag);
-                if found_close {
-                    result.push('>');
-                }
+                rest = after;
             }
-        } else {
-            result.push(ch);
         }
     }
-
+    result.push_str(rest);
     result
 }
 
 /// Check if a tag body (without `<` `>`) is a simple formatting HTML tag.
 fn is_simple_html_tag(tag: &str) -> bool {
-    let tag = tag.trim();
+    // no whitespace allowed after `<` (so `a < b > c` is kept)
+    let tag = tag.trim_end();
     let tag = tag.strip_prefix('/').unwrap_or(tag);
-    let tag = tag.to_ascii_lowercase();
-    matches!(
-        tag.as_str(),
-        "i" | "b" | "em" | "strong" | "u" | "s" | "sub" | "sup" | "small"
-    )
+    ["i", "b", "em", "strong", "u", "s", "sub", "sup", "small"]
+        .iter()
+        .any(|t| tag.eq_ignore_ascii_case(t))
 }
 
-/// Convert `-- "text" -->` and `-- text -->` edge labels to `-->|text|`.
-/// Also handles `-.->`, `==>`, and unquoted variants.
-fn convert_edge_labels(line: &str) -> String {
-    // Pattern: `-- text -->` or `-- text ---` or `-- text -.->` or `-- text ==>`
-    // We scan for ` -- ` then find the next arrow.
-    let mut result = String::with_capacity(line.len());
-    let mut rest: &str = line;
+/// One node reference in a flowchart statement, e.g. `A[Label]:::cls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowNode<'a> {
+    /// Full source text of the reference (id, shape, class suffix).
+    text: &'a str,
+    /// Text figurehead displays: the label, or the id when there is none.
+    display: String,
+}
 
-    while let Some(dash_pos) = rest.find(" -- ") {
-        // Look for the arrow after the label text
-        let after_dashes = &rest[dash_pos + 4..];
-        if let Some((label, arrow, arrow_end)) = find_edge_arrow(after_dashes) {
-            // Emit everything before the ` -- `
-            result.push_str(&rest[..dash_pos]);
-            // Emit ` arrow|label|`
-            result.push(' ');
-            result.push_str(arrow);
-            result.push('|');
-            result.push_str(label.trim());
-            result.push('|');
-            rest = &after_dashes[arrow_end..];
-        } else {
-            // No arrow found, keep as-is up to past ` -- `
-            result.push_str(&rest[..dash_pos + 4]);
-            rest = &rest[dash_pos + 4..];
+/// One edge between two node groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowEdge {
+    /// Connector in figurehead's vocabulary (`-->`, `-.->`, `==>`, …).
+    connector: &'static str,
+    label: Option<String>,
+}
+
+/// A tokenized flowchart statement: `groups[i] edges[i] groups[i+1] …`,
+/// where each group is one or more `&`-joined nodes.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FlowStatement<'a> {
+    groups: Vec<Vec<FlowNode<'a>>>,
+    edges: Vec<FlowEdge>,
+}
+
+/// Rewrite one flowchart statement into figurehead-friendly lines:
+/// one edge per line (chains and `&` groups expanded), labels in `|…|`
+/// form. A statement that cannot be tokenized is returned unchanged.
+///
+/// `A -- yes --> B -- no --> C` becomes `A -->|yes| B` and `B -->|no| C`;
+/// `A[foo -- bar] --> B` is left alone because `--` inside brackets or
+/// quotes is label text, not an edge.
+fn convert_edge_labels(statement: &str) -> Vec<String> {
+    let Some(parsed) = parse_flow_statement(statement) else {
+        return vec![statement.to_owned()];
+    };
+    if parsed.edges.is_empty() {
+        return parsed
+            .groups
+            .iter()
+            .flatten()
+            .map(|n| n.text.to_owned())
+            .collect();
+    }
+    let mut lines = Vec::new();
+    for (i, edge) in parsed.edges.iter().enumerate() {
+        let (Some(from), Some(to)) = (parsed.groups.get(i), parsed.groups.get(i + 1)) else {
+            continue;
+        };
+        let label = edge
+            .label
+            .as_ref()
+            .map_or_else(String::new, |l| format!("|{l}|"));
+        for a in from {
+            for b in to {
+                lines.push(format!("{} {}{label} {}", a.text, edge.connector, b.text));
+            }
         }
     }
-    result.push_str(rest);
-
-    result
+    lines
 }
 
-/// Find the arrow at the end of an edge label.
-/// Input is the text after ` -- `, e.g. `"Yes" --> B[End]` or `Yes --> B`.
-/// Returns `(label_text, arrow, end_index_in_input)`.
-fn find_edge_arrow(s: &str) -> Option<(&str, &str, usize)> {
-    // Try each arrow pattern — longest first to avoid prefix conflicts
-    for arrow in &[" -->", " --->", " -.->", " ==>"] {
-        if let Some(pos) = s.find(arrow) {
-            let label = &s[..pos];
-            return Some((label, arrow.trim_start(), pos + arrow.len()));
+/// Tokenize a flowchart statement. Returns `None` if it does not look like
+/// `node (connector node)*` with optional `&` groups.
+///
+/// All delimiters are ASCII, so every index this function slices at is a
+/// char boundary even when labels contain multi-byte characters.
+fn parse_flow_statement(s: &str) -> Option<FlowStatement<'_>> {
+    let mut stmt = FlowStatement::default();
+    let mut pos = skip_ws(s, 0);
+    loop {
+        let mut group = Vec::new();
+        loop {
+            let (node, next) = parse_flow_node(s, pos)?;
+            group.push(node);
+            pos = skip_ws(s, next);
+            if s.as_bytes().get(pos) == Some(&b'&') {
+                pos = skip_ws(s, pos + 1);
+                continue;
+            }
+            break;
+        }
+        stmt.groups.push(group);
+        if pos >= s.len() {
+            break;
+        }
+        let (edge, next) = find_edge_arrow(s, pos)?;
+        stmt.edges.push(edge);
+        pos = skip_ws(s, next);
+        if pos >= s.len() {
+            // dangling connector
+            return None;
+        }
+    }
+    Some(stmt)
+}
+
+fn skip_ws(s: &str, mut pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    pos
+}
+
+/// Does a connector (or a label opener) start at `pos`?
+fn connector_starts_at(s: &str, pos: usize) -> bool {
+    let rest = &s.as_bytes()[pos.min(s.len())..];
+    rest.starts_with(b"--")
+        || rest.starts_with(b"-.")
+        || rest.starts_with(b"==")
+        || rest.starts_with(b"~~")
+        || rest.starts_with(b"<-")
+        || rest.starts_with(b"<=")
+}
+
+/// Parse `id`, an optional shape (`[…]`, `(…)`, `{…}`, `>…]`, nested forms)
+/// and an optional `:::class` suffix starting at `pos`.
+fn parse_flow_node(s: &str, pos: usize) -> Option<(FlowNode<'_>, usize)> {
+    let bytes = s.as_bytes();
+    let start = pos;
+    let mut i = pos;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_whitespace()
+            || matches!(b, b'[' | b'(' | b'{' | b'>' | b'&' | b'|' | b';' | b'"')
+            || (b == b':' && bytes.get(i..i + 3) == Some(b":::"))
+            || connector_starts_at(s, i)
+        {
+            break;
+        }
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let id = &s[start..i];
+    let mut display = id.to_owned();
+
+    if let Some(&open) = bytes.get(i)
+        && matches!(open, b'[' | b'(' | b'{' | b'>')
+    {
+        let end = shape_end(s, i)?;
+        let inner = &s[i..end];
+        display.clear();
+        display.push_str(
+            inner
+                .trim_start_matches(['[', '(', '{', '>', '/', '\\'])
+                .trim_end_matches([']', ')', '}', '/', '\\'])
+                .replace('"', "")
+                .trim(),
+        );
+        i = end;
+    }
+    if bytes.get(i..i + 3) == Some(b":::") {
+        i += 3;
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            i += 1;
+        }
+    }
+    Some((
+        FlowNode {
+            text: &s[start..i],
+            display,
+        },
+        i,
+    ))
+}
+
+/// Index just past the shape that opens at `open` (bracket depth and
+/// quotes respected). `>label]` (asymmetric) closes at the first `]`.
+fn shape_end(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth: usize = 0;
+    let mut in_quote = false;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b'>' if i == open => depth += 1,
+            b'[' | b'(' | b'{' if !in_quote => depth += 1,
+            b']' | b')' | b'}' if !in_quote => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
         }
     }
     None
+}
+
+/// Parse the connector starting at `pos`: a complete connector with an
+/// optional `|label|`, or a label opener (`--`, `-.`, `==`) followed by
+/// label text and the matching closer (`-->`, `.->`, `==>`, …).
+/// Returns the edge and the index just past it.
+fn find_edge_arrow(s: &str, pos: usize) -> Option<(FlowEdge, usize)> {
+    let bytes = s.as_bytes();
+    let mut end = pos;
+    while bytes
+        .get(end)
+        .is_some_and(|b| matches!(b, b'-' | b'=' | b'.' | b'~' | b'<' | b'>'))
+    {
+        end += 1;
+    }
+    let mut run = &s[pos..end];
+    // `--o` / `--x`: circle / cross heads
+    if run == "--"
+        && bytes.get(end).is_some_and(|b| matches!(b, b'o' | b'x'))
+        && bytes.get(end + 1).is_none_or(u8::is_ascii_whitespace)
+    {
+        end += 1;
+        run = &s[pos..end];
+    }
+
+    if let Some(connector) = normalize_connector(run) {
+        let after = skip_ws(s, end);
+        if bytes.get(after) == Some(&b'|') {
+            let close = s[after + 1..].find('|')? + after + 1;
+            let label = clean_edge_label(&s[after + 1..close]);
+            return Some((
+                FlowEdge {
+                    connector,
+                    label: (!label.is_empty()).then_some(label),
+                },
+                close + 1,
+            ));
+        }
+        return Some((
+            FlowEdge {
+                connector,
+                label: None,
+            },
+            end,
+        ));
+    }
+
+    // Label form: `-- text -->`, `-. text .->`, `== text ==>`
+    let closer_char = match run {
+        "--" => b'-',
+        "-." => b'.',
+        "==" => b'=',
+        _ => return None,
+    };
+    let mut in_quote = false;
+    let mut i = end;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' {
+            in_quote = !in_quote;
+        } else if !in_quote && b == closer_char && closer_at(s, i, run).is_some() {
+            let (connector, close_end) = closer_at(s, i, run)?;
+            let label = clean_edge_label(&s[end..i]);
+            if label.is_empty() {
+                return None;
+            }
+            return Some((
+                FlowEdge {
+                    connector,
+                    label: Some(label),
+                },
+                close_end,
+            ));
+        } else if !in_quote && b == closer_char {
+            // e.g. a second `--` that is not a valid closer: give up instead
+            // of rescanning (keeps this linear)
+            if bytes.get(i + 1) == Some(&closer_char) {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// If a closer matching `opener` starts at `i`, return its normalized
+/// connector and end index.
+fn closer_at(s: &str, i: usize, opener: &str) -> Option<(&'static str, usize)> {
+    let bytes = s.as_bytes();
+    let mut end = i;
+    while bytes
+        .get(end)
+        .is_some_and(|b| matches!(b, b'-' | b'=' | b'.' | b'>'))
+    {
+        end += 1;
+    }
+    let mut run = &s[i..end];
+    if opener == "--"
+        && run == "--"
+        && bytes.get(end).is_some_and(|b| matches!(b, b'o' | b'x'))
+        && bytes.get(end + 1).is_none_or(u8::is_ascii_whitespace)
+    {
+        end += 1;
+        run = &s[i..end];
+    }
+    let connector = match opener {
+        "--" => normalize_connector(run).filter(|c| matches!(*c, "-->" | "---" | "--o" | "--x")),
+        "-." => {
+            // `.->` / `.-` (with any number of dashes)
+            let tail = run.strip_prefix('.')?;
+            let dashes = tail.strip_suffix('>').unwrap_or(tail);
+            if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
+                return None;
+            }
+            Some(if tail.ends_with('>') { "-.->" } else { "-.-" })
+        }
+        "==" => normalize_connector(run).filter(|c| matches!(*c, "==>" | "===")),
+        _ => None,
+    }?;
+    Some((connector, end))
+}
+
+/// Map a connector run (any length) onto figurehead's vocabulary.
+fn normalize_connector(run: &str) -> Option<&'static str> {
+    let all = |s: &str, c: u8| !s.is_empty() && s.bytes().all(|b| b == c);
+    if let Some(body) = run.strip_suffix('>') {
+        if body.len() >= 2 && all(body, b'-') {
+            return Some("-->");
+        }
+        if body.len() >= 2 && all(body, b'=') {
+            return Some("==>");
+        }
+        if let Some(dots) = body.strip_prefix('-').and_then(|b| b.strip_suffix('-'))
+            && all(dots, b'.')
+        {
+            return Some("-.->");
+        }
+        return None;
+    }
+    match run {
+        "--o" => return Some("--o"),
+        "--x" => return Some("--x"),
+        _ => {}
+    }
+    if run.len() >= 3 && all(run, b'-') {
+        return Some("---");
+    }
+    if run.len() >= 3 && all(run, b'=') {
+        return Some("===");
+    }
+    if run.len() >= 3 && all(run, b'~') {
+        return Some("~~~");
+    }
+    if let Some(dots) = run.strip_prefix('-').and_then(|b| b.strip_suffix('-'))
+        && all(dots, b'.')
+    {
+        return Some("-.-");
+    }
+    None
+}
+
+/// Edge label text in a form figurehead accepts: trimmed, without quotes
+/// and without the characters its label grammar rejects (`[](){}|`).
+fn clean_edge_label(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '"' | '[' | ']' | '(' | ')' | '{' | '}' | '|'))
+        .collect();
+    filtered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -1106,7 +1463,7 @@ mod tests {
     #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_non_sequence_passthrough() {
-        let source = "graph TD;\n    A-->B;";
+        let source = "stateDiagram-v2\n    A --> B";
         let (cleaned, notes) = preprocess_mermaid(source);
         assert_eq!(cleaned, source);
         assert!(notes.is_empty());
@@ -1495,5 +1852,265 @@ mod tests {
         assert!(notes.is_empty());
         assert!(cleaned.contains("A[label]"));
         assert!(!cleaned.contains('"'));
+    }
+}
+
+/// Tests for the flowchart preprocessing helpers (T5.6, review F6–F9).
+#[cfg(test)]
+mod flowchart_tests {
+    use super::*;
+
+    fn render_text(source: &str, width: usize) -> Option<String> {
+        render_mermaid(source, width).map(|lines| {
+            lines
+                .iter()
+                .map(StyledLine::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    // ----- strip_br_tags -------------------------------------------------
+
+    #[test]
+    fn br_variants_become_spaces() {
+        assert_eq!(strip_br_tags("a<br>b"), "a b");
+        assert_eq!(strip_br_tags("a<br/>b"), "a b");
+        assert_eq!(strip_br_tags("a<br />b"), "a b");
+        assert_eq!(strip_br_tags("a<BR  />b"), "a b");
+        assert_eq!(strip_br_tags("a<br\t/>b"), "a b");
+    }
+
+    #[test]
+    fn br_leaves_other_tags_and_utf8() {
+        assert_eq!(strip_br_tags("<bra> ü<br>日本🎉"), "<bra> ü 日本🎉");
+        assert_eq!(strip_br_tags("<<<"), "<<<");
+        assert_eq!(strip_br_tags(""), "");
+    }
+
+    // ----- strip_html_tags / is_simple_html_tag --------------------------
+
+    #[test]
+    fn simple_tags_are_recognised() {
+        for t in ["i", "b", "/b", "EM", "strong ", "/sup", "small"] {
+            assert!(is_simple_html_tag(t), "{t}");
+        }
+        for t in ["", " b", "br", "script", "a href=x", "div", "日本"] {
+            assert!(!is_simple_html_tag(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn html_tags_are_stripped_others_kept() {
+        assert_eq!(strip_html_tags("<b>Bold</b> <i>it</i>"), "Bold it");
+        assert_eq!(strip_html_tags("a < b > c"), "a < b > c");
+        assert_eq!(strip_html_tags("x<script>y"), "x<script>y");
+        assert_eq!(strip_html_tags("unclosed <b"), "unclosed <b");
+        assert_eq!(strip_html_tags("<b>Grüße 日本 🎉</b><"), "Grüße 日本 🎉<");
+    }
+
+    #[test]
+    fn html_strip_does_not_cut_inside_multibyte_chars() {
+        // `<` followed by multi-byte chars within the 8-byte look-ahead
+        assert_eq!(strip_html_tags("<日本>"), "<日本>");
+        assert_eq!(strip_html_tags("<ü>"), "<ü>");
+        assert_eq!(strip_html_tags("<🎉🎉>"), "<🎉🎉>");
+    }
+
+    // ----- convert_edge_labels / find_edge_arrow --------------------------
+
+    #[test]
+    fn dash_label_is_converted() {
+        assert_eq!(convert_edge_labels("A -- yes --> B"), vec!["A -->|yes| B"]);
+        assert_eq!(
+            convert_edge_labels("A -- \"go on\" --- B"),
+            vec!["A ---|go on| B"]
+        );
+    }
+
+    #[test]
+    fn f6_double_dash_inside_brackets_is_label_text() {
+        assert_eq!(
+            convert_edge_labels("A[foo -- bar] --> B[baz]"),
+            vec!["A[foo -- bar] --> B[baz]"]
+        );
+        assert_eq!(
+            convert_edge_labels("A[\"x -- y\"] -- lbl --> B"),
+            vec!["A[\"x -- y\"] -->|lbl| B"]
+        );
+        assert_eq!(convert_edge_labels("A{a -- b}"), vec!["A{a -- b}"]);
+    }
+
+    #[test]
+    fn f7_chains_split_one_edge_per_line() {
+        assert_eq!(
+            convert_edge_labels("A -- yes --> B -- no --> C"),
+            vec!["A -->|yes| B", "B -->|no| C"]
+        );
+        assert_eq!(
+            convert_edge_labels("A[a] --> B[b] -->|x| C"),
+            vec!["A[a] --> B[b]", "B[b] -->|x| C"]
+        );
+    }
+
+    #[test]
+    fn f8_dotted_thick_and_spaceless_labels() {
+        assert_eq!(
+            convert_edge_labels("A -. maybe .-> B"),
+            vec!["A -.->|maybe| B"]
+        );
+        assert_eq!(
+            convert_edge_labels("A -. dotted .- B"),
+            vec!["A -.-|dotted| B"]
+        );
+        assert_eq!(
+            convert_edge_labels("A == sure ==> B"),
+            vec!["A ==>|sure| B"]
+        );
+        assert_eq!(
+            convert_edge_labels("A == thick === B"),
+            vec!["A ===|thick| B"]
+        );
+        assert_eq!(convert_edge_labels("A--yes-->B"), vec!["A -->|yes| B"]);
+        assert_eq!(convert_edge_labels("A-.no.->B"), vec!["A -.->|no| B"]);
+    }
+
+    #[test]
+    fn leftmost_arrow_wins() {
+        // review F8: `A -- x ==> B --> C` must not pick ` -->` as the closer
+        assert_eq!(
+            convert_edge_labels("A -- x --> B ==> C"),
+            vec!["A -->|x| B", "B ==> C"]
+        );
+    }
+
+    #[test]
+    fn ampersand_groups_expand() {
+        assert_eq!(
+            convert_edge_labels("A & B --> C"),
+            vec!["A --> C", "B --> C"]
+        );
+    }
+
+    #[test]
+    fn connectors_are_normalized() {
+        assert_eq!(convert_edge_labels("A ----> B"), vec!["A --> B"]);
+        assert_eq!(convert_edge_labels("A-..->B"), vec!["A -.-> B"]);
+        assert_eq!(convert_edge_labels("A --o B"), vec!["A --o B"]);
+        assert_eq!(convert_edge_labels("A --x B"), vec!["A --x B"]);
+        assert_eq!(convert_edge_labels("A ~~~ B"), vec!["A ~~~ B"]);
+        assert_eq!(convert_edge_labels("A -->|x| B"), vec!["A -->|x| B"]);
+    }
+
+    #[test]
+    fn unparsable_statements_pass_through() {
+        for s in [
+            "A <--> B",
+            "A -- dangling",
+            "A -->",
+            "-- x",
+            "A -- a -- b --> C",
+        ] {
+            assert_eq!(convert_edge_labels(s), vec![s.to_owned()], "{s}");
+        }
+    }
+
+    #[test]
+    fn utf8_labels_do_not_panic_or_missplice() {
+        assert_eq!(
+            convert_edge_labels("Ä[Größe] -- ja, 日本 🎉 --> Ö(Ende)"),
+            vec!["Ä[Größe] -->|ja, 日本 🎉| Ö(Ende)"]
+        );
+        assert_eq!(
+            convert_edge_labels("日本 -- 🎉 --> 中国"),
+            vec!["日本 -->|🎉| 中国"]
+        );
+        // every prefix of a multi-byte line must be handled without panicking
+        let line = "Ä[ü -- ö] -- 日本🎉 --> B -. ß .-> C";
+        for (i, _) in line.char_indices() {
+            let _ = convert_edge_labels(&line[..i]);
+            let _ = convert_edge_labels(&line[i..]);
+        }
+    }
+
+    #[test]
+    fn edge_label_rejected_chars_removed() {
+        assert_eq!(
+            convert_edge_labels("A -- call f(x) --> B"),
+            vec!["A -->|call fx| B"]
+        );
+    }
+
+    #[test]
+    fn find_edge_arrow_reports_end_index() {
+        let s = "A -- yes --> B";
+        let (edge, end) = find_edge_arrow(s, 2).unwrap();
+        assert_eq!(edge.connector, "-->");
+        assert_eq!(edge.label.as_deref(), Some("yes"));
+        assert_eq!(&s[end..], " B");
+        assert!(find_edge_arrow("A B", 1).is_none());
+    }
+
+    // ----- preprocess_flowchart / dispatch ---------------------------------
+
+    #[test]
+    fn preprocess_strips_subgraphs_directives_and_comments() {
+        let src = "flowchart LR\n  %% comment\n  subgraph one [First]\n    direction TB\n    A --> B\n  end\n  click A call\n  B --> C";
+        let out = preprocess_flowchart(src);
+        assert_eq!(out, "flowchart LR\n    A --> B\n    B --> C");
+    }
+
+    #[test]
+    fn preprocess_splits_semicolons_outside_labels() {
+        let out = preprocess_flowchart("graph TD; A[a;b]-->B; B-->C;");
+        assert_eq!(out, "graph TD\n    A[a;b] --> B\n    B --> C");
+    }
+
+    #[test]
+    fn dispatch_handles_bare_header_front_matter_and_init() {
+        let (out, _) = preprocess_mermaid("---\ntitle: x\n---\nflowchart\n  A[\"q\"] --> B");
+        assert_eq!(out, "flowchart\n    A[q] --> B");
+        let (out, _) = preprocess_mermaid("%%{init: {}}%%\ngraph LR\n  A[\"q\"] --> B");
+        assert_eq!(out, "graph LR\n    A[q] --> B");
+    }
+
+    // ----- end-to-end through figurehead -----------------------------------
+
+    #[test]
+    fn f6_render_label_with_double_dash() {
+        let text = render_text("flowchart LR\n    A[foo -- bar] --> B[baz]", 100)
+            .expect("must render, not fall back");
+        assert!(text.contains("foo -- bar"), "{text}");
+        assert!(text.contains("baz"), "{text}");
+    }
+
+    #[test]
+    fn f7_render_chain_keeps_last_node() {
+        let text = render_text("flowchart LR\n    A -- yes --> B -- no --> C", 100).unwrap();
+        for n in ["A", "B", "C", "yes", "no"] {
+            assert!(text.contains(n), "missing {n}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn f8_render_dotted_and_thick_labels() {
+        let text = render_text(
+            "flowchart LR\n    A -. maybe .-> B\n    B == ok ==> C\n    C--yes-->D",
+            120,
+        )
+        .unwrap();
+        for n in ["A", "B", "C", "D", "ok", "yes"] {
+            assert!(text.contains(n), "missing {n}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn render_subgraph_html_sample() {
+        let src = "flowchart LR\n    subgraph one [First]\n        A[Start] -- yes --> B[Mid<br/>line]\n    end\n    subgraph two\n        C[<b>Bold</b> end]\n    end\n    B -- \"go on\" --> C\n    B -. dotted .-> A\n    C == thick ==> A";
+        let text = render_text(src, 120).unwrap();
+        for n in ["Start", "Mid line", "Bold end"] {
+            assert!(text.contains(n), "missing {n}:\n{text}");
+        }
+        assert!(!text.contains("<b>") && !text.contains("<br"), "{text}");
     }
 }
