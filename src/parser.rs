@@ -887,11 +887,11 @@ impl<'a> Renderer<'a> {
         let diagram_lines = if lang == "mermaid" {
             let available_width = self.content_width().saturating_sub(2);
             self.diagram_renderer
-                .render_mermaid(&source, available_width)
+                .render_mermaid(&source, available_width, &self.theme.diagram)
         } else if lang.is_empty() {
             let available_width = self.content_width().saturating_sub(2);
             self.diagram_renderer
-                .render_arrow_flow(&source, available_width)
+                .render_arrow_flow(&source, available_width, &self.theme.diagram)
         } else {
             None
         };
@@ -899,15 +899,7 @@ impl<'a> Renderer<'a> {
         if let Some(doc_lines) = diagram_lines {
             for dl in doc_lines {
                 let DocumentLine::Text(line) = dl;
-                let spans = line
-                    .spans
-                    .into_iter()
-                    .map(|mut span| {
-                        span.style = self.diagram_style(span.style);
-                        span
-                    })
-                    .collect();
-                self.emit_line(spans);
+                self.emit_line(line.spans);
             }
         } else if let Some(bg) = self.theme.code_bg {
             self.render_code_panel(&source, lang, bg);
@@ -972,16 +964,6 @@ impl<'a> Renderer<'a> {
                 }
                 self.emit_line(spans);
             }
-        }
-    }
-
-    /// Recolour diagram output: `mermaid.rs` draws lines in dark grey and
-    /// text in cyan; map those to the theme's diagram roles.
-    const fn diagram_style(&self, style: SpanStyle) -> SpanStyle {
-        match style.fg {
-            Some(Color::DarkGrey) => self.theme.diagram_line,
-            Some(Color::Cyan) => self.theme.diagram_text,
-            _ => style,
         }
     }
 
@@ -1461,6 +1443,7 @@ const fn heading_number(level: HeadingLevel) -> usize {
 mod tests {
     use super::*;
     use crate::renderer::NoopRenderer;
+    use crate::theme::DiagramStyles;
     use std::time::{Duration, Instant};
 
     /// Helper: extract plain text from `Vec<DocumentLine>`.
@@ -1729,12 +1712,22 @@ mod tests {
 
     struct MarkerRenderer;
     impl DiagramRenderer for MarkerRenderer {
-        fn render_mermaid(&self, _source: &str, _width: usize) -> Option<Vec<DocumentLine>> {
+        fn render_mermaid(
+            &self,
+            _source: &str,
+            _width: usize,
+            _styles: &DiagramStyles,
+        ) -> Option<Vec<DocumentLine>> {
             Some(vec![DocumentLine::Text(StyledLine::new(vec![
                 StyledSpan::plain("DIAGRAM"),
             ]))])
         }
-        fn render_arrow_flow(&self, _source: &str, _width: usize) -> Option<Vec<DocumentLine>> {
+        fn render_arrow_flow(
+            &self,
+            _source: &str,
+            _width: usize,
+            _styles: &DiagramStyles,
+        ) -> Option<Vec<DocumentLine>> {
             None
         }
     }
@@ -2241,32 +2234,52 @@ mod tests {
         assert_eq!(find("after").fg, None, "quote style must not leak");
     }
 
-    struct ColouredDiagram;
-    impl DiagramRenderer for ColouredDiagram {
-        fn render_mermaid(&self, _source: &str, _width: usize) -> Option<Vec<DocumentLine>> {
+    /// Echoes the diagram styles it is given, so the test can check that
+    /// the parser passes the theme's styles and keeps the spans unchanged.
+    struct StyleEcho;
+    impl DiagramRenderer for StyleEcho {
+        fn render_mermaid(
+            &self,
+            _source: &str,
+            _width: usize,
+            styles: &DiagramStyles,
+        ) -> Option<Vec<DocumentLine>> {
             Some(vec![DocumentLine::Text(StyledLine::new(vec![
-                StyledSpan::new("──", SpanStyle::fg(Color::DarkGrey).dim()),
-                StyledSpan::new("A", SpanStyle::fg(Color::Cyan)),
+                StyledSpan::new("──", styles.line),
+                StyledSpan::new("A", styles.node),
                 StyledSpan::new("x", SpanStyle::fg(Color::Red)),
             ]))])
         }
-        fn render_arrow_flow(&self, _source: &str, _width: usize) -> Option<Vec<DocumentLine>> {
-            None
+        fn render_arrow_flow(
+            &self,
+            _source: &str,
+            _width: usize,
+            styles: &DiagramStyles,
+        ) -> Option<Vec<DocumentLine>> {
+            Some(vec![DocumentLine::Text(StyledLine::new(vec![
+                StyledSpan::new("flow", styles.caption),
+            ]))])
         }
     }
 
     #[test]
-    fn test_diagram_colours_are_remapped() {
+    fn test_diagram_gets_theme_styles_unchanged() {
         let theme = Theme::light();
         let options = RenderOptions {
             theme: &theme,
             hyperlinks: false,
         };
-        let doc = render_with("```mermaid\nx\n```", 40, &ColouredDiagram, options);
+        let doc = render_with("```mermaid\nx\n```", 40, &StyleEcho, options);
         let spans = &text_lines(&doc)[0].spans;
-        assert_eq!(spans[0].style, theme.diagram_line);
-        assert_eq!(spans[1].style, theme.diagram_text);
-        assert_eq!(spans[2].style.fg, Some(Color::Red), "other colours kept");
+        assert_eq!(spans[0].style, theme.diagram.line);
+        assert_eq!(spans[1].style, theme.diagram.node);
+        assert_eq!(
+            spans[2].style.fg,
+            Some(Color::Red),
+            "spans are not remapped"
+        );
+        let doc = render_with("```\nx\n```", 40, &StyleEcho, options);
+        assert_eq!(text_lines(&doc)[0].spans[0].style, theme.diagram.caption);
     }
 
     // ----- diagrams -----------------------------------------------------------------

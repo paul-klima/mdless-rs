@@ -72,6 +72,12 @@ Fenced code blocks tagged `mermaid` are rendered as diagrams. Supported types:
 | State diagram | `stateDiagram` / `stateDiagram-v2` |
 | Git graph | `gitGraph` |
 
+Diagrams are coloured like a technical drawing: box outlines and connector
+lines are quiet greys, node text is in the normal text colour (participant and
+class names bold), only arrowheads use the accent colour, edge and message
+labels are muted italic, and sequence notes use a warm tone. Every theme
+defines these roles (see [Themes](#themes)).
+
 Other diagram types (e.g. `pie`, `gantt`) and anything that fails to parse
 fall back to a normal code block, so nothing is lost.
 
@@ -126,8 +132,7 @@ Known limitations:
 - figurehead may shorten edge labels in `LR` flowcharts, overlap labels on
   edges that converge on one node, and route back-edges awkwardly.
 - Sequence `loop`/`alt`/`opt`/`par`/`rect` blocks, `activate` and
-  `autonumber` are ignored (their messages are still drawn). Notes use the
-  diagram colours, not a separate note colour.
+  `autonumber` are ignored (their messages are still drawn).
 - Class and state diagrams and git graphs are not checked for content that
   figurehead silently drops.
 - Labels with nested brackets inside quotes (`A["f(x)"]`) are not supported.
@@ -214,6 +219,12 @@ in a blue accent, H3 bold, H4–H6 progressively quieter; body text in the
 terminal's own colour; bullets, rules, quote bars and table borders in a faint
 grey; inline code and code panels on a slightly tinted background. Every
 coloured role has at least 4.5:1 contrast against the background.
+
+Diagrams use their own calm roles in every theme: quiet borders and lines,
+node text in the text colour, the accent only on arrowheads, muted labels and
+warm notes. `ansi` uses grey, blue and yellow from the terminal's palette,
+`mono` uses bold, italic and dim, and `classic` keeps the cyan diagrams of
+1.x.
 
 Terminal features are detected conservatively from the environment:
 
