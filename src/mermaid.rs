@@ -8,6 +8,8 @@ use crate::parser::sanitize_control_chars;
 #[cfg(feature = "ascii")]
 use crate::style::{SpanStyle, StyledLine, StyledSpan};
 #[cfg(feature = "ascii")]
+use crate::wrap::word_wrap;
+#[cfg(feature = "ascii")]
 use crossterm::style::Color;
 #[cfg(feature = "ascii")]
 use regex::Regex;
@@ -36,6 +38,20 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
             .collect(),
     };
 
+    // Too wide for the space after the quote/list prefix: show the source
+    // (which wraps) instead of clipping the diagram silently.
+    let widest = rows
+        .iter()
+        .map(|row| {
+            let text: String = row.iter().map(|(t, _)| t.as_str()).collect();
+            unicode_display_width(text.trim_end())
+        })
+        .max()
+        .unwrap_or(0);
+    if widest > width {
+        return None;
+    }
+
     let label_style = SpanStyle {
         fg: Some(Color::DarkGrey),
         dim: true,
@@ -59,8 +75,10 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     for row in rows {
         let mut remaining = width;
         let mut spans = Vec::new();
-        for (text, role) in row {
-            let clean = truncate_to_width(&sanitize_control_chars(&text), remaining);
+        let last = row.len().saturating_sub(1);
+        for (i, (text, role)) in row.into_iter().enumerate() {
+            let text = if i == last { text.trim_end() } else { &text };
+            let clean = truncate_to_width(&sanitize_control_chars(text), remaining);
             remaining = remaining.saturating_sub(unicode_display_width(&clean));
             if !clean.is_empty() {
                 spans.push(StyledSpan::new(clean, style_of(role)));
@@ -231,21 +249,27 @@ pub fn is_arrow_flow(source: &str) -> bool {
 /// Attempt to render `source` as an arrow-flow box diagram.
 ///
 /// Returns `Some(lines)` if the source is detected as an arrow-flow,
-/// or `None` if it doesn't match the heuristic.
-#[cfg(feature = "ascii")]
+/// or `None` if it doesn't match the heuristic or `width` is too narrow
+/// for even a one-character box.
 pub fn render_arrow_flow(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     if !is_arrow_flow(source) {
         return None;
     }
     let steps = parse_arrow_flow(source)?;
-    Some(render_boxes(&steps, width))
+    render_boxes(&steps, width)
 }
 
-/// Render a list of steps as box-and-arrow ASCII art.
+/// Narrowest box worth drawing: borders, padding and a few text columns.
+const MIN_FLOW_WIDTH: usize = 8;
+
+/// Render a list of steps as box-and-arrow art, every box the same width.
 ///
-/// First step is the title, rest are flow steps. All boxes are the same width.
-#[cfg(feature = "ascii")]
-fn render_boxes(steps: &[String], width: usize) -> Vec<StyledLine> {
+/// The first step is the title, the rest are flow steps. Labels wider than
+/// the available width are word-wrapped inside their box (never clipped).
+fn render_boxes(steps: &[String], width: usize) -> Option<Vec<StyledLine>> {
+    if width < MIN_FLOW_WIDTH || steps.is_empty() {
+        return None;
+    }
     let label_style = SpanStyle {
         fg: Some(Color::DarkGrey),
         dim: true,
@@ -255,72 +279,52 @@ fn render_boxes(steps: &[String], width: usize) -> Vec<StyledLine> {
         fg: Some(Color::Cyan),
         ..Default::default()
     };
+    let line = |text: String| StyledLine::new(vec![StyledSpan::new(text, box_style)]);
 
-    // Calculate box width: widest step + 4 (2 for padding, 2 for borders), capped at width
-    let max_text_width = steps
+    // `│ text │`: 4 columns of borders and padding
+    let max_text = width - 4;
+    let wrapped: Vec<Vec<String>> = steps
         .iter()
-        .map(|s| unicode_display_width(s))
+        .map(|step| {
+            word_wrap(&[StyledSpan::new(step.as_str(), box_style)], max_text, 0, 0)
+                .iter()
+                .map(StyledLine::plain_text)
+                .collect()
+        })
+        .collect();
+    let text_width = wrapped
+        .iter()
+        .flatten()
+        .map(|l| unicode_display_width(l))
         .max()
-        .unwrap_or(0);
-    let box_inner = max_text_width + 2; // 1 space padding each side
-    let box_outer = (box_inner + 2).min(width); // +2 for borders
-    let inner_width = box_outer.saturating_sub(2);
-    let text_width = inner_width.saturating_sub(2); // usable text space
+        .unwrap_or(0)
+        .clamp(1, max_text);
+    let inner_width = text_width + 2;
+    #[allow(clippy::integer_division)]
+    let center = inner_width / 2;
 
-    let mut lines = Vec::new();
-
-    // "flow" label
-    lines.push(StyledLine::new(vec![StyledSpan::new("flow", label_style)]));
-
-    let last_idx = steps.len() - 1;
-    for (i, step) in steps.iter().enumerate() {
-        let display_text = truncate_to_width(step, text_width);
-        let text_display_w = unicode_display_width(&display_text);
-        let pad_right = inner_width.saturating_sub(text_display_w + 2);
-
-        // Top border
-        let top = format!("\u{250c}{}\u{2510}", "\u{2500}".repeat(inner_width));
-        lines.push(StyledLine::new(vec![StyledSpan::new(top, box_style)]));
-
-        // Content
-        let content = format!(
-            "\u{2502} {}{} \u{2502}",
-            display_text,
-            " ".repeat(pad_right)
-        );
-        lines.push(StyledLine::new(vec![StyledSpan::new(
-            truncate_to_width(&content, width),
-            box_style,
-        )]));
-
-        // Bottom border
+    let mut lines = vec![StyledLine::new(vec![StyledSpan::new("flow", label_style)])];
+    let last_idx = wrapped.len() - 1;
+    for (i, step_lines) in wrapped.iter().enumerate() {
+        lines.push(line(format!("┌{}┐", "─".repeat(inner_width))));
+        for text in step_lines {
+            let pad = text_width.saturating_sub(unicode_display_width(text));
+            lines.push(line(format!("│ {text}{} │", " ".repeat(pad))));
+        }
         if i < last_idx {
-            // connector in center
-            #[allow(clippy::integer_division)]
-            let center = inner_width / 2;
-            let bottom = format!(
-                "\u{2514}{}\u{252c}{}\u{2518}",
-                "\u{2500}".repeat(center),
-                "\u{2500}".repeat(inner_width.saturating_sub(center + 1))
-            );
-            lines.push(StyledLine::new(vec![StyledSpan::new(bottom, box_style)]));
-
-            // Vertical connector + arrow
-            let pipe_pad = center + 1; // +1 for └ offset
-            let pipe_line = format!("{}\u{2502}", " ".repeat(pipe_pad));
-            lines.push(StyledLine::new(vec![StyledSpan::new(pipe_line, box_style)]));
-            let arrow_line = format!("{}\u{25bc}", " ".repeat(pipe_pad));
-            lines.push(StyledLine::new(vec![StyledSpan::new(
-                arrow_line, box_style,
-            )]));
+            lines.push(line(format!(
+                "└{}┬{}┘",
+                "─".repeat(center),
+                "─".repeat(inner_width - center - 1)
+            )));
+            let pipe_pad = " ".repeat(center + 1); // +1 for the └ column
+            lines.push(line(format!("{pipe_pad}│")));
+            lines.push(line(format!("{pipe_pad}▼")));
         } else {
-            // Last box: plain bottom
-            let bottom = format!("\u{2514}{}\u{2518}", "\u{2500}".repeat(inner_width));
-            lines.push(StyledLine::new(vec![StyledSpan::new(bottom, box_style)]));
+            lines.push(line(format!("└{}┘", "─".repeat(inner_width))));
         }
     }
-
-    lines
+    Some(lines)
 }
 
 /// Colour role of a piece of diagram output. The parser maps these onto
@@ -2709,5 +2713,112 @@ mod class_tests {
         assert_eq!(lines[0], "classDiagram");
         assert_eq!(lines[1].trim(), "class A {");
         assert!(out.find("class A {").unwrap() < out.find("A <|-- B").unwrap());
+    }
+}
+
+/// Tests for width handling (T5.5, review F12/F13).
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+    use crate::style::DocumentLine;
+
+    const WIDE: &str =
+        "flowchart LR\n    A[Alpha] --> B[Bravo] --> C[Charlie] --> D[Delta] --> E[Echo]";
+
+    #[test]
+    fn diagram_wider_than_width_falls_back() {
+        assert!(render_mermaid(WIDE, 30).is_none(), "must not clip silently");
+        let lines = render_mermaid(WIDE, 200).unwrap();
+        let text: String = lines.iter().map(StyledLine::plain_text).collect();
+        assert!(text.contains("Echo"));
+    }
+
+    #[test]
+    fn rendered_lines_never_exceed_width() {
+        for width in [0, 1, 5, 12, 20, 40, 60, 80, 120] {
+            for src in [
+                WIDE,
+                "sequenceDiagram\n    A->>B: hello\n    Note over B: a long note text",
+            ] {
+                if let Some(lines) = render_mermaid(src, width) {
+                    for l in &lines[1..] {
+                        assert!(l.display_width <= width, "{width}: {}", l.plain_text());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arrow_flow_wraps_labels_inside_boxes() {
+        let src = "Deploy pipeline\n-> build the release binary with all features\n-> run the complete integration test suite\n-> publish";
+        let lines = render_arrow_flow(src, 20).expect("should wrap, not give up");
+        let mut words = String::new();
+        for l in &lines {
+            assert!(l.display_width <= 20, "{}", l.plain_text());
+            words.push_str(&l.plain_text());
+            words.push(' ');
+        }
+        for w in [
+            "build",
+            "release",
+            "features",
+            "integration",
+            "suite",
+            "publish",
+        ] {
+            assert!(words.contains(w), "missing {w}");
+        }
+        // every box row has the same width (borders line up)
+        let box_rows: Vec<usize> = lines[1..]
+            .iter()
+            .filter(|l| l.plain_text().starts_with(['┌', '│', '└']))
+            .map(|l| l.display_width)
+            .collect();
+        assert!(box_rows.windows(2).all(|w| w[0] == w[1]), "{box_rows:?}");
+    }
+
+    #[test]
+    fn arrow_flow_wide_chars_keep_borders_aligned() {
+        let src = "標題\n-> 日本語のステップ\n-> 🎉 party time\n-> done";
+        for width in [80, 14] {
+            let lines = render_arrow_flow(src, width).unwrap();
+            let widths: Vec<usize> = lines[1..]
+                .iter()
+                .filter(|l| l.plain_text().starts_with(['┌', '│', '└']))
+                .map(|l| l.display_width)
+                .collect();
+            assert!(
+                widths.windows(2).all(|w| w[0] == w[1]),
+                "{width}: {widths:?}"
+            );
+            assert!(widths.iter().all(|&w| w <= width));
+        }
+    }
+
+    #[test]
+    fn arrow_flow_too_narrow_falls_back() {
+        assert!(render_arrow_flow("T\n-> a\n-> b\n-> c", 4).is_none());
+    }
+
+    fn doc_text(lines: &[DocumentLine]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|DocumentLine::Text(l)| l.plain_text())
+            .collect()
+    }
+
+    #[test]
+    fn diagram_in_blockquote_fits_after_prefix() {
+        let md = "> ```mermaid\n> graph LR\n>     A[Alpha] --> B[Bravo]\n> ```\n";
+        let r = crate::ascii_render::AsciiRenderer;
+        let wide = crate::parser::render(md, 80, &r);
+        let text = doc_text(&wide).join("\n");
+        assert!(text.contains("Bravo") && text.contains('┌'), "{text}");
+        // too narrow for the diagram: raw source, not a clipped diagram
+        let narrow = crate::parser::render(md, 22, &r);
+        let text = doc_text(&narrow).join("\n");
+        assert!(text.contains("graph LR"), "{text}");
+        assert!(!text.contains('┌'), "{text}");
     }
 }
