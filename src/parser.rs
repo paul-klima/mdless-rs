@@ -1,12 +1,16 @@
 use crate::renderer::DiagramRenderer;
-use crate::style::{DocumentLine, SpanStyle, StyledLine, StyledSpan};
+use crate::style::{DocumentLine, SpanStyle, StyledLine, StyledSpan, hyperlink_target};
 use crate::table::{Alignment, TableState};
+#[cfg(test)]
+use crate::theme;
+use crate::theme::Theme;
 use crate::{highlight, wrap};
 use crossterm::style::Color;
 use pulldown_cmark::{
     BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Maximum number of nested containers (lists, blockquotes) that get their
@@ -21,80 +25,51 @@ const TAB_WIDTH: usize = 4;
 /// Cap on the number of open inline HTML styles (`<b>`, `<kbd>`, …).
 const MAX_HTML_STYLES: usize = 16;
 
-/// Gutter in front of every code line.
+/// Gutter in front of every code line (themes without a code panel).
 const CODE_GUTTER: &str = " ▎ ";
 /// Gutter in front of a code line that continues a wrapped line.
 const CODE_CONT_GUTTER: &str = " ↪ ";
 const CODE_GUTTER_WIDTH: usize = 3;
+/// Marker in the left padding column of a code panel for a wrapped line.
+const PANEL_CONT_MARKER: &str = "↪";
 
 /// Bullet glyphs, cycled by list nesting depth.
 const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 
-const fn fg(r: u8, g: u8, b: u8) -> SpanStyle {
-    SpanStyle {
-        fg: Some(Color::Rgb { r, g, b }),
-        bg: None,
-        bold: false,
-        italic: false,
-        underline: false,
-        strikethrough: false,
-        dim: false,
-    }
-}
+const PLAIN: SpanStyle = SpanStyle::PLAIN;
 
-const fn bold(mut s: SpanStyle) -> SpanStyle {
-    s.bold = true;
-    s
+/// What the renderer needs to know besides the markdown and width.
+#[derive(Clone, Copy)]
+pub struct RenderOptions<'t> {
+    pub theme: &'t Theme,
+    /// Links become OSC 8 hyperlinks, so their `(url)` suffix is hidden.
+    pub hyperlinks: bool,
 }
-
-const fn dim(mut s: SpanStyle) -> SpanStyle {
-    s.dim = true;
-    s
-}
-
-const fn underline(mut s: SpanStyle) -> SpanStyle {
-    s.underline = true;
-    s
-}
-
-const PLAIN: SpanStyle = SpanStyle {
-    fg: None,
-    bg: None,
-    bold: false,
-    italic: false,
-    underline: false,
-    strikethrough: false,
-    dim: false,
-};
-const QUOTE_GUTTER: SpanStyle = fg(80, 100, 120);
-const BULLET: SpanStyle = fg(100, 170, 150);
-const RULE: SpanStyle = fg(70, 75, 80);
-const H1_RULE: SpanStyle = fg(180, 142, 100);
-const INLINE_CODE: SpanStyle = fg(210, 160, 100);
-const LINK: SpanStyle = underline(fg(110, 166, 220));
-const LINK_URL: SpanStyle = dim(fg(100, 100, 110));
-const FOOTNOTE: SpanStyle = fg(100, 170, 150);
-const FOOTNOTE_LABEL: SpanStyle = bold(FOOTNOTE);
-const IMAGE: SpanStyle = fg(190, 140, 200);
-const META_KEY: SpanStyle = fg(126, 150, 140);
-const META_VALUE: SpanStyle = fg(140, 140, 150);
-const HTML_TEXT: SpanStyle = dim(PLAIN);
-const KBD: SpanStyle = SpanStyle {
-    bg: Some(Color::Rgb {
-        r: 60,
-        g: 63,
-        b: 68,
-    }),
-    ..bold(PLAIN)
-};
 
 /// Render markdown text into document lines for the given terminal width.
 ///
 /// The `renderer` is used for diagram code blocks (mermaid, arrow-flow).
 /// When the renderer returns `None`, the parser falls back to syntax
 /// highlighting for code blocks. Images render as `[img: alt]` placeholders.
+///
+/// Uses the process-wide theme and no hyperlinks (tests).
+#[cfg(test)]
 pub fn render(markdown: &str, width: usize, renderer: &dyn DiagramRenderer) -> Vec<DocumentLine> {
-    let mut r = Renderer::new(width, renderer);
+    let options = RenderOptions {
+        theme: theme::current(),
+        hyperlinks: false,
+    };
+    render_with(markdown, width, renderer, options)
+}
+
+/// Render with an explicit theme and hyperlink setting.
+pub fn render_with(
+    markdown: &str,
+    width: usize,
+    renderer: &dyn DiagramRenderer,
+    options: RenderOptions<'_>,
+) -> Vec<DocumentLine> {
+    let mut r = Renderer::new(width, renderer, options);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -124,7 +99,11 @@ enum Container {
     Item {
         visual: bool,
         ordered: bool,
+        /// A done task: its text style was pushed and must be popped.
+        done_style: bool,
     },
+    /// A plain (non-alert) quote pushed `quote_text` onto the style stack.
+    QuoteStyle,
 }
 
 /// One piece of the line prefix (indent, gutter or list marker).
@@ -176,6 +155,8 @@ struct LinkState {
     url: String,
     text: String,
     autolink: bool,
+    /// OSC 8 target when hyperlinks are on and the URL is linkable.
+    target: Option<Arc<str>>,
 }
 
 struct ImageState {
@@ -186,6 +167,8 @@ struct ImageState {
 #[allow(clippy::struct_field_names)]
 struct Renderer<'a> {
     width: usize,
+    theme: &'a Theme,
+    hyperlinks: bool,
     diagram_renderer: &'a dyn DiagramRenderer,
     flow: Flow,
     /// Merged styles: each entry already includes all entries below it.
@@ -210,9 +193,15 @@ struct Renderer<'a> {
 }
 
 impl<'a> Renderer<'a> {
-    fn new(width: usize, diagram_renderer: &'a dyn DiagramRenderer) -> Self {
+    fn new(
+        width: usize,
+        diagram_renderer: &'a dyn DiagramRenderer,
+        options: RenderOptions<'a>,
+    ) -> Self {
         Self {
             width,
+            theme: options.theme,
+            hyperlinks: options.hyperlinks,
             diagram_renderer,
             flow: Flow::default(),
             style_stack: Vec::new(),
@@ -366,13 +355,16 @@ impl<'a> Renderer<'a> {
 
     /// Send a span to wherever inline content currently goes: image alt
     /// text, a table cell, or the current paragraph.
-    fn push_span(&mut self, span: StyledSpan) {
+    fn push_span(&mut self, mut span: StyledSpan) {
         if let Some(image) = &mut self.image {
             image.alt.push_str(&span.text);
             return;
         }
         if let Some(link) = &mut self.link {
             link.text.push_str(&span.text);
+            if span.link.is_none() {
+                span.link.clone_from(&link.target);
+            }
         }
         if self.table.is_some() {
             self.table_cell_spans.push(span);
@@ -418,9 +410,9 @@ impl<'a> Renderer<'a> {
         } else {
             format!("[img: {alt}]")
         };
-        self.push_span(StyledSpan::new(label, IMAGE));
+        self.push_span(StyledSpan::new(label, self.theme.image));
         if !url.is_empty() {
-            self.push_span(StyledSpan::new(format!(" ({url})"), LINK_URL));
+            self.push_span(StyledSpan::new(format!(" ({url})"), self.theme.link_url));
         }
     }
 
@@ -439,21 +431,28 @@ impl<'a> Renderer<'a> {
             }
             Event::Code(code) => {
                 let code = sanitize_inline(&code);
-                let style = INLINE_CODE.merge_over(&self.current_style());
-                self.push_span(StyledSpan::new(format!("`{code}`"), style));
+                let style = self.theme.inline_code.merge_over(&self.current_style());
+                // With a background the code is padded; without one the
+                // back-ticks stay so it is still recognisable.
+                let text = if style.bg.is_some() {
+                    format!(" {code} ")
+                } else {
+                    format!("`{code}`")
+                };
+                self.push_span(StyledSpan::new(text, style));
             }
             Event::SoftBreak => self.push_text(" "),
             Event::HardBreak => self.hard_break(),
             Event::Rule => {
                 self.flush_line();
                 let hr = "─".repeat(self.content_width());
-                self.emit_line(vec![StyledSpan::new(hr, RULE)]);
+                self.emit_line(vec![StyledSpan::new(hr, self.theme.rule)]);
                 self.push_blank_line();
             }
             Event::TaskListMarker(checked) => self.task_list_marker(checked),
             Event::FootnoteReference(label) => {
                 let n = self.footnote_number(&label);
-                self.push_span(StyledSpan::new(format!("[{n}]"), FOOTNOTE));
+                self.push_span(StyledSpan::new(format!("[{n}]"), self.theme.footnote));
             }
             Event::Html(html) => {
                 let html = sanitize_control_chars(&html);
@@ -471,30 +470,51 @@ impl<'a> Renderer<'a> {
     /// pulldown-cmark emits `TaskListMarker` after `Start(Item)`, so the
     /// item's marker is already set up; replace it with a checkbox.
     fn task_list_marker(&mut self, checked: bool) {
-        let checkbox = if checked { "[✓] " } else { "[ ] " };
+        let [open, done] = self.theme.task_glyphs;
+        let (checkbox, marker_style) = if checked {
+            (done, self.theme.task_done_marker)
+        } else {
+            (open, self.theme.task_open)
+        };
+        // Done items are drawn in `task_done` until the item ends.
+        if checked
+            && let Some(Container::Item { done_style, .. }) = self
+                .flow
+                .containers
+                .iter_mut()
+                .rev()
+                .find(|c| matches!(c, Container::Item { .. }))
+            && !*done_style
+        {
+            *done_style = true;
+            self.push_style(self.theme.task_done);
+        }
         let item = self.flow.containers.iter().rev().find_map(|c| match c {
-            Container::Item { visual, ordered } => Some((*visual, *ordered)),
+            Container::Item {
+                visual, ordered, ..
+            } => Some((*visual, *ordered)),
             _ => None,
         });
         if let Some((true, ordered)) = item
             && let Some(seg) = self.flow.visual.last_mut()
             && let SegKind::Marker {
                 text,
+                style,
                 pending: true,
-                ..
             } = &mut seg.kind
         {
             if ordered {
                 text.push_str(checkbox);
             } else {
                 checkbox.clone_into(text);
+                *style = marker_style;
             }
             let new_width = text.width();
             self.flow.prefix_width = self.flow.prefix_width - seg.width + new_width;
             seg.width = new_width;
             return;
         }
-        self.push_span(StyledSpan::new(checkbox, BULLET));
+        self.push_span(StyledSpan::new(checkbox, marker_style));
     }
 
     fn inline_html(&mut self, html: &str) {
@@ -510,9 +530,9 @@ impl<'a> Renderer<'a> {
             }
             name => {
                 let style = match name {
-                    "kbd" => KBD,
-                    "code" | "tt" | "samp" => INLINE_CODE,
-                    "b" | "strong" => bold(PLAIN),
+                    "kbd" => self.theme.kbd,
+                    "code" | "tt" | "samp" => self.theme.inline_code,
+                    "b" | "strong" => PLAIN.bold(),
                     "i" | "em" | "cite" => SpanStyle {
                         italic: true,
                         ..PLAIN
@@ -521,8 +541,8 @@ impl<'a> Renderer<'a> {
                         strikethrough: true,
                         ..PLAIN
                     },
-                    "u" | "ins" => underline(PLAIN),
-                    "mark" => bold(fg(230, 200, 120)),
+                    "u" | "ins" => PLAIN.underline(),
+                    "mark" => self.theme.mark,
                     _ => return,
                 };
                 if tag.closing {
@@ -541,21 +561,19 @@ impl<'a> Renderer<'a> {
         match tag {
             Tag::Heading { level, .. } => {
                 self.flush_line();
-                self.push_style(heading_style(level));
+                self.push_style(self.theme.heading(heading_number(level)));
             }
             Tag::BlockQuote(kind) => {
                 self.flush_line();
-                let style = kind.map_or(QUOTE_GUTTER, alert_style);
-                let visual = self.push_seg(
-                    SegKind::Gutter {
-                        text: "▎ ", style
-                    },
-                    2,
-                    false,
-                );
+                let style = kind.map_or(self.theme.quote_bar, |k| self.alert_style(k));
+                let text = self.theme.quote_glyph;
+                let visual = self.push_seg(SegKind::Gutter { text, style }, text.width(), false);
                 self.flow.containers.push(Container::Quote { visual });
                 if let Some(kind) = kind {
-                    self.emit_line(vec![StyledSpan::new(alert_title(kind), bold(style))]);
+                    self.emit_line(vec![StyledSpan::new(alert_title(kind), style.bold())]);
+                } else {
+                    self.push_style(self.theme.quote_text);
+                    self.flow.containers.push(Container::QuoteStyle);
                 }
             }
             Tag::List(start) => {
@@ -592,7 +610,7 @@ impl<'a> Renderer<'a> {
                 italic: true,
                 ..PLAIN
             }),
-            Tag::Strong => self.push_style(bold(PLAIN)),
+            Tag::Strong => self.push_style(PLAIN.bold()),
             Tag::Strikethrough => self.push_style(SpanStyle {
                 strikethrough: true,
                 ..PLAIN
@@ -602,12 +620,22 @@ impl<'a> Renderer<'a> {
                 dest_url,
                 ..
             } => {
-                self.push_style(LINK);
+                self.push_style(self.theme.link);
+                let url = sanitize_inline(&dest_url);
+                let autolink = matches!(link_type, LinkType::Autolink | LinkType::Email);
+                let target = if !self.hyperlinks {
+                    None
+                } else if link_type == LinkType::Email && !url.starts_with("mailto:") {
+                    hyperlink_target(&format!("mailto:{url}"))
+                } else {
+                    hyperlink_target(&url)
+                };
                 // CommonMark forbids nested links, so one slot is enough.
                 self.link = Some(LinkState {
-                    url: sanitize_inline(&dest_url),
+                    url,
                     text: String::new(),
-                    autolink: matches!(link_type, LinkType::Autolink | LinkType::Email),
+                    autolink,
+                    target,
                 });
             }
             Tag::Image { dest_url, .. } => {
@@ -646,7 +674,7 @@ impl<'a> Renderer<'a> {
                 self.push_seg(
                     SegKind::Marker {
                         text: marker,
-                        style: FOOTNOTE_LABEL,
+                        style: self.theme.footnote.bold(),
                         pending: true,
                     },
                     width,
@@ -676,10 +704,11 @@ impl<'a> Renderer<'a> {
             format!("{} ", BULLETS[depth.saturating_sub(1) % BULLETS.len()])
         };
         let width = marker.width();
+        let bullet = self.theme.bullet;
         let visual = self.push_seg(
             SegKind::Marker {
                 text: marker.clone(),
-                style: BULLET,
+                style: bullet,
                 pending: true,
             },
             width,
@@ -690,12 +719,14 @@ impl<'a> Renderer<'a> {
             let markers_only = self.flow.current_spans.is_empty() || self.flow.markers_only;
             self.flow
                 .current_spans
-                .push(StyledSpan::new(marker, BULLET));
+                .push(StyledSpan::new(marker, bullet));
             self.flow.markers_only = markers_only;
         }
-        self.flow
-            .containers
-            .push(Container::Item { visual, ordered });
+        self.flow.containers.push(Container::Item {
+            visual,
+            ordered,
+            done_style: false,
+        });
     }
 
     #[allow(clippy::too_many_lines)]
@@ -710,21 +741,23 @@ impl<'a> Renderer<'a> {
                 self.flush_line();
                 self.style_stack.pop();
                 self.html_styles.clear();
-                match level {
-                    HeadingLevel::H1 => {
-                        let sep = "━".repeat(self.content_width());
-                        self.emit_line(vec![StyledSpan::new(sep, H1_RULE)]);
-                    }
-                    HeadingLevel::H2 => {
-                        let sep = "─".repeat(self.content_width());
-                        self.emit_line(vec![StyledSpan::new(sep, RULE)]);
-                    }
-                    _ => {}
+                let rule = match level {
+                    HeadingLevel::H1 => Some((self.theme.h1_rule_glyph, self.theme.h1_rule)),
+                    HeadingLevel::H2 => self.theme.h2_rule.map(|style| ("─", style)),
+                    _ => None,
+                };
+                if let Some((glyph, style)) = rule {
+                    let sep = glyph.repeat(self.content_width());
+                    self.emit_line(vec![StyledSpan::new(sep, style)]);
                 }
                 self.push_blank_line();
             }
             TagEnd::BlockQuote(_) => {
                 self.flush_line();
+                if matches!(self.flow.containers.last(), Some(Container::QuoteStyle)) {
+                    self.flow.containers.pop();
+                    self.style_stack.pop();
+                }
                 // Move the quote's trailing blank line outside the quote, so
                 // the next block is separated by a real blank line instead of
                 // an orphan gutter.
@@ -754,9 +787,17 @@ impl<'a> Renderer<'a> {
             TagEnd::Item => {
                 self.flush_line();
                 self.html_styles.clear();
-                if let Some(Container::Item { visual: true, .. }) = self.flow.containers.pop() {
-                    self.flush_pending_marker();
-                    self.pop_seg();
+                if let Some(Container::Item {
+                    visual, done_style, ..
+                }) = self.flow.containers.pop()
+                {
+                    if done_style {
+                        self.style_stack.pop();
+                    }
+                    if visual {
+                        self.flush_pending_marker();
+                        self.pop_seg();
+                    }
                 }
             }
             TagEnd::CodeBlock => {
@@ -785,8 +826,10 @@ impl<'a> Renderer<'a> {
                         || link.url.is_empty()
                         || text == link.url
                         || link.url.strip_prefix("mailto:") == Some(text);
-                    if !redundant {
-                        self.push_span(StyledSpan::new(format!(" ({})", link.url), LINK_URL));
+                    // A clickable link (OSC 8) does not need its URL spelled out.
+                    if !redundant && link.target.is_none() {
+                        let url = format!(" ({})", link.url);
+                        self.push_span(StyledSpan::new(url, self.theme.link_url));
                     }
                 }
             }
@@ -800,7 +843,8 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::Table => {
                 if let Some(table) = self.table.take() {
-                    let table_lines = crate::table::render_table(&table, self.content_width());
+                    let table_lines =
+                        crate::table::render_table(&table, self.content_width(), self.theme);
                     for tl in table_lines {
                         self.emit_line(tl.spans);
                     }
@@ -855,21 +899,32 @@ impl<'a> Renderer<'a> {
         if let Some(doc_lines) = diagram_lines {
             for dl in doc_lines {
                 let DocumentLine::Text(line) = dl;
-                self.emit_line(line.spans);
+                let spans = line
+                    .spans
+                    .into_iter()
+                    .map(|mut span| {
+                        span.style = self.diagram_style(span.style);
+                        span
+                    })
+                    .collect();
+                self.emit_line(spans);
             }
+        } else if let Some(bg) = self.theme.code_bg {
+            self.render_code_panel(&source, lang, bg);
         } else {
             let avail = self
                 .content_width()
                 .saturating_sub(CODE_GUTTER_WIDTH)
                 .max(1);
-            for hl_line in highlight::highlight_code(&source, lang) {
+            let gutter_style = self.theme.code_gutter;
+            for hl_line in highlight::highlight_code(&source, lang, self.theme) {
                 for (i, chunk) in hard_wrap(hl_line.spans, avail).into_iter().enumerate() {
                     let gutter = if i == 0 {
                         CODE_GUTTER
                     } else {
                         CODE_CONT_GUTTER
                     };
-                    let mut spans = vec![StyledSpan::new(gutter, RULE)];
+                    let mut spans = vec![StyledSpan::new(gutter, gutter_style)];
                     spans.extend(chunk);
                     self.emit_line(spans);
                 }
@@ -878,8 +933,71 @@ impl<'a> Renderer<'a> {
         self.push_blank_line();
     }
 
+    /// Draw a code block as a panel: `bg` fills the content width, with one
+    /// column of padding on each side and the language label right-aligned
+    /// on the first line when it fits. Long lines are wrapped; continuation
+    /// lines show `↪` in the left padding column.
+    fn render_code_panel(&mut self, source: &str, lang: &str, bg: Color) {
+        let width = self.content_width();
+        let avail = width.saturating_sub(2).max(1);
+        let fill = |n: usize| StyledSpan::new(" ".repeat(n), PLAIN.on(bg));
+        let label_style = self.theme.code_label.on(bg);
+        let cont_style = self.theme.code_gutter.on(bg);
+        let mut label = (!lang.is_empty()).then_some(lang);
+        for hl_line in highlight::highlight_code(source, lang, self.theme) {
+            for (i, chunk) in hard_wrap(hl_line.spans, avail).into_iter().enumerate() {
+                let mut spans = Vec::with_capacity(chunk.len() + 4);
+                spans.push(if i == 0 {
+                    fill(1)
+                } else {
+                    StyledSpan::new(PANEL_CONT_MARKER, cont_style)
+                });
+                let mut used = 1;
+                for mut span in chunk {
+                    used += span.text.width();
+                    span.style.bg = Some(bg);
+                    spans.push(span);
+                }
+                let mut rest = width.saturating_sub(used);
+                // The label needs a gap before it and the right padding after it.
+                if let Some(text) = label.take()
+                    && rest >= text.width() + 2
+                {
+                    spans.push(fill(rest - text.width() - 1));
+                    spans.push(StyledSpan::new(text, label_style));
+                    rest = 1;
+                }
+                if rest > 0 {
+                    spans.push(fill(rest));
+                }
+                self.emit_line(spans);
+            }
+        }
+    }
+
+    /// Recolour diagram output: `mermaid.rs` draws lines in dark grey and
+    /// text in cyan; map those to the theme's diagram roles.
+    const fn diagram_style(&self, style: SpanStyle) -> SpanStyle {
+        match style.fg {
+            Some(Color::DarkGrey) => self.theme.diagram_line,
+            Some(Color::Cyan) => self.theme.diagram_text,
+            _ => style,
+        }
+    }
+
+    const fn alert_style(&self, kind: BlockQuoteKind) -> SpanStyle {
+        let i = match kind {
+            BlockQuoteKind::Note => 0,
+            BlockQuoteKind::Tip => 1,
+            BlockQuoteKind::Important => 2,
+            BlockQuoteKind::Warning => 3,
+            BlockQuoteKind::Caution => 4,
+        };
+        self.theme.alerts[i]
+    }
+
     fn render_html_block(&mut self, html: &str) {
-        let lines = html_to_lines(html);
+        let lines = html_to_lines(html, self.theme);
         if lines.is_empty() {
             return;
         }
@@ -894,7 +1012,7 @@ impl<'a> Renderer<'a> {
         let pushed = self.push_seg(
             SegKind::Gutter {
                 text: "│ ",
-                style: RULE,
+                style: self.theme.meta_bar,
             },
             2,
             false,
@@ -909,11 +1027,11 @@ impl<'a> Renderer<'a> {
                     if !key.trim().is_empty() && !key.trim_start().starts_with(['-', '#']) =>
                 {
                     vec![
-                        StyledSpan::new(format!("{key}:"), META_KEY),
-                        StyledSpan::new(value, META_VALUE),
+                        StyledSpan::new(format!("{key}:"), self.theme.meta_key),
+                        StyledSpan::new(value, self.theme.meta_value),
                     ]
                 }
-                _ => vec![StyledSpan::new(line, META_VALUE)],
+                _ => vec![StyledSpan::new(line, self.theme.meta_value)],
             };
             self.emit_wrapped(&spans);
         }
@@ -930,7 +1048,7 @@ impl<'a> Renderer<'a> {
         if !self.footnotes.is_empty() {
             self.push_blank_line();
             let sep = "─".repeat(20.min(self.width));
-            self.emit_line(vec![StyledSpan::new(sep, RULE)]);
+            self.emit_line(vec![StyledSpan::new(sep, self.theme.rule)]);
 
             let mut footnotes = std::mem::take(&mut self.footnotes);
             footnotes.sort_by_key(|(n, _)| *n);
@@ -1037,16 +1155,6 @@ fn fence_language(info: &str) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or("")
         .to_lowercase()
-}
-
-const fn alert_style(kind: BlockQuoteKind) -> SpanStyle {
-    match kind {
-        BlockQuoteKind::Note => fg(110, 166, 220),
-        BlockQuoteKind::Tip => fg(126, 178, 148),
-        BlockQuoteKind::Important => fg(176, 154, 210),
-        BlockQuoteKind::Warning => fg(210, 168, 120),
-        BlockQuoteKind::Caution => fg(220, 110, 110),
-    }
 }
 
 const fn alert_title(kind: BlockQuoteKind) -> &'static str {
@@ -1248,8 +1356,8 @@ fn is_block_tag(name: &str) -> bool {
 
 /// Convert a block of HTML into text lines: tags are stripped, text is kept,
 /// `<br>` and block tags break lines, `<img>` becomes an image placeholder.
-fn html_to_lines(html: &str) -> Vec<Vec<StyledSpan>> {
-    fn flush_text(text: &mut String, line: &mut Vec<StyledSpan>) {
+fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
+    fn flush_text(text: &mut String, line: &mut Vec<StyledSpan>, style: SpanStyle) {
         let decoded = sanitize_inline(&decode_entities(text));
         text.clear();
         let mut collapsed = String::new();
@@ -1270,8 +1378,10 @@ fn html_to_lines(html: &str) -> Vec<Vec<StyledSpan>> {
         if decoded.ends_with(char::is_whitespace) {
             collapsed.push(' ');
         }
-        line.push(StyledSpan::new(collapsed, HTML_TEXT));
+        line.push(StyledSpan::new(collapsed, style));
     }
+
+    let html_text = theme.html;
 
     let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
     let mut line: Vec<StyledSpan> = Vec::new();
@@ -1287,15 +1397,15 @@ fn html_to_lines(html: &str) -> Vec<Vec<StyledSpan>> {
             && let Some(tag) = parse_html_tag(&rest[..=end])
         {
             rest = &rest[end + 1..];
-            flush_text(&mut text, &mut line);
+            flush_text(&mut text, &mut line, html_text);
             if tag.name == "br" || is_block_tag(&tag.name) {
                 if !line.is_empty() {
                     lines.push(std::mem::take(&mut line));
                 }
                 if !tag.closing {
                     match tag.name.as_str() {
-                        "summary" => line.push(StyledSpan::new("▸ ", HTML_TEXT)),
-                        "li" => line.push(StyledSpan::new("• ", HTML_TEXT)),
+                        "summary" => line.push(StyledSpan::new("▸ ", html_text)),
+                        "li" => line.push(StyledSpan::new("• ", html_text)),
                         _ => {}
                     }
                 }
@@ -1306,7 +1416,7 @@ fn html_to_lines(html: &str) -> Vec<Vec<StyledSpan>> {
                 } else {
                     format!("[img: {}]", alt.trim())
                 };
-                line.push(StyledSpan::new(label, IMAGE));
+                line.push(StyledSpan::new(label, theme.image));
             }
             continue;
         }
@@ -1319,7 +1429,7 @@ fn html_to_lines(html: &str) -> Vec<Vec<StyledSpan>> {
         text.push_str(&rest[..next]);
         rest = &rest[next..];
     }
-    flush_text(&mut text, &mut line);
+    flush_text(&mut text, &mut line, html_text);
     if !line.is_empty() {
         lines.push(line);
     }
@@ -1336,16 +1446,15 @@ fn html_to_lines(html: &str) -> Vec<Vec<StyledSpan>> {
     lines
 }
 
-const fn heading_style(level: HeadingLevel) -> SpanStyle {
-    let style = match level {
-        HeadingLevel::H1 => fg(224, 220, 210),
-        HeadingLevel::H2 => fg(126, 178, 148),
-        HeadingLevel::H3 => fg(130, 170, 210),
-        HeadingLevel::H4 => fg(176, 154, 210),
-        HeadingLevel::H5 => fg(210, 168, 120),
-        HeadingLevel::H6 => fg(140, 140, 150),
-    };
-    bold(style)
+const fn heading_number(level: HeadingLevel) -> usize {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
 }
 
 #[cfg(test)]
@@ -1371,6 +1480,20 @@ mod tests {
 
     fn render_plain(md: &str, width: usize) -> Vec<String> {
         plain_lines(&render(md, width, &NoopRenderer))
+    }
+
+    fn render_theme(md: &str, width: usize, theme: &Theme, hyperlinks: bool) -> Vec<DocumentLine> {
+        render_with(
+            md,
+            width,
+            &NoopRenderer,
+            RenderOptions { theme, hyperlinks },
+        )
+    }
+
+    /// Plain text with the 1.x (`classic`) structure.
+    fn render_classic(md: &str, width: usize) -> Vec<String> {
+        plain_lines(&render_theme(md, width, &Theme::classic(), false))
     }
 
     /// Helper: check if any text line satisfies a predicate.
@@ -1404,8 +1527,9 @@ mod tests {
         let lines = render("# Title", 80, &NoopRenderer);
         let text = doc_plain_text(&lines);
         assert!(text.contains("Title"));
-        // H1 should have separator
-        assert!(any_text_line(&lines, |l| l.plain_text().contains('━')));
+        // H1 is followed by a thin rule (classic: a heavy one).
+        assert!(any_text_line(&lines, |l| l.plain_text().starts_with('─')));
+        assert!(render_classic("# Title", 80)[1].starts_with('━'));
     }
 
     #[test]
@@ -1435,7 +1559,8 @@ mod tests {
         let lines = render("> quoted text", 80, &NoopRenderer);
         let text = doc_plain_text(&lines);
         assert!(text.contains("quoted text"));
-        assert!(any_text_line(&lines, |l| l.plain_text().contains('▎')));
+        assert!(any_text_line(&lines, |l| l.plain_text().contains('▏')));
+        assert_eq!(render_classic("> q", 80), vec!["▎ q"]);
     }
 
     #[test]
@@ -1461,7 +1586,7 @@ mod tests {
         assert!(text.contains("nested"));
         assert!(any_text_line(&lines, |l| l
             .plain_text()
-            .matches('▎')
+            .matches('▏')
             .count()
             >= 2));
     }
@@ -1476,8 +1601,13 @@ mod tests {
 
     #[test]
     fn test_inline_code() {
+        // With a background (dark), the code is padded; without one
+        // (classic, mono), back-ticks are kept.
         let lines = render("use `code` here", 80, &NoopRenderer);
-        assert!(doc_plain_text(&lines).contains("`code`"));
+        assert!(doc_plain_text(&lines).contains("use  code  here"));
+        assert_eq!(render_classic("use `code` here", 80)[0], "use `code` here");
+        let mono = plain_lines(&render_theme("`x`", 80, &Theme::mono(), false));
+        assert_eq!(mono[0], "`x`");
     }
 
     #[test]
@@ -1504,10 +1634,14 @@ mod tests {
 
     #[test]
     fn test_task_list_checkbox_on_correct_item() {
-        let lines = render_plain("- [ ] first\n- [x] second\n- third", 80);
+        let md = "- [ ] first\n- [x] second\n- third";
+        let lines = render_plain(md, 80);
+        assert_eq!(line_with(&lines, "first"), "☐ first");
+        assert_eq!(line_with(&lines, "second"), "☑ second");
+        assert_eq!(line_with(&lines, "third"), "• third");
+        let lines = render_classic(md, 80);
         assert_eq!(line_with(&lines, "first"), "[ ] first");
         assert_eq!(line_with(&lines, "second"), "[✓] second");
-        assert_eq!(line_with(&lines, "third"), "• third");
     }
 
     #[test]
@@ -1519,7 +1653,7 @@ mod tests {
     #[test]
     fn test_ordered_task_list_keeps_number() {
         let lines = render_plain("1. [x] done", 80);
-        assert_eq!(line_with(&lines, "done"), "1. [✓] done");
+        assert_eq!(line_with(&lines, "done"), "1. ☑ done");
     }
 
     // ----- T2.2 nested lists ----------------------------------------------
@@ -1571,14 +1705,17 @@ mod tests {
         let md = "- item\n\n  second para\n\n  > quoted\n\n  ```\n  code\n  ```";
         let lines = render_plain(md, 80);
         assert!(line_with(&lines, "second para").starts_with("  second"));
-        assert!(line_with(&lines, "quoted").starts_with("  ▎ quoted"));
-        assert!(line_with(&lines, "code").starts_with("   ▎ code"));
+        assert!(line_with(&lines, "quoted").starts_with("  ▏ quoted"));
+        // Code panel: one column of padding inside the item indent.
+        assert!(line_with(&lines, "code").starts_with("   code"));
+        let classic = render_classic(md, 80);
+        assert!(line_with(&classic, "code").starts_with("   ▎ code"));
     }
 
     #[test]
     fn test_quote_in_list_prefix_order() {
         let lines = render_plain("1. one\n   - > nested quote", 80);
-        assert_eq!(line_with(&lines, "nested"), "   ◦ ▎ nested quote");
+        assert_eq!(line_with(&lines, "nested"), "   ◦ ▏ nested quote");
     }
 
     #[test]
@@ -1635,7 +1772,7 @@ mod tests {
     fn test_diagram_keeps_container_prefix() {
         let md = "> ```mermaid\n> graph LR\n> ```";
         let lines = plain_lines(&render(md, 80, &MarkerRenderer));
-        assert_eq!(line_with(&lines, "DIAGRAM"), "▎ DIAGRAM");
+        assert_eq!(line_with(&lines, "DIAGRAM"), "▏ DIAGRAM");
     }
 
     // ----- T2.6 code blocks -------------------------------------------------
@@ -1813,7 +1950,7 @@ mod tests {
             "prefix not merged: {}",
             line.spans.len()
         );
-        assert_eq!(line.plain_text().matches('▎').count(), MAX_VISUAL_DEPTH);
+        assert_eq!(line.plain_text().matches('▏').count(), MAX_VISUAL_DEPTH);
     }
 
     // ----- T2.9 metadata / alerts ----------------------------------------------
@@ -1821,7 +1958,8 @@ mod tests {
     #[test]
     fn test_yaml_frontmatter_not_heading() {
         let md = "---\nokf_version: 0.2\ntitle: Payment Service\n---\n\n# Payment Service\n";
-        let lines = render_plain(md, 40);
+        // classic draws H1 with `━`, so `───` can only come from frontmatter.
+        let lines = render_classic(md, 40);
         assert!(line_with(&lines, "okf_version").contains("okf_version: 0.2"));
         assert!(!line_with(&lines, "okf_version").contains("title"));
         assert!(line_with(&lines, "title:").contains("Payment Service"));
@@ -1834,8 +1972,8 @@ mod tests {
     fn test_gfm_alert_title() {
         let lines = render_plain("> [!NOTE]\n> Be careful.", 80);
         assert!(!lines.join("\n").contains("[!NOTE]"));
-        assert_eq!(lines[0], "▎ Note");
-        assert!(line_with(&lines, "careful").starts_with("▎ "));
+        assert_eq!(lines[0], "▏ Note");
+        assert!(line_with(&lines, "careful").starts_with("▏ "));
     }
 
     // ----- T2.10 images ---------------------------------------------------------
@@ -1958,7 +2096,7 @@ mod tests {
     #[test]
     fn test_blockquote_followed_by_blank_line() {
         let lines = render_plain("> quote\n\nPara", 80);
-        assert_eq!(lines, vec!["▎ quote", "", "Para"]);
+        assert_eq!(lines, vec!["▏ quote", "", "Para"]);
     }
 
     #[test]
@@ -1973,6 +2111,162 @@ mod tests {
         for w in 0..12 {
             let _ = render(md, w, &NoopRenderer);
         }
+    }
+
+    // ----- themes ---------------------------------------------------------------------
+
+    fn text_lines(doc: &[DocumentLine]) -> Vec<&StyledLine> {
+        doc.iter()
+            .map(|dl| {
+                let DocumentLine::Text(l) = dl;
+                l
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_code_panel_fills_width_with_label() {
+        let theme = Theme::dark();
+        let bg = theme.code_bg.unwrap();
+        let md = "```rust\nfn main() {}\n\nlet x = 1;\n```\n";
+        let doc = render_theme(md, 40, &theme, false);
+        let lines = text_lines(&doc);
+        let panel: Vec<_> = lines.iter().take(3).collect();
+        for l in &panel {
+            assert_eq!(l.plain_text().width(), 40, "{:?}", l.plain_text());
+            assert!(l.spans.iter().all(|s| s.style.bg == Some(bg)), "{l:?}");
+        }
+        let first = panel[0].plain_text();
+        assert!(first.starts_with(" fn main()"), "{first:?}");
+        assert!(first.ends_with(" rust "), "{first:?}");
+        assert!(!panel[1].plain_text().contains("rust"));
+    }
+
+    #[test]
+    fn test_code_panel_wraps_and_skips_label_when_full() {
+        let theme = Theme::dark();
+        let md = format!("```python\n{}\n```\n", "x".repeat(50));
+        let doc = render_theme(&md, 30, &theme, false);
+        let lines: Vec<String> = text_lines(&doc).iter().map(|l| l.plain_text()).collect();
+        assert!(lines[0].starts_with(" xxx"), "{lines:?}");
+        assert!(lines[1].starts_with("↪xxx"), "{lines:?}");
+        for l in lines.iter().take(2) {
+            assert_eq!(l.width(), 30);
+            assert!(!l.contains("python"), "no room for the label: {l:?}");
+        }
+    }
+
+    #[test]
+    fn test_code_gutter_without_panel() {
+        for theme in [Theme::ansi(), Theme::mono(), Theme::classic()] {
+            let doc = render_theme("```\ncode\n```", 40, &theme, false);
+            assert_eq!(plain_lines(&doc)[0], " ▎ code", "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn test_hyperlinks_hide_url() {
+        let md = "See [the docs](https://example.com/docs) and [local](notes.md).";
+        let theme = Theme::dark();
+        let on = render_theme(md, 80, &theme, true);
+        let text = plain_lines(&on)[0].clone();
+        assert!(!text.contains("(https://example.com/docs)"), "{text}");
+        assert!(
+            text.contains("local (notes.md)"),
+            "relative links keep the URL: {text}"
+        );
+        let line = text_lines(&on)[0];
+        let linked: String = line
+            .spans
+            .iter()
+            .filter(|s| s.link.as_deref() == Some("https://example.com/docs"))
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(linked, "the docs");
+
+        let off = render_theme(md, 80, &theme, false);
+        assert!(plain_lines(&off)[0].contains("the docs (https://example.com/docs)"));
+        assert!(text_lines(&off)[0].spans.iter().all(|s| s.link.is_none()));
+    }
+
+    #[test]
+    fn test_email_autolink_gets_mailto() {
+        let doc = render_theme("<a@b.org>", 80, &Theme::dark(), true);
+        let line = text_lines(&doc)[0];
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.link.as_deref() == Some("mailto:a@b.org"))
+        );
+    }
+
+    #[test]
+    fn test_done_task_is_muted() {
+        let theme = Theme::dark();
+        let doc = render_theme("- [x] done\n- [ ] open", 80, &theme, false);
+        let lines = text_lines(&doc);
+        let style_of = |l: &StyledLine, word: &str| {
+            l.spans
+                .iter()
+                .find(|s| s.text.contains(word))
+                .unwrap()
+                .style
+        };
+        assert_eq!(style_of(lines[0], "done").fg, theme.task_done.fg);
+        assert_eq!(style_of(lines[0], "☑").fg, theme.task_done_marker.fg);
+        assert_eq!(style_of(lines[1], "open").fg, None);
+    }
+
+    #[test]
+    fn test_quote_text_is_muted_but_alerts_are_not() {
+        let theme = Theme::dark();
+        let doc = render_theme(
+            "> quiet\n\n> [!WARNING]\n> loud\n\nafter",
+            80,
+            &theme,
+            false,
+        );
+        let lines = text_lines(&doc);
+        let find = |word: &str| {
+            lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .find(|s| s.text.contains(word))
+                .unwrap()
+                .style
+        };
+        assert_eq!(find("quiet").fg, theme.quote_text.fg);
+        assert_eq!(find("loud").fg, None);
+        assert_eq!(find("Warning").fg, theme.alerts[3].fg);
+        assert_eq!(find("after").fg, None, "quote style must not leak");
+    }
+
+    struct ColouredDiagram;
+    impl DiagramRenderer for ColouredDiagram {
+        fn render_mermaid(&self, _source: &str, _width: usize) -> Option<Vec<DocumentLine>> {
+            Some(vec![DocumentLine::Text(StyledLine::new(vec![
+                StyledSpan::new("──", SpanStyle::fg(Color::DarkGrey).dim()),
+                StyledSpan::new("A", SpanStyle::fg(Color::Cyan)),
+                StyledSpan::new("x", SpanStyle::fg(Color::Red)),
+            ]))])
+        }
+        fn render_arrow_flow(&self, _source: &str, _width: usize) -> Option<Vec<DocumentLine>> {
+            None
+        }
+    }
+
+    #[test]
+    fn test_diagram_colours_are_remapped() {
+        let theme = Theme::light();
+        let options = RenderOptions {
+            theme: &theme,
+            hyperlinks: false,
+        };
+        let doc = render_with("```mermaid\nx\n```", 40, &ColouredDiagram, options);
+        let spans = &text_lines(&doc)[0].spans;
+        assert_eq!(spans[0].style, theme.diagram_line);
+        assert_eq!(spans[1].style, theme.diagram_text);
+        assert_eq!(spans[2].style.fg, Some(Color::Red), "other colours kept");
     }
 
     // ----- diagrams -----------------------------------------------------------------

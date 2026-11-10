@@ -1,9 +1,15 @@
-//! Terminal capability information display.
-//!
-//! Implements the `--info` flag: gathers environment variables and prints
-//! a human-readable summary to stderr.
+//! Terminal capability information display (`--info`) and the theme list
+//! (`--list-themes`).
+
+use std::io::Write;
 
 use anyhow::Result;
+use crossterm::style::StyledContent;
+
+use crate::cli::ThemeSource;
+use crate::style::{Output, SpanStyle};
+use crate::termcaps::{Caps, ColorQuery};
+use crate::theme::{ColorDepth, Theme, ThemeName};
 
 /// Returns a list of compiled feature names.
 fn compiled_features() -> String {
@@ -18,50 +24,204 @@ fn compiled_features() -> String {
     }
 }
 
+/// Environment variables that influence detection.
+const VARS: &[&str] = &[
+    "TERM",
+    "TERM_PROGRAM",
+    "COLORTERM",
+    "COLORFGBG",
+    "NO_COLOR",
+    "MDLESS_THEME",
+    "TMUX",
+    "STY",
+    "KITTY_WINDOW_ID",
+    "GHOSTTY_RESOURCES_DIR",
+    "WEZTERM_PANE",
+    "VTE_VERSION",
+    "WT_SESSION",
+];
+
 /// Gathers relevant environment variable values for display.
 fn gather_env_vars() -> Vec<(&'static str, String)> {
-    const VARS: &[&str] = &["TERM", "TERM_PROGRAM", "COLORTERM", "NO_COLOR"];
-
     VARS.iter()
         .map(|&name| {
-            let value = std::env::var(name).unwrap_or_else(|_| "(not set)".to_owned());
+            let value = std::env::var(name).map_or_else(
+                |_| "(not set)".to_owned(),
+                |v| crate::pager::sanitize_for_display(&v),
+            );
             (name, value)
         })
         .collect()
 }
 
-/// Prints detected terminal capabilities to stderr and returns.
-pub fn print_info() -> Result<()> {
-    use std::io::Write;
+const fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
 
-    let mut stderr = std::io::stderr();
-
-    // Environment variables
-    writeln!(stderr, "Terminal Info")?;
-    let vars = gather_env_vars();
-    for (name, value) in &vars {
-        let label = format!("{name}:");
-        writeln!(stderr, "  {label:<18}{value}")?;
+fn query_text(colors: ColorQuery, bg: bool) -> String {
+    match colors {
+        ColorQuery::NotAsked => "not asked (needs a terminal on stdin and stdout)".to_owned(),
+        ColorQuery::NoAnswer => "no answer".to_owned(),
+        ColorQuery::Answered { bg: b, fg: f } => {
+            let (c, osc) = if bg { (b, 11) } else { (f, 10) };
+            format!("{c} (OSC {osc})")
+        }
     }
+}
 
-    writeln!(stderr)?;
+const fn source_text(source: &ThemeSource) -> &'static str {
+    match source {
+        ThemeSource::Flag => "--theme",
+        ThemeSource::Env => "MDLESS_THEME",
+        ThemeSource::InvalidEnv(_) => "default; MDLESS_THEME is not a theme name",
+        ThemeSource::Default => "default",
+    }
+}
 
-    // Compiled features
-    writeln!(stderr, "Compiled features: {}", compiled_features())?;
+/// What a theme resolved to, e.g. `auto (derived from the terminal's colours)`.
+fn resolved_text(choice: ThemeName, theme: &Theme) -> String {
+    match (choice, theme.name) {
+        (ThemeName::Auto, ThemeName::Auto) => {
+            "auto (derived from the terminal's colours)".to_owned()
+        }
+        (ThemeName::Auto, other) => format!("auto → {other}"),
+        (chosen, other) if chosen == other => other.to_string(),
+        (chosen, other) => format!("{chosen} → {other} (forced by NO_COLOR or 16 colours)"),
+    }
+}
 
-    // Terminal size
+/// Prints detected terminal capabilities to stderr.
+pub fn print_info(caps: &Caps, choice: ThemeName, source: &ThemeSource) -> Result<()> {
+    let mut stderr = std::io::stderr().lock();
+    let theme = crate::theme::resolve(choice, &caps.theme_context());
+    write_info(&mut stderr, caps, choice, source, &theme)
+}
+
+fn write_info(
+    out: &mut impl Write,
+    caps: &Caps,
+    choice: ThemeName,
+    source: &ThemeSource,
+    theme: &Theme,
+) -> Result<()> {
+    writeln!(out, "Terminal Info")?;
+    for (name, value) in gather_env_vars() {
+        let label = format!("{name}:");
+        writeln!(out, "  {label:<23}{value}")?;
+    }
+    writeln!(out)?;
+    writeln!(out, "Compiled features:  {}", compiled_features())?;
     let size_str = crossterm::terminal::size()
         .map_or_else(|_| "unavailable".to_owned(), |(w, h)| format!("{w}x{h}"));
-    writeln!(stderr, "Terminal size:     {size_str}")?;
-
-    // Color status
-    let color = if crate::cli::no_color_requested() {
-        "disabled"
+    writeln!(out, "Terminal size:      {size_str}")?;
+    let color = if caps.no_color {
+        "disabled (NO_COLOR)"
     } else {
         "enabled"
     };
-    writeln!(stderr, "Color:             {color}")?;
+    writeln!(out, "Color:              {color}")?;
+    writeln!(out, "Colour depth:       {}", caps.depth)?;
+    writeln!(out, "Background:         {}", query_text(caps.colors, true))?;
+    writeln!(
+        out,
+        "Foreground:         {}",
+        query_text(caps.colors, false)
+    )?;
+    let fgbg = match caps.colorfgbg_light {
+        Some(true) => "light background",
+        Some(false) => "dark background",
+        None => "unknown",
+    };
+    writeln!(out, "COLORFGBG:          {fgbg}")?;
+    writeln!(
+        out,
+        "Theme:              {} (from {})",
+        resolved_text(choice, theme),
+        source_text(source)
+    )?;
+    writeln!(
+        out,
+        "Terminal:           {}",
+        caps.terminal.unwrap_or("not identified")
+    )?;
+    writeln!(out, "Multiplexer:        {}", yes_no(caps.multiplexer))?;
+    writeln!(out, "Hyperlinks (OSC 8): {}", yes_no(caps.hyperlinks))?;
+    writeln!(out, "Styled underlines:  {}", yes_no(caps.styled_underline))?;
+    Ok(())
+}
 
+/// A short sample of a theme's roles.
+fn sample(theme: &Theme) -> Vec<(&'static str, SpanStyle)> {
+    let code = if theme.inline_code.bg.is_some() {
+        " code "
+    } else {
+        "`code`"
+    };
+    vec![
+        ("Heading", theme.headings[0]),
+        ("  ", SpanStyle::PLAIN),
+        ("link", theme.link),
+        ("  ", SpanStyle::PLAIN),
+        (code, theme.inline_code),
+        ("  ", SpanStyle::PLAIN),
+        ("note", theme.alerts[0]),
+        (" ", SpanStyle::PLAIN),
+        ("tip", theme.alerts[1]),
+        (" ", SpanStyle::PLAIN),
+        ("warning", theme.alerts[3]),
+        (" ", SpanStyle::PLAIN),
+        ("caution", theme.alerts[4]),
+        ("  ", SpanStyle::PLAIN),
+        ("muted", theme.muted),
+        ("  ", SpanStyle::PLAIN),
+        ("match", theme.search_match),
+    ]
+}
+
+/// Write the theme list to `out`. With `styled`, each theme gets a sample
+/// line drawn in its colours (at the terminal's colour depth).
+pub fn list_themes(
+    out: &mut impl Write,
+    caps: &Caps,
+    choice: ThemeName,
+    styled: bool,
+) -> Result<()> {
+    let ctx = caps.theme_context();
+    for name in ThemeName::ALL {
+        let marker = if name == choice { "*" } else { " " };
+        writeln!(out, "{marker} {:<8} {}", name.as_str(), name.description())?;
+        if !styled {
+            continue;
+        }
+        let theme = crate::theme::resolve(name, &ctx);
+        if name == ThemeName::Auto {
+            writeln!(out, "  {:<8} now: {}", "", resolved_text(name, &theme))?;
+        }
+        let output = Output {
+            depth: if theme.is_mono() {
+                ColorDepth::Mono
+            } else {
+                caps.depth
+            },
+            styled_underline: caps.styled_underline,
+        };
+        write!(out, "  {:<8} ", "")?;
+        for (text, style) in sample(&theme) {
+            write!(
+                out,
+                "{}",
+                StyledContent::new(style.to_content_style(output), text)
+            )?;
+        }
+        writeln!(out)?;
+    }
+    if styled {
+        writeln!(out)?;
+    }
+    writeln!(
+        out,
+        "Select with --theme <name> or MDLESS_THEME=<name>. NO_COLOR forces mono."
+    )?;
     Ok(())
 }
 
@@ -85,15 +245,77 @@ mod tests {
     fn test_gather_env_vars_returns_expected_names() {
         let vars = gather_env_vars();
         let names: Vec<&str> = vars.iter().map(|(name, _)| *name).collect();
-        assert!(names.contains(&"TERM"));
-        assert!(names.contains(&"TERM_PROGRAM"));
-        assert!(names.contains(&"COLORTERM"));
-        assert!(names.contains(&"NO_COLOR"));
+        for expected in [
+            "TERM",
+            "TERM_PROGRAM",
+            "COLORTERM",
+            "NO_COLOR",
+            "MDLESS_THEME",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        assert_eq!(vars.len(), VARS.len());
     }
 
     #[test]
-    fn test_gather_env_vars_length() {
-        let vars = gather_env_vars();
-        assert_eq!(vars.len(), 4);
+    fn test_info_reports_caps_and_theme() {
+        let caps = Caps {
+            hyperlinks: true,
+            colors: ColorQuery::Answered {
+                bg: crate::theme::Rgb::new(0, 0, 0),
+                fg: crate::theme::Rgb::new(255, 255, 255),
+            },
+            ..Caps::default()
+        };
+        let theme = crate::theme::resolve(ThemeName::Auto, &caps.theme_context());
+        let mut buf = Vec::new();
+        write_info(
+            &mut buf,
+            &caps,
+            ThemeName::Auto,
+            &ThemeSource::Default,
+            &theme,
+        )
+        .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains("Background:         #000000 (OSC 11)"),
+            "{text}"
+        );
+        assert!(text.contains("Foreground:         #ffffff (OSC 10)"));
+        assert!(text.contains("auto (derived from the terminal's colours) (from default)"));
+        assert!(text.contains("Hyperlinks (OSC 8): yes"));
+        assert!(text.contains("Styled underlines:  no"));
+        assert!(text.contains("Colour depth:       truecolor"));
+    }
+
+    #[test]
+    fn test_resolved_text() {
+        assert_eq!(
+            resolved_text(ThemeName::Auto, &Theme::light()),
+            "auto → light"
+        );
+        assert_eq!(resolved_text(ThemeName::Dark, &Theme::dark()), "dark");
+        assert!(resolved_text(ThemeName::Dark, &Theme::ansi()).contains("forced"));
+    }
+
+    #[test]
+    fn test_list_themes_plain_and_styled() {
+        let caps = Caps::default();
+        let mut plain = Vec::new();
+        list_themes(&mut plain, &caps, ThemeName::Auto, false).unwrap();
+        let plain = String::from_utf8(plain).unwrap();
+        for name in ThemeName::ALL {
+            assert!(plain.contains(name.as_str()), "{name}");
+        }
+        assert!(plain.starts_with("* auto"));
+        assert!(!plain.contains('\x1b'));
+
+        let mut styled = Vec::new();
+        list_themes(&mut styled, &caps, ThemeName::Light, true).unwrap();
+        let styled = String::from_utf8(styled).unwrap();
+        assert!(styled.contains('\x1b'));
+        assert!(styled.contains("* light"));
+        assert!(styled.contains("now: auto → dark"));
     }
 }

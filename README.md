@@ -31,15 +31,21 @@ box-drawing text that works in any terminal, over SSH, and in `tmux`.
 - **Diagrams as text** (with the `ascii` feature, see below): Mermaid
   flowcharts, sequence, class, state and git-graph diagrams, plus "arrow-flow"
   step lists
-- Syntax-highlighted code blocks (via syntect)
+- **Calm, adaptive themes**: colour is used for meaning (one accent, code,
+  alerts, search), everything else is typography. The default `auto` theme
+  asks the terminal for its colours and fits dark and light backgrounds
+  (see [Themes](#themes))
+- Code blocks drawn as panels with a language label, syntax-highlighted via
+  syntect with colours muted toward the text colour
 - Search with match highlighting (literal, smart-case), heading navigation with `[` / `]`
 - Word wrap with proper Unicode support
 - Tables with box-drawing borders
-- Blockquote rendering with gutters
+- Blockquotes and GitHub alerts (`> [!NOTE]`, …) with a thin gutter
 - Footnote support
-- Task list checkboxes
-- Link URLs displayed inline
-- `NO_COLOR` environment variable support
+- Task list checkboxes (☐ / ☑)
+- Clickable links (OSC 8) in terminals that support them; elsewhere the URL
+  is shown after the link text
+- Truecolor, 256- and 16-colour terminals; `NO_COLOR` support
 
 ## Diagrams
 
@@ -124,11 +130,47 @@ Requires Rust 1.88 or newer.
 ```sh
 mdless-rs <file.md>
 cat file.md | mdless-rs
-mdless-rs --info        # show detected terminal info and compiled features, then exit
+mdless-rs --theme light notes.md
+mdless-rs --list-themes # list the themes (with a sample in each theme's colours)
+mdless-rs --info        # show detected terminal info, theme and compiled features, then exit
 ```
 
 When stdout is not a terminal (e.g. `mdless-rs file.md | head`), the document
 is rendered once and printed without the pager.
+
+## Themes
+
+| Theme | Description |
+|-------|-------------|
+| `auto` (default) | Asks the terminal for its background and foreground (OSC 11/10, about 100 ms timeout, only when stdin and stdout are terminals) and derives the palette from them. If the terminal does not answer: `COLORFGBG`, then dark. On a 16-colour terminal: `ansi`. |
+| `dark` | Calm palette for dark backgrounds |
+| `light` | Calm palette for light backgrounds |
+| `ansi` | Only the 16 ANSI colours, so it follows your terminal's own colour scheme |
+| `mono` | No colours: bold, italic, dim, underline, reverse. Used when `NO_COLOR` is set |
+| `classic` | The colourful palette of mdless-rs 1.x |
+
+Choose with `--theme <name>` or `MDLESS_THEME=<name>` (the flag wins).
+`mdless-rs --list-themes` shows a sample of each.
+
+The `dark` and `light` palettes (and `auto`) share one design: headings H1/H2
+in a blue accent, H3 bold, H4–H6 progressively quieter; body text in the
+terminal's own colour; bullets, rules, quote bars and table borders in a faint
+grey; inline code and code panels on a slightly tinted background. Every
+coloured role has at least 4.5:1 contrast against the background.
+
+Terminal features are detected conservatively from the environment:
+
+- **Colour depth**: truecolor if `COLORTERM` is `truecolor`/`24bit` or the
+  terminal is a known modern one, 256 colours if `TERM` contains `256color`
+  (colours are mapped to the nearest xterm-256 entry), else 16 (`ansi` theme).
+- **Hyperlinks (OSC 8) and dotted, coloured link underlines**: only in
+  kitty, Ghostty, WezTerm, iTerm2, foot, Alacritty, VTE ≥ 0.50 (GNOME
+  Terminal, …) and Windows Terminal, and never inside tmux or screen (they
+  drop these sequences by default).
+- Every frame is drawn inside synchronized output (`CSI ? 2026`), which
+  avoids tearing and is ignored by terminals that don't know it.
+
+`mdless-rs --info` shows what was detected.
 
 ## Key Bindings
 
@@ -159,7 +201,9 @@ Search is **literal** (not a regex) and **smart-case**: it ignores case unless t
 
 ## Environment Variables
 
-- `NO_COLOR` - When set to a non-empty value, disables colors. The status bar and search matches then use reverse video.
+- `MDLESS_THEME` - Theme to use when `--theme` is not given (`auto`, `dark`, `light`, `ansi`, `mono`, `classic`). An unknown value prints a warning and `auto` is used.
+- `NO_COLOR` - When set to a non-empty value, disables colors (the `mono` theme). The status bar and search matches then use reverse video.
+- `COLORFGBG` - Used by `auto` as a light/dark hint when the terminal does not report its colours.
 - `COLUMNS` - Overrides the output width when output is piped (clamped to 20–1000). Piped output is plain text without escape codes.
 
 ## Development

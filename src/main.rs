@@ -14,6 +14,8 @@ mod renderer;
 mod search;
 mod style;
 mod table;
+mod termcaps;
+mod theme;
 mod wrap;
 
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
@@ -63,11 +65,29 @@ fn is_broken_pipe(err: &anyhow::Error) -> bool {
 
 fn run() -> Result<ExitCode> {
     let args = cli::parse();
+    let env_theme = std::env::var(cli::THEME_ENV).ok();
+    let (choice, source) = cli::theme_choice(args.theme, env_theme.as_deref());
+    if let cli::ThemeSource::InvalidEnv(value) = &source {
+        let value = pager::sanitize_for_display(value);
+        let _ = writeln!(
+            io::stderr(),
+            "mdless-rs: ignoring {}={value}: not a theme (see --list-themes)",
+            cli::THEME_ENV
+        );
+    }
+    if args.list_themes {
+        let styled = io::stdout().is_terminal();
+        let caps = detect_caps(choice == theme::ThemeName::Auto);
+        let mut out = io::stdout().lock();
+        return match info::list_themes(&mut out, &caps, choice, styled) {
+            Err(e) if is_broken_pipe(&e) => Ok(ExitCode::SUCCESS),
+            other => other.map(|()| ExitCode::SUCCESS),
+        };
+    }
     if args.info {
-        info::print_info()?;
+        info::print_info(&detect_caps(true), choice, &source)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let no_color = cli::no_color_requested();
     let input = read_input(&args)?;
 
     // Resolve diagram renderer
@@ -81,18 +101,26 @@ fn run() -> Result<ExitCode> {
         let width = piped_width(std::env::var("COLUMNS").ok().as_deref(), || {
             terminal::size().ok().map(|(w, _)| usize::from(w))
         });
-        let doc_lines = parser::render(&input.text, width, diagram_renderer.as_ref());
+        // Plain text: the mono theme keeps the text markers (back-ticks,
+        // gutters) and links keep their URL.
+        let options = parser::RenderOptions {
+            theme: &theme::Theme::mono(),
+            hyperlinks: false,
+        };
+        let doc_lines = parser::render_with(&input.text, width, diagram_renderer.as_ref(), options);
         return match write_plain(&doc_lines) {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
             other => other.map(|()| ExitCode::SUCCESS).map_err(Into::into),
         };
     }
 
+    let caps = detect_caps(choice == theme::ThemeName::Auto);
+    theme::set_current(theme::resolve(choice, &caps.theme_context()));
     let (width, height) = terminal::size().context("cannot get the terminal size")?;
     let mut pager = pager::Pager::new(
         input.text,
         input.name.as_deref(),
-        no_color,
+        &caps,
         width,
         height,
         diagram_renderer,
@@ -102,6 +130,23 @@ fn run() -> Result<ExitCode> {
     }
     let outcome = pager.run()?;
     Ok(outcome.map_or(ExitCode::SUCCESS, pager::exit_with_signal))
+}
+
+/// Detect the terminal's capabilities from the environment and, with
+/// `query`, ask the terminal for its background and foreground (OSC 11/10).
+/// The query is only sent when stdin and stdout are terminals, colours are
+/// on and the terminal has more than 16 colours.
+fn detect_caps(query: bool) -> termcaps::Caps {
+    let mut caps = termcaps::detect_from_env();
+    if query
+        && !caps.no_color
+        && caps.depth != theme::ColorDepth::Ansi16
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+    {
+        caps.colors = termcaps::query_colors(termcaps::QUERY_TIMEOUT);
+    }
+    caps
 }
 
 fn read_input(args: &cli::Args) -> Result<Input> {

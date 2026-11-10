@@ -1,7 +1,7 @@
 //! Help overlay content.
 
-use crate::style::{SpanStyle, StyledLine, StyledSpan};
-use crossterm::style::Color;
+use crate::style::{StyledLine, StyledSpan};
+use crate::theme::Theme;
 use unicode_width::UnicodeWidthStr;
 
 /// Width of the key column (display cells), so descriptions line up.
@@ -37,26 +37,10 @@ const ENTRIES: &[(&str, &str)] = &[
     ("q / C-c", "Quit"),
 ];
 
-pub fn help_lines() -> Vec<StyledLine> {
-    let title_style = SpanStyle {
-        fg: Some(Color::Rgb {
-            r: 126,
-            g: 178,
-            b: 148,
-        }),
-        bold: true,
-        ..Default::default()
-    };
-    let key_style = SpanStyle {
-        fg: Some(Color::Rgb {
-            r: 210,
-            g: 168,
-            b: 120,
-        }),
-        bold: true,
-        ..Default::default()
-    };
-    let desc_style = SpanStyle::default();
+pub fn help_lines(theme: &Theme) -> Vec<StyledLine> {
+    let title_style = theme.help_title;
+    let key_style = theme.help_key;
+    let desc_style = theme.help_text;
 
     let mut lines = Vec::with_capacity(ENTRIES.len() + 4);
 
@@ -86,10 +70,7 @@ pub fn help_lines() -> Vec<StyledLine> {
     lines.push(StyledLine::empty());
     lines.push(StyledLine::new(vec![StyledSpan::new(
         "  Press Esc, q, h or ? to close",
-        SpanStyle {
-            dim: true,
-            ..Default::default()
-        },
+        theme.muted,
     )]));
 
     lines
@@ -101,7 +82,7 @@ mod tests {
     use super::*;
 
     fn all_text() -> String {
-        help_lines()
+        help_lines(&Theme::dark())
             .iter()
             .map(StyledLine::plain_text)
             .collect::<Vec<_>>()
@@ -110,7 +91,7 @@ mod tests {
 
     #[test]
     fn test_help_non_empty() {
-        assert!(!help_lines().is_empty());
+        assert!(!help_lines(&Theme::dark()).is_empty());
     }
 
     #[test]
@@ -134,7 +115,7 @@ mod tests {
     #[test]
     fn test_help_descriptions_aligned() {
         // Every key/description line starts its description at the same column.
-        let cols: Vec<usize> = help_lines()
+        let cols: Vec<usize> = help_lines(&Theme::dark())
             .iter()
             .filter(|l| l.spans.len() == 2)
             .map(|l| {
@@ -148,7 +129,7 @@ mod tests {
 
     #[test]
     fn test_help_title() {
-        let lines = help_lines();
+        let lines = help_lines(&Theme::dark());
         assert!(lines[0].plain_text().contains("mdless-rs"));
     }
 }

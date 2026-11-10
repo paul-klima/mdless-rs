@@ -1,6 +1,6 @@
 use crate::style::{SpanStyle, StyledLine, StyledSpan};
+use crate::theme::Theme;
 use crate::wrap::{display_width, graphemes, word_wrap};
-use crossterm::style::Color;
 
 /// Represents a collected table ready for rendering.
 pub struct TableState {
@@ -44,31 +44,15 @@ const MIN_COL_WIDTH: usize = 3;
 const TAB_WIDTH: usize = 4;
 const ELLIPSIS: &str = "…";
 
-fn border_style() -> SpanStyle {
-    SpanStyle {
-        fg: Some(Color::Rgb {
-            r: 70,
-            g: 75,
-            b: 80,
-        }),
-        ..Default::default()
-    }
-}
-
-fn header_style() -> SpanStyle {
-    SpanStyle {
-        bold: true,
-        fg: Some(Color::Rgb {
-            r: 130,
-            g: 170,
-            b: 210,
-        }),
-        ..Default::default()
-    }
-}
-
 fn default_style() -> SpanStyle {
     SpanStyle::default()
+}
+
+/// Border and header styles of a table.
+#[derive(Clone, Copy)]
+struct Styles {
+    border: SpanStyle,
+    header: SpanStyle,
 }
 
 /// Render a table to styled lines no wider than `max_width` (`0` = no limit).
@@ -82,7 +66,11 @@ fn default_style() -> SpanStyle {
 /// - If the table does not fit even with every column at `min(natural, 3)` columns,
 ///   it falls back to a stacked layout: each row is printed as wrapped
 ///   `Header: value` lines, rows separated by a rule.
-pub fn render_table(table: &TableState, max_width: usize) -> Vec<StyledLine> {
+pub fn render_table(table: &TableState, max_width: usize, theme: &Theme) -> Vec<StyledLine> {
+    let st = Styles {
+        border: theme.table_border,
+        header: theme.table_header,
+    };
     let num_cols = table.alignments.len();
     if num_cols == 0 {
         return vec![];
@@ -111,10 +99,10 @@ pub fn render_table(table: &TableState, max_width: usize) -> Vec<StyledLine> {
     let overhead = num_cols.saturating_mul(3).saturating_add(1);
     let min_content: usize = natural.iter().map(|&w| w.min(MIN_COL_WIDTH)).sum();
     if overhead.saturating_add(min_content) > limit {
-        return render_stacked(&header, &rows, limit);
+        return render_stacked(&header, &rows, limit, st);
     }
     let col_widths = fit_widths(&natural, limit - overhead);
-    render_boxed(&header, &rows, &col_widths, &table.alignments)
+    render_boxed(&header, &rows, &col_widths, &table.alignments, st)
 }
 
 /// Pad/trim a row to `num_cols` cells and expand tabs/newlines in each cell.
@@ -147,7 +135,7 @@ fn expand_tabs(cell: &[StyledSpan]) -> Vec<StyledSpan> {
                     }
                 }
             }
-            StyledSpan::new(text, span.style)
+            span.with_text(text)
         })
         .collect()
 }
@@ -211,7 +199,7 @@ fn fit_cell(spans: &[StyledSpan], width: usize) -> (Vec<StyledSpan>, usize) {
         for (cluster, w) in graphemes(&span.text) {
             if used + w > budget {
                 if !text.is_empty() {
-                    out.push(StyledSpan::new(text, span.style));
+                    out.push(span.with_text(text));
                 }
                 break 'outer;
             }
@@ -219,7 +207,7 @@ fn fit_cell(spans: &[StyledSpan], width: usize) -> (Vec<StyledSpan>, usize) {
             used += w;
         }
         if !text.is_empty() {
-            out.push(StyledSpan::new(text, span.style));
+            out.push(span.with_text(text));
         }
     }
     out.push(StyledSpan::new(ELLIPSIS, last_style));
@@ -231,24 +219,29 @@ fn render_boxed(
     rows: &[Vec<Vec<StyledSpan>>],
     col_widths: &[usize],
     alignments: &[Alignment],
+    st: Styles,
 ) -> Vec<StyledLine> {
     let mut lines = Vec::with_capacity(rows.len() + 4);
-    lines.push(make_border_line(col_widths, '┌', '┬', '┐'));
+    lines.push(make_border_line(col_widths, ['┌', '┬', '┐'], st.border));
     lines.push(make_data_row(
-        header,
-        col_widths,
-        alignments,
-        header_style(),
+        header, col_widths, alignments, st.header, st.border,
     ));
-    lines.push(make_border_line(col_widths, '├', '┼', '┤'));
+    lines.push(make_border_line(col_widths, ['├', '┼', '┤'], st.border));
     for row in rows {
-        lines.push(make_data_row(row, col_widths, alignments, default_style()));
+        lines.push(make_data_row(
+            row,
+            col_widths,
+            alignments,
+            default_style(),
+            st.border,
+        ));
     }
-    lines.push(make_border_line(col_widths, '└', '┴', '┘'));
+    lines.push(make_border_line(col_widths, ['└', '┴', '┘'], st.border));
     lines
 }
 
-fn make_border_line(col_widths: &[usize], left: char, mid: char, right: char) -> StyledLine {
+fn make_border_line(col_widths: &[usize], glyphs: [char; 3], border: SpanStyle) -> StyledLine {
+    let [left, mid, right] = glyphs;
     let mut s = String::new();
     s.push(left);
     for (i, &w) in col_widths.iter().enumerate() {
@@ -258,7 +251,7 @@ fn make_border_line(col_widths: &[usize], left: char, mid: char, right: char) ->
         }
     }
     s.push(right);
-    StyledLine::new(vec![StyledSpan::new(s, border_style())])
+    StyledLine::new(vec![StyledSpan::new(s, border)])
 }
 
 #[allow(clippy::integer_division)]
@@ -267,8 +260,9 @@ fn make_data_row(
     col_widths: &[usize],
     alignments: &[Alignment],
     cell_style: SpanStyle,
+    border: SpanStyle,
 ) -> StyledLine {
-    let mut spans = vec![StyledSpan::new("│", border_style())];
+    let mut spans = vec![StyledSpan::new("│", border)];
 
     for (i, &col_width) in col_widths.iter().enumerate() {
         let (content, content_width) = cells
@@ -282,13 +276,12 @@ fn make_data_row(
         };
 
         spans.push(StyledSpan::new(" ".repeat(pad_left), cell_style));
-        spans.extend(
-            content
-                .into_iter()
-                .map(|cs| StyledSpan::new(cs.text, cs.style.merge_over(&cell_style))),
-        );
+        spans.extend(content.into_iter().map(|cs| StyledSpan {
+            style: cs.style.merge_over(&cell_style),
+            ..cs
+        }));
         spans.push(StyledSpan::new(" ".repeat(pad_right), cell_style));
-        spans.push(StyledSpan::new("│", border_style()));
+        spans.push(StyledSpan::new("│", border));
     }
 
     StyledLine::new(spans)
@@ -301,6 +294,7 @@ fn render_stacked(
     header: &[Vec<StyledSpan>],
     rows: &[Vec<Vec<StyledSpan>>],
     limit: usize,
+    st: Styles,
 ) -> Vec<StyledLine> {
     let cont_indent = if limit > 4 { 2 } else { 0 };
     let mut lines = Vec::new();
@@ -323,7 +317,10 @@ fn render_stacked(
         for cell in header {
             let spans: Vec<StyledSpan> = cell
                 .iter()
-                .map(|s| StyledSpan::new(s.text.clone(), s.style.merge_over(&header_style())))
+                .map(|s| StyledSpan {
+                    style: s.style.merge_over(&st.header),
+                    ..s.clone()
+                })
                 .collect();
             push_wrapped(&spans, &mut lines);
         }
@@ -333,15 +330,18 @@ fn render_stacked(
     for (r, row) in rows.iter().enumerate() {
         if r > 0 {
             let rule = "─".repeat(limit.min(20));
-            lines.push(StyledLine::new(vec![StyledSpan::new(rule, border_style())]));
+            lines.push(StyledLine::new(vec![StyledSpan::new(rule, st.border)]));
         }
         for (key, value) in header.iter().zip(row) {
             let mut spans: Vec<StyledSpan> = key
                 .iter()
-                .map(|s| StyledSpan::new(s.text.clone(), s.style.merge_over(&header_style())))
+                .map(|s| StyledSpan {
+                    style: s.style.merge_over(&st.header),
+                    ..s.clone()
+                })
                 .collect();
             if cell_width(key) > 0 {
-                spans.push(StyledSpan::new(": ", header_style()));
+                spans.push(StyledSpan::new(": ", st.header));
             }
             spans.extend(value.iter().cloned());
             push_wrapped(&spans, &mut lines);
@@ -367,7 +367,7 @@ mod tests {
             vec![StyledSpan::plain("1")],
         ]];
 
-        let lines = render_table(&table, 80);
+        let lines = render_table(&table, 80, &Theme::dark());
         // Should have: top border, header, separator, 1 data row, bottom border = 5 lines
         assert_eq!(lines.len(), 5);
     }
@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn test_empty_table() {
         let table = TableState::new(vec![]);
-        let lines = render_table(&table, 80);
+        let lines = render_table(&table, 80, &Theme::dark());
         assert!(lines.is_empty());
     }
 
@@ -391,7 +391,7 @@ mod tests {
             vec![StyledSpan::plain("foo")],
         ]];
 
-        let lines = render_table(&table, 40);
+        let lines = render_table(&table, 40, &Theme::dark());
         assert_eq!(lines.len(), 5);
         let rendered: String = lines.iter().map(text).collect::<Vec<_>>().join("\n");
         assert!(rendered.contains("42"));
@@ -410,7 +410,7 @@ mod tests {
             vec![StyledSpan::plain("1")],
         ]];
 
-        let lines = render_table(&table, 40);
+        let lines = render_table(&table, 40, &Theme::dark());
         assert_eq!(lines.len(), 5);
         let rendered: String = lines.iter().map(text).collect::<Vec<_>>().join("\n");
         assert!(rendered.contains("Hi"));
@@ -428,7 +428,7 @@ mod tests {
             vec![StyledSpan::plain("text")],
         ]];
 
-        let lines = render_table(&table, 40);
+        let lines = render_table(&table, 40, &Theme::dark());
         assert!(!lines.is_empty());
         assert_box_table(&lines, 40);
     }
@@ -480,7 +480,7 @@ mod tests {
             &[&["日本語", "これはとても長い説明文です。とても長いです。"]],
         );
         for w in 12..40 {
-            let lines = render_table(&table, w);
+            let lines = render_table(&table, w, &Theme::dark());
             assert_any_layout(&lines, w, w >= 13);
         }
     }
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn test_truncation_uses_ellipsis() {
         let table = make_table(&["Key", "Description"], &[&["a", &"word ".repeat(20)]]);
-        let lines = render_table(&table, 30);
+        let lines = render_table(&table, 30, &Theme::dark());
         assert_box_table(&lines, 30);
         assert!(text(&lines[3]).contains('…'), "{:?}", text(&lines[3]));
     }
@@ -497,7 +497,7 @@ mod tests {
     fn test_shrinks_widest_column_first() {
         let long = "This is a really long cell that needs to be shrunk a lot";
         let table = make_table(&["Num", "Text"], &[&["12345", long]]);
-        let lines = render_table(&table, 40);
+        let lines = render_table(&table, 40, &Theme::dark());
         assert_box_table(&lines, 40);
         assert!(text(&lines[3]).contains("12345"), "{:?}", text(&lines[3]));
     }
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn test_tabs_expanded() {
         let table = make_table(&["A\tB"], &[&["x\ty"]]);
-        let lines = render_table(&table, 80);
+        let lines = render_table(&table, 80, &Theme::dark());
         for l in &lines {
             assert!(!text(l).contains('\t'));
         }
@@ -518,7 +518,7 @@ mod tests {
         let cell = format!("{family}{family} ok \u{2764}\u{FE0F}");
         let table = make_table(&["E", "F"], &[&[&cell, "x"]]);
         for w in [80, 14, 12, 11, 10] {
-            let lines = render_table(&table, w);
+            let lines = render_table(&table, w, &Theme::dark());
             assert_any_layout(&lines, w, w >= 11);
             for l in &lines {
                 let t = text(l);
@@ -542,7 +542,7 @@ mod tests {
             ]],
         );
         for w in 0..120 {
-            let lines = render_table(&table, w);
+            let lines = render_table(&table, w, &Theme::dark());
             assert!(!lines.is_empty() || w == 0);
             for l in &lines {
                 assert!(w == 0 || width(l) <= w, "w={w}: {:?}", text(l));
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn test_narrow_fallback_keeps_content() {
         let table = make_table(&["Name", "Value"], &[&["alpha", "1"], &["beta", "2"]]);
-        let lines = render_table(&table, 8);
+        let lines = render_table(&table, 8, &Theme::dark());
         let all: String = lines.iter().map(text).collect::<Vec<_>>().join("\n");
         for l in &lines {
             assert!(width(l) <= 8, "{:?}", text(l));
@@ -617,7 +617,7 @@ mod tests {
                 .map(|_| (0..rng.below(cols + 1)).map(|_| cell(&mut rng)).collect())
                 .collect();
             let max_width = 1 + rng.below(90);
-            let lines = render_table(&table, max_width);
+            let lines = render_table(&table, max_width, &Theme::dark());
             assert!(!lines.is_empty());
             for l in &lines {
                 assert!(!text(l).contains('\t'));
