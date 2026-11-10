@@ -177,7 +177,7 @@ under `nice -n 10`; use `make NICE= <target>` to run at normal priority.
 
 ## Security
 
-See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for a full security audit report.
+The current security, robustness and performance review is [docs/review/05-security-robustness-performance.md](docs/review/05-security-robustness-performance.md). The original v0.1 audit is kept in [docs/security/](docs/security/2026-03-14-security-audit-v0.1.md).
 
 ## License
 
