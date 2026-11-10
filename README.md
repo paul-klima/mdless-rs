@@ -67,8 +67,65 @@ Fenced code blocks tagged `mermaid` are rendered as diagrams. Supported types:
 | Git graph | `gitGraph` |
 
 Other diagram types (e.g. `pie`, `gantt`) and anything that fails to parse
-fall back to a normal code block, so nothing is lost. Diagrams wider than the
-terminal are clipped at the right edge.
+fall back to a normal code block, so nothing is lost.
+
+### Mermaid support: supported syntax and known limitations
+
+Diagrams are drawn by the [`figurehead`](https://crates.io/crates/figurehead)
+crate. mdless-rs rewrites the source into the subset figurehead handles and
+checks the result. **When a diagram can't be drawn faithfully, the raw
+source is shown as a code block** rather than a broken or incomplete diagram.
+
+Supported beyond plain figurehead:
+
+- **All types:** a YAML front-matter block, `%%` comments and
+  `%%{init}%%` directives are ignored. A bare `flowchart` header is accepted.
+- **Flowcharts:**
+  - Edge labels in all forms: `-->|text|`, `-- text -->`, `-. text .->`,
+    `== text ==>` and `A--text-->B`.
+  - Chains (`A --> B --> C`), `&` groups (`A & B --> C`) and any connector
+    length.
+  - `"quoted"` labels, `<br>` and simple HTML tags (`<b>`, `<i>`, …).
+  - `subgraph … end` is flattened (nodes are kept, the grouping box is not
+    drawn).
+  - `style`/`classDef`/`class`/`linkStyle`/`click`/`direction` lines are
+    ignored.
+- **Sequence diagrams:**
+  - All arrow forms (`->>`, `-->>`, `->`, `-->`, `-)`, `--)`, `-x`, `--x`).
+    The cross head is drawn as a normal arrow.
+  - Hyphenated participant names and `participant`/`actor … as` aliases.
+  - Activation markers (`->>+B`) are accepted.
+  - Self-messages (`A->>A`) are drawn as a loop on the lifeline.
+  - Notes: `Note over A`, `Note over A,B`, `Note left of A` and
+    `Note right of A`, with `<br>` line breaks.
+- **Class diagrams:** the `Class : member` shorthand.
+
+Falls back to the raw source:
+
+- the diagram is wider than the space available (after any quote or list
+  indent);
+- the source is larger than 64 KiB or 2000 lines;
+- figurehead fails or panics. The panic is contained silently and the
+  terminal is not affected;
+- a flowchart statement can't be read, or a node is missing from the output
+  (for example `A <--> B`, or ids figurehead rejects such as `API-GW` in
+  flowcharts);
+- a sequence diagram loses a participant or a message.
+
+Known limitations:
+
+- Labels containing CJK or emoji make figurehead's flowchart, class and
+  participant boxes a little too wide or misaligned. Notes, self-messages and
+  arrow-flow boxes are drawn by mdless-rs and stay aligned.
+- figurehead may shorten edge labels in `LR` flowcharts, overlap labels on
+  edges that converge on one node, and route back-edges awkwardly.
+- Sequence `loop`/`alt`/`opt`/`par`/`rect` blocks, `activate` and
+  `autonumber` are ignored (their messages are still drawn). Notes use the
+  diagram colours, not a separate note colour.
+- Class and state diagrams and git graphs are not checked for content that
+  figurehead silently drops.
+- Labels with nested brackets inside quotes (`A["f(x)"]`) are not supported.
+- Rendering is synchronous and repeats on every resize.
 
 ### Arrow-flow
 

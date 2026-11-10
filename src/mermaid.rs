@@ -1,7 +1,12 @@
-//! Mermaid diagram rendering via the `figurehead` crate.
+//! Mermaid diagram rendering via the `figurehead` crate, plus arrow-flow
+//! step lists drawn as boxes.
 //!
-//! Converts mermaid source into styled terminal lines. Returns `None`
-//! on parse/render failure so the caller can fall back to plain code display.
+//! Pipeline: budget check → [`preprocess_mermaid`] (rewrite the source into
+//! the subset figurehead handles, per diagram type) → `figurehead::render`
+//! inside [`catch_silently`] → validation (flowchart nodes, sequence
+//! participants/messages) and sequence overlays (notes, self-messages) →
+//! width check → styled lines. Every step returns `None` when the diagram
+//! cannot be shown faithfully, and the caller then shows the raw code block.
 
 use crate::parser::sanitize_control_chars;
 use crate::style::{SpanStyle, StyledLine, StyledSpan};
