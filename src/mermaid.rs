@@ -37,6 +37,10 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     // the (terminal-restoring) panic hook, then fall back to raw code.
     let rendered = catch_silently(|| figurehead::render(&prepared.source))?.ok()?;
 
+    if !flowchart_complete(&prepared, &rendered) {
+        return None;
+    }
+
     let rows: Vec<Row> = match &prepared.sequence {
         Some(info) => overlay_sequence(&rendered, info)?,
         None => rendered
@@ -94,6 +98,21 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
         lines.push(StyledLine::new(spans));
     }
     Some(lines)
+}
+
+/// Did figurehead keep every flowchart node? figurehead skips statements it
+/// cannot parse and still returns `Ok`, so a diagram could silently lose
+/// nodes and edges (review F5). Checks that every statement was readable
+/// and that the first word of each node's text (first 10 characters, since
+/// long labels are wrapped) appears in the output.
+fn flowchart_complete(prepared: &Prepared, rendered: &str) -> bool {
+    !prepared.unreadable
+        && prepared.expected.iter().all(|text| {
+            text.split_whitespace().next().is_none_or(|word| {
+                let end = word.char_indices().nth(10).map_or(word.len(), |(i, _)| i);
+                rendered.contains(&word[..end])
+            })
+        })
 }
 
 /// Serializes panic-hook swaps so concurrent callers (tests run in
@@ -331,6 +350,12 @@ pub struct Prepared {
     /// Sequence diagrams only: data for validation and note/self-message
     /// overlays.
     pub sequence: Option<SequenceInfo>,
+    /// Flowcharts: node texts (label, or id) that must show up in
+    /// figurehead's output; a missing one means figurehead dropped it.
+    pub expected: Vec<String>,
+    /// Flowcharts: a statement could not be read, so figurehead would most
+    /// likely drop it silently.
+    pub unreadable: bool,
 }
 
 /// What preprocessing learned about a sequence diagram.
@@ -477,16 +502,13 @@ pub fn preprocess_mermaid(source: &str) -> Prepared {
     match diagram_keyword(source) {
         "classDiagram" => Prepared {
             source: preprocess_class_diagram(source),
-            sequence: None,
+            ..Prepared::default()
         },
-        "flowchart" | "graph" => Prepared {
-            source: preprocess_flowchart(source),
-            sequence: None,
-        },
+        "flowchart" | "graph" => preprocess_flowchart(source),
         "sequenceDiagram" => preprocess_sequence(source),
         _ => Prepared {
             source: source.to_owned(),
-            sequence: None,
+            ..Prepared::default()
         },
     }
 }
@@ -567,6 +589,7 @@ fn preprocess_sequence(source: &str) -> Prepared {
     Prepared {
         source: out.join("\n"),
         sequence: Some(info),
+        ..Prepared::default()
     }
 }
 
@@ -953,10 +976,14 @@ fn preprocess_class_diagram(source: &str) -> String {
 ///   `-->|text|` form;
 /// - strips double quotes (`A["label"]` → `A[label]`).
 ///
-/// Lines that cannot be tokenized are passed through unchanged (minus
-/// quotes) so figurehead can still try them.
-fn preprocess_flowchart(source: &str) -> String {
+/// Statements that cannot be tokenized are passed through unchanged (minus
+/// quotes) and flagged in [`Prepared::unreadable`]; the node texts of the
+/// others are collected in [`Prepared::expected`] (review F5).
+fn preprocess_flowchart(source: &str) -> Prepared {
+    let mut prepared = Prepared::default();
     let mut out: Vec<String> = Vec::new();
+    // (id, displayed text) in first-mention order; a label wins over the id
+    let mut nodes: Vec<(String, String)> = Vec::new();
     let mut subgraph_depth: usize = 0;
 
     for line in source.lines() {
@@ -995,13 +1022,34 @@ fn preprocess_flowchart(source: &str) -> String {
             if is_flowchart_directive(word) {
                 continue;
             }
-            for edge in convert_edge_labels(statement) {
-                out.push(format!("    {}", edge.replace('"', "")));
+            let lines = if let Some(parsed) = parse_flow_statement(statement) {
+                for node in parsed.groups.iter().flatten() {
+                    match nodes.iter_mut().find(|(id, _)| id == node.id) {
+                        Some((_, shown)) => {
+                            if let Some(label) = &node.label {
+                                shown.clone_from(label);
+                            }
+                        }
+                        None => nodes.push((
+                            node.id.to_owned(),
+                            node.label.clone().unwrap_or_else(|| node.id.to_owned()),
+                        )),
+                    }
+                }
+                flow_statement_lines(&parsed)
+            } else {
+                prepared.unreadable = true;
+                vec![statement.to_owned()]
+            };
+            for line in lines {
+                out.push(format!("    {}", line.replace('"', "")));
             }
         }
     }
 
-    out.join("\n")
+    prepared.source = out.join("\n");
+    prepared.expected = nodes.into_iter().map(|(_, shown)| shown).collect();
+    prepared
 }
 
 /// Statements figurehead cannot use (styling, interaction, sub-layout).
@@ -1085,8 +1133,10 @@ fn is_simple_html_tag(tag: &str) -> bool {
 struct FlowNode<'a> {
     /// Full source text of the reference (id, shape, class suffix).
     text: &'a str,
-    /// Text figurehead displays: the label, or the id when there is none.
-    display: String,
+    /// Node id.
+    id: &'a str,
+    /// Shape label (quotes removed), if the reference has a shape.
+    label: Option<String>,
 }
 
 /// One edge between two node groups.
@@ -1112,10 +1162,15 @@ struct FlowStatement<'a> {
 /// `A -- yes --> B -- no --> C` becomes `A -->|yes| B` and `B -->|no| C`;
 /// `A[foo -- bar] --> B` is left alone because `--` inside brackets or
 /// quotes is label text, not an edge.
+#[cfg(test)]
 fn convert_edge_labels(statement: &str) -> Vec<String> {
-    let Some(parsed) = parse_flow_statement(statement) else {
-        return vec![statement.to_owned()];
-    };
+    parse_flow_statement(statement)
+        .map_or_else(|| vec![statement.to_owned()], |p| flow_statement_lines(&p))
+}
+
+/// Emit a parsed statement as one `from connector|label| to` line per edge
+/// (or one line per node for a statement without edges).
+fn flow_statement_lines(parsed: &FlowStatement<'_>) -> Vec<String> {
     if parsed.edges.is_empty() {
         return parsed
             .groups
@@ -1216,20 +1271,20 @@ fn parse_flow_node(s: &str, pos: usize) -> Option<(FlowNode<'_>, usize)> {
         return None;
     }
     let id = &s[start..i];
-    let mut display = id.to_owned();
+    let mut label = None;
 
     if let Some(&open) = bytes.get(i)
         && matches!(open, b'[' | b'(' | b'{' | b'>')
     {
         let end = shape_end(s, i)?;
         let inner = &s[i..end];
-        display.clear();
-        display.push_str(
+        label = Some(
             inner
                 .trim_start_matches(['[', '(', '{', '>', '/', '\\'])
                 .trim_end_matches([']', ')', '}', '/', '\\'])
                 .replace('"', "")
-                .trim(),
+                .trim()
+                .to_owned(),
         );
         i = end;
     }
@@ -1245,7 +1300,8 @@ fn parse_flow_node(s: &str, pos: usize) -> Option<(FlowNode<'_>, usize)> {
     Some((
         FlowNode {
             text: &s[start..i],
-            display,
+            id,
+            label,
         },
         i,
     ))
@@ -1868,7 +1924,7 @@ mod tests {
     #[test]
     fn test_preprocess_flowchart_strips_quotes() {
         let source = "flowchart TD\n    A[\"Stripe API response\"] --> B[\"lpms.json processing\"]";
-        let result = preprocess_flowchart(source);
+        let result = preprocess_flowchart(source).source;
         assert!(result.contains("A[Stripe API response]"));
         assert!(result.contains("B[lpms.json processing]"));
         assert!(!result.contains('"'));
@@ -1877,7 +1933,7 @@ mod tests {
     #[test]
     fn test_preprocess_flowchart_replaces_newline_literal() {
         let source = "flowchart TD\n    A[\"line1\\nline2\\nline3\"]";
-        let result = preprocess_flowchart(source);
+        let result = preprocess_flowchart(source).source;
         assert!(result.contains("A[line1 line2 line3]"));
         assert!(!result.contains("\\n"));
     }
@@ -1885,7 +1941,7 @@ mod tests {
     #[test]
     fn test_preprocess_flowchart_strips_style_directives() {
         let source = "flowchart TD\n    A[Start] --> B[End]\n    style A fill:#ff9900,color:#000\n    classDef highlight fill:#cc3300\n    linkStyle 0 stroke:#ff3\n    class B highlight";
-        let result = preprocess_flowchart(source);
+        let result = preprocess_flowchart(source).source;
         assert!(result.contains("A[Start] --> B[End]"));
         assert!(!result.contains("style A"));
         assert!(!result.contains("classDef"));
@@ -1896,7 +1952,7 @@ mod tests {
     #[test]
     fn test_preprocess_flowchart_passthrough_no_quotes() {
         let source = "flowchart TD\n    A[Start] --> B[End]";
-        let result = preprocess_flowchart(source);
+        let result = preprocess_flowchart(source).source;
         assert_eq!(result, source);
     }
 
@@ -2163,13 +2219,13 @@ mod flowchart_tests {
     #[test]
     fn preprocess_strips_subgraphs_directives_and_comments() {
         let src = "flowchart LR\n  %% comment\n  subgraph one [First]\n    direction TB\n    A --> B\n  end\n  click A call\n  B --> C";
-        let out = preprocess_flowchart(src);
+        let out = preprocess_flowchart(src).source;
         assert_eq!(out, "flowchart LR\n    A --> B\n    B --> C");
     }
 
     #[test]
     fn preprocess_splits_semicolons_outside_labels() {
-        let out = preprocess_flowchart("graph TD; A[a;b]-->B; B-->C;");
+        let out = preprocess_flowchart("graph TD; A[a;b]-->B; B-->C;").source;
         assert_eq!(out, "graph TD\n    A[a;b] --> B\n    B --> C");
     }
 
@@ -2792,5 +2848,42 @@ mod perf_tests {
             let (_, t) = timed(|| preprocess_mermaid(src));
             assert!(t < BUDGET, "{:?}… took {t:?}", &src[..20]);
         }
+    }
+}
+
+/// Tests for detecting content figurehead silently drops (review F5).
+#[cfg(test)]
+mod completeness_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_statement_falls_back() {
+        // figurehead drops `B <--> C` without an error
+        assert!(render_mermaid("flowchart LR\n    A --> B\n    B <--> C", 100).is_none());
+    }
+
+    #[test]
+    fn node_figurehead_drops_falls_back() {
+        // figurehead's identifiers cannot contain `-`, so this edge vanishes
+        assert!(render_mermaid("flowchart LR\n    A --> B\n    API-GW --> C", 100).is_none());
+    }
+
+    #[test]
+    fn complete_diagrams_still_render() {
+        for src in [
+            "flowchart TD\n    A{Decision?} -->|yes| B((circle))\n    A -->|no| C>flag]\n    C --> D[(db)]\n    B --> E{{hex}}",
+            "flowchart LR\n    A[This is a very long label that goes on and on] --> B[short]",
+            "graph TD\n    A[\"Stripe API response: status = processing\"] --> B --> C",
+            "flowchart TD\n    A:::warn --> B\n    classDef warn fill:#f00\n    click A callback",
+        ] {
+            assert!(render_mermaid(src, 120).is_some(), "{src}");
+        }
+    }
+
+    #[test]
+    fn expected_texts_come_from_labels_or_ids() {
+        let p = preprocess_mermaid("flowchart LR\n    A[Start here] --> B\n    C");
+        assert_eq!(p.expected, vec!["Start here", "B", "C"]);
+        assert!(!p.unreadable);
     }
 }
