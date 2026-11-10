@@ -1262,8 +1262,7 @@ mod tests {
     }
 
     /// Colours belong in themes: no `Color::Rgb` in the non-test code of
-    /// any other module (mermaid.rs uses named colours that the parser
-    /// remaps).
+    /// any other module (diagrams get their styles from the theme).
     #[test]
     fn test_no_rgb_literals_outside_theme() {
         let sources = [
@@ -1271,6 +1270,7 @@ mod tests {
             ("highlight.rs", include_str!("highlight.rs")),
             ("info.rs", include_str!("info.rs")),
             ("main.rs", include_str!("main.rs")),
+            ("mermaid.rs", include_str!("mermaid.rs")),
             ("pager.rs", include_str!("pager.rs")),
             ("parser.rs", include_str!("parser.rs")),
             ("style.rs", include_str!("style.rs")),

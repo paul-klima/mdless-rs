@@ -9,12 +9,18 @@
 //! cannot be shown faithfully, and the caller then shows the raw code block.
 
 use crate::parser::sanitize_control_chars;
-use crate::style::{SpanStyle, StyledLine, StyledSpan};
+use crate::style::{StyledLine, StyledSpan};
+use crate::theme::DiagramStyles;
 use crate::wrap::word_wrap;
-use crossterm::style::Color;
 use regex::Regex;
 use std::sync::LazyLock;
 use unicode_width::UnicodeWidthChar;
+
+/// Diagram styles for tests (the `dark` theme's).
+#[cfg(test)]
+pub fn test_styles() -> DiagramStyles {
+    crate::theme::Theme::dark().diagram
+}
 
 /// Largest mermaid source handed to figurehead (bytes); bigger blocks are
 /// shown as raw code. Bounds figurehead's time and memory (review S7).
@@ -32,7 +38,11 @@ fn within_budget(source: &str) -> bool {
 /// Returns `Some(lines)` on success (including a "mermaid" label as the first line),
 /// or `None` if figurehead cannot parse/render the input (or panics, or the
 /// output is missing content), so the caller can show the raw source.
-pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
+pub fn render_mermaid(
+    source: &str,
+    width: usize,
+    styles: &DiagramStyles,
+) -> Option<Vec<StyledLine>> {
     if !within_budget(source) {
         return None;
     }
@@ -68,25 +78,14 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
         return None;
     }
 
-    let label_style = SpanStyle {
-        fg: Some(Color::DarkGrey),
-        dim: true,
-        ..Default::default()
-    };
     let style_of = |role: Role| match role {
-        Role::Text => SpanStyle {
-            fg: Some(Color::Cyan),
-            ..Default::default()
-        },
-        Role::Line => SpanStyle {
-            fg: Some(Color::DarkGrey),
-            ..Default::default()
-        },
+        Role::Text => styles.node,
+        Role::Line => styles.line,
     };
 
     let mut lines = vec![StyledLine::new(vec![StyledSpan::new(
         "mermaid",
-        label_style,
+        styles.caption,
     )])];
     for row in rows {
         let mut remaining = width;
@@ -257,12 +256,16 @@ pub fn is_arrow_flow(source: &str) -> bool {
 /// Returns `Some(lines)` if the source is detected as an arrow-flow,
 /// or `None` if it doesn't match the heuristic or `width` is too narrow
 /// for even a one-character box.
-pub fn render_arrow_flow(source: &str, width: usize) -> Option<Vec<StyledLine>> {
+pub fn render_arrow_flow(
+    source: &str,
+    width: usize,
+    styles: &DiagramStyles,
+) -> Option<Vec<StyledLine>> {
     if !within_budget(source) || !is_arrow_flow(source) {
         return None;
     }
     let steps = parse_arrow_flow(source)?;
-    render_boxes(&steps, width)
+    render_boxes(&steps, width, styles)
 }
 
 /// Narrowest box worth drawing: borders, padding and a few text columns.
@@ -272,19 +275,12 @@ const MIN_FLOW_WIDTH: usize = 8;
 ///
 /// The first step is the title, the rest are flow steps. Labels wider than
 /// the available width are word-wrapped inside their box (never clipped).
-fn render_boxes(steps: &[String], width: usize) -> Option<Vec<StyledLine>> {
+fn render_boxes(steps: &[String], width: usize, styles: &DiagramStyles) -> Option<Vec<StyledLine>> {
     if width < MIN_FLOW_WIDTH || steps.is_empty() {
         return None;
     }
-    let label_style = SpanStyle {
-        fg: Some(Color::DarkGrey),
-        dim: true,
-        ..Default::default()
-    };
-    let box_style = SpanStyle {
-        fg: Some(Color::Cyan),
-        ..Default::default()
-    };
+    let label_style = styles.caption;
+    let box_style = styles.node;
     let line = |text: String| StyledLine::new(vec![StyledSpan::new(text, box_style)]);
 
     // `│ text │`: 4 columns of borders and padding
@@ -1511,7 +1507,7 @@ mod tests {
     #[test]
     fn test_render_simple_flowchart() {
         let source = "graph TD;\n    A-->B;";
-        let result = render_mermaid(source, 80);
+        let result = render_mermaid(source, 80, &test_styles());
         assert!(
             result.is_some(),
             "simple flowchart should render successfully"
@@ -1526,7 +1522,7 @@ mod tests {
     #[test]
     fn test_render_invalid_mermaid_returns_none() {
         let source = "this is not valid mermaid syntax at all !!!@@@";
-        let result = render_mermaid(source, 80);
+        let result = render_mermaid(source, 80, &test_styles());
         assert!(result.is_none(), "invalid mermaid should return None");
     }
 
@@ -1534,7 +1530,7 @@ mod tests {
     fn test_width_truncation() {
         let source = "graph LR;\n    A-->B;\n    B-->C;\n    C-->D;\n    D-->E;";
         let width = 40;
-        let result = render_mermaid(source, width);
+        let result = render_mermaid(source, width, &test_styles());
         if let Some(lines) = result {
             for line in &lines {
                 assert!(
@@ -1692,7 +1688,7 @@ mod tests {
     #[test]
     fn test_render_arrow_flow_basic() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
-        let result = render_arrow_flow(source, 80);
+        let result = render_arrow_flow(source, 80, &test_styles());
         assert!(result.is_some());
         let lines = result.unwrap();
         assert!(lines[0].plain_text().contains("flow"));
@@ -1712,14 +1708,14 @@ mod tests {
     #[test]
     fn test_render_arrow_flow_not_detected() {
         let source = "just some\nplain text\nno arrows here";
-        assert!(render_arrow_flow(source, 80).is_none());
+        assert!(render_arrow_flow(source, 80, &test_styles()).is_none());
     }
 
     #[test]
     fn test_render_arrow_flow_width_respected() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
         let width = 40;
-        let lines = render_arrow_flow(source, width).expect("fits in 40 columns");
+        let lines = render_arrow_flow(source, width, &test_styles()).expect("fits in 40 columns");
         {
             for line in &lines {
                 assert!(
@@ -1736,7 +1732,7 @@ mod tests {
     #[test]
     fn test_render_arrow_flow_last_box_no_connector() {
         let source = "Title\n-> step1\n-> step2\n-> last";
-        let result = render_arrow_flow(source, 80);
+        let result = render_arrow_flow(source, 80, &test_styles());
         assert!(result.is_some());
         let lines = result.unwrap();
         let all_text: String = lines
@@ -1754,7 +1750,7 @@ mod tests {
     #[test]
     fn test_render_arrow_flow_firebase_example() {
         let source = "Firebase Auth (signIn/signUp)\n    \u{2192} getIdToken()\n    \u{2192} Bearer token in prepareHeaders\n    \u{2192} API calls to app-api.example.com\n    \u{2192} baseQueryWithReauth handles token refresh";
-        let result = render_arrow_flow(source, 80);
+        let result = render_arrow_flow(source, 80, &test_styles());
         assert!(result.is_some());
         let lines = result.unwrap();
         let all_text: String = lines
@@ -1778,7 +1774,7 @@ mod tests {
     #[test]
     fn test_render_mermaid_with_notes_and_br() {
         let source = "sequenceDiagram\n    participant A\n    participant B\n    A->>B: hello<br/>world\n    Note over A: thinking<br/>hard\n    B-->>A: reply";
-        let result = render_mermaid(source, 120);
+        let result = render_mermaid(source, 120, &test_styles());
         assert!(result.is_some(), "sequence with notes should render");
         let all_text: String = result
             .unwrap()
@@ -1793,7 +1789,7 @@ mod tests {
     #[test]
     fn test_render_mermaid_br_stripped_from_messages() {
         let source = "sequenceDiagram\n    A->>B: first<br/>second\n    B-->>A: third<br/>fourth\n    A->>B: fifth";
-        let result = render_mermaid(source, 120);
+        let result = render_mermaid(source, 120, &test_styles());
         assert!(result.is_some());
         let all_text: String = result
             .unwrap()
@@ -1819,7 +1815,7 @@ mod tests {
     API-->>SDK: status processing
     SDK-->>Webapp: PaymentIntent result
     Webapp-->>User: Handle result";
-        let result = render_mermaid(source, 120);
+        let result = render_mermaid(source, 120, &test_styles());
         assert!(result.is_some(), "SEPA sequence should render");
         let lines = result.unwrap();
         assert!(lines.len() > 5, "should produce multiple lines");
@@ -1836,7 +1832,7 @@ mod tests {
     #[test]
     fn test_firebase_arrow_flow() {
         let source = "Firebase Auth (signIn/signUp)\n    → getIdToken()\n    → Bearer token in prepareHeaders\n    → API calls to app-api.example.com\n    → baseQueryWithReauth handles token refresh";
-        let result = render_arrow_flow(source, 80);
+        let result = render_arrow_flow(source, 80, &test_styles());
         assert!(result.is_some(), "Firebase flow should render");
         let lines = result.unwrap();
         let all_text: String = lines
@@ -1855,7 +1851,7 @@ mod tests {
     #[test]
     fn test_render_class_diagram() {
         let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish\n    Animal : +int age\n    Animal : +String gender\n    Duck : +String beakColor\n    Duck : +swim()";
-        let result = render_mermaid(source, 80);
+        let result = render_mermaid(source, 80, &test_styles());
         assert!(
             result.is_some(),
             "classDiagram with shorthand should render successfully"
@@ -1964,7 +1960,7 @@ mod tests {
     #[test]
     fn test_render_flowchart_with_quoted_labels() {
         let source = "flowchart TD\n    A[\"Start here\"] --> B[\"End here\"]";
-        let result = render_mermaid(source, 80);
+        let result = render_mermaid(source, 80, &test_styles());
         assert!(
             result.is_some(),
             "flowchart with quoted labels should render"
@@ -1988,7 +1984,7 @@ mod tests {
     #[test]
     fn test_render_sequence_with_self_messages() {
         let source = "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>User: Select SEPA\n    User->>Webapp: confirmPayment\n    Webapp-->>User: result";
-        let result = render_mermaid(source, 120);
+        let result = render_mermaid(source, 120, &test_styles());
         assert!(
             result.is_some(),
             "sequence with self-messages should render (not panic)"
@@ -2021,7 +2017,7 @@ mod flowchart_tests {
     use super::*;
 
     fn render_text(source: &str, width: usize) -> Option<String> {
-        render_mermaid(source, width).map(|lines| {
+        render_mermaid(source, width, &test_styles()).map(|lines| {
             lines
                 .iter()
                 .map(StyledLine::plain_text)
@@ -2302,7 +2298,7 @@ mod panic_tests {
 
     #[test]
     fn panic_falls_back_to_none() {
-        assert!(render_mermaid(PANICS, 80).is_none());
+        assert!(render_mermaid(PANICS, 80, &test_styles()).is_none());
     }
 
     #[test]
@@ -2344,7 +2340,7 @@ mod sequence_tests {
     use std::fmt::Write as _;
 
     fn render_lines(source: &str, width: usize) -> Vec<String> {
-        render_mermaid(source, width)
+        render_mermaid(source, width, &test_styles())
             .expect("diagram should render")
             .iter()
             .map(StyledLine::plain_text)
@@ -2560,8 +2556,13 @@ mod sequence_tests {
 
     #[test]
     fn note_border_uses_line_role() {
-        let styled =
-            render_mermaid("sequenceDiagram\n    A->>B: m\n    Note over A: n", 80).unwrap();
+        let ds = test_styles();
+        let styled = render_mermaid(
+            "sequenceDiagram\n    A->>B: m\n    Note over A: n",
+            80,
+            &test_styles(),
+        )
+        .unwrap();
         let row = styled
             .iter()
             .find(|l| l.plain_text().contains("│ n"))
@@ -2569,12 +2570,12 @@ mod sequence_tests {
         assert!(
             row.spans
                 .iter()
-                .any(|s| s.text.contains('│') && s.style.fg == Some(Color::DarkGrey))
+                .any(|s| s.text.contains('│') && s.style == ds.line)
         );
         assert!(
             row.spans
                 .iter()
-                .any(|s| s.text.contains('n') && s.style.fg == Some(Color::Cyan))
+                .any(|s| s.text.contains('n') && s.style == ds.node)
         );
     }
 
@@ -2653,7 +2654,7 @@ mod class_tests {
     use super::*;
 
     fn render_text(source: &str) -> String {
-        render_mermaid(source, 200)
+        render_mermaid(source, 200, &test_styles())
             .expect("class diagram should render")
             .iter()
             .map(StyledLine::plain_text)
@@ -2695,8 +2696,11 @@ mod width_tests {
 
     #[test]
     fn diagram_wider_than_width_falls_back() {
-        assert!(render_mermaid(WIDE, 30).is_none(), "must not clip silently");
-        let lines = render_mermaid(WIDE, 200).unwrap();
+        assert!(
+            render_mermaid(WIDE, 30, &test_styles()).is_none(),
+            "must not clip silently"
+        );
+        let lines = render_mermaid(WIDE, 200, &test_styles()).unwrap();
         let text: String = lines.iter().map(StyledLine::plain_text).collect();
         assert!(text.contains("Echo"));
     }
@@ -2708,7 +2712,7 @@ mod width_tests {
                 WIDE,
                 "sequenceDiagram\n    A->>B: hello\n    Note over B: a long note text",
             ] {
-                if let Some(lines) = render_mermaid(src, width) {
+                if let Some(lines) = render_mermaid(src, width, &test_styles()) {
                     for l in &lines[1..] {
                         assert!(l.display_width <= width, "{width}: {}", l.plain_text());
                     }
@@ -2720,7 +2724,7 @@ mod width_tests {
     #[test]
     fn arrow_flow_wraps_labels_inside_boxes() {
         let src = "Deploy pipeline\n-> build the release binary with all features\n-> run the complete integration test suite\n-> publish";
-        let lines = render_arrow_flow(src, 20).expect("should wrap, not give up");
+        let lines = render_arrow_flow(src, 20, &test_styles()).expect("should wrap, not give up");
         let mut words = String::new();
         for l in &lines {
             assert!(l.display_width <= 20, "{}", l.plain_text());
@@ -2750,7 +2754,7 @@ mod width_tests {
     fn arrow_flow_wide_chars_keep_borders_aligned() {
         let src = "標題\n-> 日本語のステップ\n-> 🎉 party time\n-> done";
         for width in [80, 14] {
-            let lines = render_arrow_flow(src, width).unwrap();
+            let lines = render_arrow_flow(src, width, &test_styles()).unwrap();
             let widths: Vec<usize> = lines[1..]
                 .iter()
                 .filter(|l| l.plain_text().starts_with(['┌', '│', '└']))
@@ -2766,7 +2770,7 @@ mod width_tests {
 
     #[test]
     fn arrow_flow_too_narrow_falls_back() {
-        assert!(render_arrow_flow("T\n-> a\n-> b\n-> c", 4).is_none());
+        assert!(render_arrow_flow("T\n-> a\n-> b\n-> c", 4, &test_styles()).is_none());
     }
 
     fn doc_text(lines: &[DocumentLine]) -> Vec<String> {
@@ -2813,13 +2817,13 @@ mod perf_tests {
         for i in 0..5000 {
             writeln!(src, "    N{i} --> N{}", i + 1).unwrap();
         }
-        let (r, t) = timed(|| render_mermaid(&src, 200));
+        let (r, t) = timed(|| render_mermaid(&src, 200, &test_styles()));
         assert!(r.is_none(), "over the line budget: raw code");
         assert!(t < Duration::from_millis(100), "{t:?}");
 
         let big_line = format!("graph LR\n    A[{}]", "x".repeat(MAX_SOURCE_BYTES));
         assert!(
-            render_mermaid(&big_line, 200).is_none(),
+            render_mermaid(&big_line, 200, &test_styles()).is_none(),
             "over the byte budget"
         );
     }
@@ -2830,7 +2834,7 @@ mod perf_tests {
         for i in 0..200 {
             writeln!(src, "    N{i} --> N{}", i + 1).unwrap();
         }
-        let (r, t) = timed(|| render_mermaid(&src, 200));
+        let (r, t) = timed(|| render_mermaid(&src, 200, &test_styles()));
         assert!(r.is_some());
         assert!(t < BUDGET, "{t:?}");
     }
@@ -2864,13 +2868,27 @@ mod completeness_tests {
     #[test]
     fn unreadable_statement_falls_back() {
         // figurehead drops `B <--> C` without an error
-        assert!(render_mermaid("flowchart LR\n    A --> B\n    B <--> C", 100).is_none());
+        assert!(
+            render_mermaid(
+                "flowchart LR\n    A --> B\n    B <--> C",
+                100,
+                &test_styles()
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn node_figurehead_drops_falls_back() {
         // figurehead's identifiers cannot contain `-`, so this edge vanishes
-        assert!(render_mermaid("flowchart LR\n    A --> B\n    API-GW --> C", 100).is_none());
+        assert!(
+            render_mermaid(
+                "flowchart LR\n    A --> B\n    API-GW --> C",
+                100,
+                &test_styles()
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2881,7 +2899,7 @@ mod completeness_tests {
             "graph TD\n    A[\"Stripe API response: status = processing\"] --> B --> C",
             "flowchart TD\n    A:::warn --> B\n    classDef warn fill:#f00\n    click A callback",
         ] {
-            assert!(render_mermaid(src, 120).is_some(), "{src}");
+            assert!(render_mermaid(src, 120, &test_styles()).is_some(), "{src}");
         }
     }
 
