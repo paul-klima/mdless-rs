@@ -1,4 +1,4 @@
-use crate::style::{SpanStyle, StyledLine, StyledSpan};
+use crate::style::{StyledLine, StyledSpan};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const ZWJ: char = '\u{200D}';
@@ -63,17 +63,18 @@ pub fn display_width(text: &str) -> usize {
     graphemes(text).iter().map(|&(_, w)| w).sum()
 }
 
-/// A piece of a word: one cluster with its style.
+/// A piece of a word: one cluster with the span it came from (for the
+/// style and link).
 struct Piece<'a> {
     text: &'a str,
     width: usize,
-    style: SpanStyle,
+    span: &'a StyledSpan,
 }
 
 enum Token<'a> {
     /// A run of non-whitespace clusters, possibly spanning several styled spans.
     Word(Vec<Piece<'a>>),
-    Space(SpanStyle),
+    Space(&'a StyledSpan),
     Newline,
 }
 
@@ -87,7 +88,7 @@ fn tokenize(spans: &[StyledSpan]) -> Vec<Token<'_>> {
                     if !word.is_empty() {
                         tokens.push(Token::Word(std::mem::take(&mut word)));
                     }
-                    tokens.push(Token::Space(span.style));
+                    tokens.push(Token::Space(span));
                 }
                 "\n" => {
                     if !word.is_empty() {
@@ -98,7 +99,7 @@ fn tokenize(spans: &[StyledSpan]) -> Vec<Token<'_>> {
                 _ => word.push(Piece {
                     text: cluster,
                     width,
-                    style: span.style,
+                    span,
                 }),
             }
         }
@@ -118,10 +119,12 @@ struct LineBuilder {
 }
 
 impl LineBuilder {
-    fn push(&mut self, text: &str, width: usize, style: SpanStyle) {
+    fn push(&mut self, text: &str, width: usize, src: &StyledSpan) {
         match self.spans.last_mut() {
-            Some(last) if last.style == style => last.text.push_str(text),
-            _ => self.spans.push(StyledSpan::new(text, style)),
+            Some(last) if last.same_format(src.style, src.link.as_ref()) => {
+                last.text.push_str(text);
+            }
+            _ => self.spans.push(src.with_text(text)),
         }
         self.width = self.width.saturating_add(width);
     }
@@ -174,12 +177,12 @@ pub fn word_wrap(
                 out.break_line();
                 after_soft_wrap = false;
             }
-            Token::Space(style) => {
+            Token::Space(src) => {
                 if after_soft_wrap {
                     continue;
                 }
                 if out.width.saturating_add(1) <= max_width {
-                    out.push(" ", 1, style);
+                    out.push(" ", 1, src);
                 } else if !out.spans.is_empty() {
                     out.break_line();
                     after_soft_wrap = true;
@@ -203,7 +206,7 @@ pub fn word_wrap(
                     if out.width.saturating_add(p.width) > max_width && !out.spans.is_empty() {
                         out.break_line();
                     }
-                    out.push(p.text, p.width, p.style);
+                    out.push(p.text, p.width, p.span);
                 }
             }
         }
@@ -222,6 +225,24 @@ pub fn word_wrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wrap_keeps_links() {
+        let mut link = StyledSpan::plain("click this link");
+        link.link = crate::style::hyperlink_target("https://example.com");
+        let spans = vec![StyledSpan::plain("go "), link, StyledSpan::plain(" now")];
+        let lines = word_wrap(&spans, 10, 0, 0);
+        assert!(lines.len() > 1);
+        for line in &lines {
+            for span in &line.spans {
+                let linked = span.link.is_some();
+                let is_link_text = ["click", "this", "link"]
+                    .iter()
+                    .any(|w| span.text.contains(w));
+                assert_eq!(linked, is_link_text, "{:?}", span.text);
+            }
+        }
+    }
 
     #[test]
     fn test_no_wrap_needed() {

@@ -207,6 +207,78 @@ impl fmt::Display for ColorDepth {
     }
 }
 
+/// Channel levels of the xterm 6×6×6 colour cube (indices 16..=231).
+const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+fn distance2(a: Rgb, b: Rgb) -> u32 {
+    let d = |x: u8, y: u8| u32::from(x.abs_diff(y)).pow(2);
+    d(a.r, b.r) + d(a.g, b.g) + d(a.b, b.b)
+}
+
+/// Index of the nearest cube level for one channel.
+fn cube_index(v: u8) -> u8 {
+    let mut best = 0u8;
+    for (i, &level) in (0u8..).zip(CUBE_LEVELS.iter()) {
+        if level.abs_diff(v) < CUBE_LEVELS[usize::from(best)].abs_diff(v) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The nearest xterm-256 palette index: the 6×6×6 cube (16..=231) or the
+/// greyscale ramp (232..=255), whichever is closer.
+#[allow(clippy::integer_division)]
+pub fn quantize_256(c: Rgb) -> u8 {
+    let (ri, gi, bi) = (cube_index(c.r), cube_index(c.g), cube_index(c.b));
+    let level = |i: u8| CUBE_LEVELS[usize::from(i)];
+    let cube = Rgb::new(level(ri), level(gi), level(bi));
+    let cube_idx = 16 + 36 * ri + 6 * gi + bi;
+
+    // Grey ramp: 232 + i is 8 + 10 i.
+    let avg = (u16::from(c.r) + u16::from(c.g) + u16::from(c.b)) / 3;
+    let gi_ramp = u8::try_from(avg.saturating_sub(3) / 10)
+        .unwrap_or(23)
+        .min(23);
+    let grey_v = 8 + 10 * gi_ramp;
+    let grey = Rgb::new(grey_v, grey_v, grey_v);
+
+    if distance2(grey, c) < distance2(cube, c) {
+        232 + gi_ramp
+    } else {
+        cube_idx
+    }
+}
+
+/// The 16 ANSI colours with xterm's default RGB values.
+const ANSI16: [(Color, Rgb); 16] = [
+    (Color::Black, Rgb::new(0, 0, 0)),
+    (Color::DarkRed, Rgb::new(205, 0, 0)),
+    (Color::DarkGreen, Rgb::new(0, 205, 0)),
+    (Color::DarkYellow, Rgb::new(205, 205, 0)),
+    (Color::DarkBlue, Rgb::new(0, 0, 238)),
+    (Color::DarkMagenta, Rgb::new(205, 0, 205)),
+    (Color::DarkCyan, Rgb::new(0, 205, 205)),
+    (Color::Grey, Rgb::new(229, 229, 229)),
+    (Color::DarkGrey, Rgb::new(127, 127, 127)),
+    (Color::Red, Rgb::new(255, 0, 0)),
+    (Color::Green, Rgb::new(0, 255, 0)),
+    (Color::Yellow, Rgb::new(255, 255, 0)),
+    (Color::Blue, Rgb::new(92, 92, 255)),
+    (Color::Magenta, Rgb::new(255, 0, 255)),
+    (Color::Cyan, Rgb::new(0, 255, 255)),
+    (Color::White, Rgb::new(255, 255, 255)),
+];
+
+/// The nearest of the 16 ANSI colours (only a fallback: on 16-colour
+/// terminals the `ansi` theme is used, so RGB colours are rare there).
+pub fn nearest_ansi16(c: Rgb) -> Color {
+    ANSI16
+        .iter()
+        .min_by_key(|(_, rgb)| distance2(*rgb, c))
+        .map_or(Color::Reset, |(color, _)| *color)
+}
+
 // ---------------------------------------------------------------------------
 // Theme names
 // ---------------------------------------------------------------------------
@@ -441,7 +513,7 @@ impl Theme {
             task_done_marker: accent_s,
             task_done: muted_s,
             task_glyphs: ["☐ ", "☑ "],
-            link: accent_s.underline(),
+            link: accent_s.dotted_underline(Some(subtle.color())),
             link_url: subtle_s,
             image: muted_s.italic(),
             footnote: accent_s,
@@ -531,7 +603,7 @@ impl Theme {
             task_done_marker: accent,
             task_done: muted,
             task_glyphs: ["☐ ", "☑ "],
-            link: accent.underline(),
+            link: accent.dotted_underline(Some(Color::DarkGrey)),
             link_url: subtle,
             image: muted.italic(),
             footnote: accent,
@@ -993,6 +1065,38 @@ mod tests {
         assert_eq!(resolve(ThemeName::Auto, &c16).name, ThemeName::Ansi);
         assert_eq!(resolve(ThemeName::Light, &c16).name, ThemeName::Ansi);
         assert_eq!(resolve(ThemeName::Mono, &c16).name, ThemeName::Mono);
+    }
+
+    #[test]
+    fn test_quantize_256_cube_round_trip() {
+        for ri in 0..6u8 {
+            for gi in 0..6u8 {
+                for bi in 0..6u8 {
+                    let lv = |i: u8| CUBE_LEVELS[usize::from(i)];
+                    let c = Rgb::new(lv(ri), lv(gi), lv(bi));
+                    assert_eq!(quantize_256(c), 16 + 36 * ri + 6 * gi + bi, "{c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_quantize_256_greys_and_near_colours() {
+        for i in 0..24u8 {
+            let v = 8 + 10 * i;
+            assert_eq!(quantize_256(Rgb::new(v, v, v)), 232 + i, "grey {v}");
+        }
+        assert_eq!(quantize_256(Rgb::new(250, 3, 2)), 196);
+        // The dark reference bg is nearer to a grey than to the cube.
+        let idx = quantize_256(DARK_BG);
+        assert!((232..=235).contains(&idx), "{idx}");
+    }
+
+    #[test]
+    fn test_nearest_ansi16() {
+        assert_eq!(nearest_ansi16(Rgb::new(250, 10, 10)), Color::Red);
+        assert_eq!(nearest_ansi16(Rgb::new(10, 10, 10)), Color::Black);
+        assert_eq!(nearest_ansi16(Rgb::new(120, 120, 130)), Color::DarkGrey);
     }
 
     #[test]

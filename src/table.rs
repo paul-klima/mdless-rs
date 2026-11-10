@@ -147,7 +147,7 @@ fn expand_tabs(cell: &[StyledSpan]) -> Vec<StyledSpan> {
                     }
                 }
             }
-            StyledSpan::new(text, span.style)
+            span.with_text(text)
         })
         .collect()
 }
@@ -211,7 +211,7 @@ fn fit_cell(spans: &[StyledSpan], width: usize) -> (Vec<StyledSpan>, usize) {
         for (cluster, w) in graphemes(&span.text) {
             if used + w > budget {
                 if !text.is_empty() {
-                    out.push(StyledSpan::new(text, span.style));
+                    out.push(span.with_text(text));
                 }
                 break 'outer;
             }
@@ -219,7 +219,7 @@ fn fit_cell(spans: &[StyledSpan], width: usize) -> (Vec<StyledSpan>, usize) {
             used += w;
         }
         if !text.is_empty() {
-            out.push(StyledSpan::new(text, span.style));
+            out.push(span.with_text(text));
         }
     }
     out.push(StyledSpan::new(ELLIPSIS, last_style));
@@ -282,11 +282,10 @@ fn make_data_row(
         };
 
         spans.push(StyledSpan::new(" ".repeat(pad_left), cell_style));
-        spans.extend(
-            content
-                .into_iter()
-                .map(|cs| StyledSpan::new(cs.text, cs.style.merge_over(&cell_style))),
-        );
+        spans.extend(content.into_iter().map(|cs| StyledSpan {
+            style: cs.style.merge_over(&cell_style),
+            ..cs
+        }));
         spans.push(StyledSpan::new(" ".repeat(pad_right), cell_style));
         spans.push(StyledSpan::new("│", border_style()));
     }

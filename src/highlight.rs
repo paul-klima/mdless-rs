@@ -86,8 +86,7 @@ const fn syntect_to_span_style(style: Style) -> SpanStyle {
         bold: style.font_style.contains(FontStyle::BOLD),
         italic: style.font_style.contains(FontStyle::ITALIC),
         underline: style.font_style.contains(FontStyle::UNDERLINE),
-        strikethrough: false,
-        dim: false,
+        ..SpanStyle::PLAIN
     }
 }
 

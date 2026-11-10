@@ -31,15 +31,7 @@ const CODE_GUTTER_WIDTH: usize = 3;
 const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 
 const fn fg(r: u8, g: u8, b: u8) -> SpanStyle {
-    SpanStyle {
-        fg: Some(Color::Rgb { r, g, b }),
-        bg: None,
-        bold: false,
-        italic: false,
-        underline: false,
-        strikethrough: false,
-        dim: false,
-    }
+    SpanStyle::fg(Color::Rgb { r, g, b })
 }
 
 const fn bold(mut s: SpanStyle) -> SpanStyle {
@@ -57,15 +49,7 @@ const fn underline(mut s: SpanStyle) -> SpanStyle {
     s
 }
 
-const PLAIN: SpanStyle = SpanStyle {
-    fg: None,
-    bg: None,
-    bold: false,
-    italic: false,
-    underline: false,
-    strikethrough: false,
-    dim: false,
-};
+const PLAIN: SpanStyle = SpanStyle::PLAIN;
 const QUOTE_GUTTER: SpanStyle = fg(80, 100, 120);
 const BULLET: SpanStyle = fg(100, 170, 150);
 const RULE: SpanStyle = fg(70, 75, 80);

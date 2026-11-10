@@ -25,7 +25,7 @@ use crate::help;
 use crate::input::{self, Action, InputMode};
 use crate::renderer::DiagramRenderer;
 use crate::search::{Jump, SearchState};
-use crate::style::{Document, DocumentLine, SpanStyle, StyledLine};
+use crate::style::{Document, DocumentLine, Output, SpanStyle, StyledLine};
 
 /// How long the event loop blocks before re-checking signal flags.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -251,6 +251,14 @@ fn compose_prompt(query: &str, width: usize) -> (String, usize) {
 
 type Segment<'a> = (&'a str, ContentStyle);
 
+const fn output(no_color: bool) -> Output {
+    if no_color {
+        Output::MONO
+    } else {
+        Output::TRUECOLOR
+    }
+}
+
 fn status_style(no_color: bool) -> ContentStyle {
     if no_color {
         let mut cs = ContentStyle::new();
@@ -270,7 +278,7 @@ fn status_style(no_color: bool) -> ContentStyle {
             }),
             ..Default::default()
         }
-        .to_content_style(false)
+        .to_content_style(Output::TRUECOLOR)
     }
 }
 
@@ -283,16 +291,18 @@ fn with_attr(mut cs: ContentStyle, attr: Attribute) -> ContentStyle {
 /// current match also bold + underlined) so they stay visible without colour.
 fn highlight_style(base: SpanStyle, current: bool, no_color: bool) -> ContentStyle {
     if no_color {
-        let cs = with_attr(base.to_content_style(true), Attribute::Reverse);
+        let cs = with_attr(base.to_content_style(Output::MONO), Attribute::Reverse);
         if current {
             with_attr(with_attr(cs, Attribute::Bold), Attribute::Underlined)
         } else {
             cs
         }
     } else if current {
-        base.with_current_search_highlight().to_content_style(false)
+        base.with_current_search_highlight()
+            .to_content_style(Output::TRUECOLOR)
     } else {
-        base.with_search_highlight().to_content_style(false)
+        base.with_search_highlight()
+            .to_content_style(Output::TRUECOLOR)
     }
 }
 
@@ -306,7 +316,7 @@ fn line_segments<'a>(
     let mut out = Vec::with_capacity(line.spans.len() + matches.len() * 2);
     let mut span_start = 0;
     for span in &line.spans {
-        let base = span.style.to_content_style(no_color);
+        let base = span.style.to_content_style(output(no_color));
         let span_end = span_start + span.text.len();
         let slice = |a: usize, b: usize| span.text.get(a - span_start..b - span_start);
         let mut pos = span_start;
