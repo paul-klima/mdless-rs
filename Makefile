@@ -1,7 +1,10 @@
 .PHONY: build release ci test lint fmt clean
 
-# Set CARGO to use a different cargo binary/toolchain (e.g. `make CARGO="cargo +1.88" ci`).
-CARGO ?= cargo
+# All cargo invocations run at nice level 10 so the machine stays responsive.
+# Override with `make NICE= <target>` to run at normal priority, or set CARGO
+# to use a different cargo binary/toolchain (e.g. `make CARGO="cargo +1.88" ci`).
+NICE  ?= nice -n 10
+CARGO ?= $(NICE) cargo
 
 # build: fast release build only — it does NOT run checks.
 # `make ci` is the quality gate; `make release` runs ci and then build.
