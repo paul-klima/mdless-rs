@@ -8,8 +8,9 @@ pub trait DiagramRenderer {
     fn render_arrow_flow(&self, source: &str, width: usize) -> Option<Vec<DocumentLine>>;
 }
 
-/// Fallback renderer that produces nothing.
-#[allow(dead_code)]
+/// Fallback renderer that produces nothing (the default build's renderer;
+/// with `ascii` it is only used by tests).
+#[cfg_attr(feature = "ascii", allow(dead_code))]
 pub struct NoopRenderer;
 
 impl DiagramRenderer for NoopRenderer {

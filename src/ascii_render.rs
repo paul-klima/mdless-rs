@@ -26,25 +26,23 @@ mod tests {
     fn test_ascii_render_arrow_flow() {
         let renderer = AsciiRenderer;
         let source = "Payment Flow\n-> Validate\n-> Process\n-> Complete";
-        let result = renderer.render_arrow_flow(source, 80);
-        if let Some(lines) = result {
-            assert!(!lines.is_empty());
-            for line in &lines {
-                assert!(matches!(line, DocumentLine::Text(_)));
-            }
-        }
+        let lines = renderer
+            .render_arrow_flow(source, 80)
+            .expect("arrow-flow should render");
+        assert!(lines.len() > 3);
     }
 
     #[test]
     fn test_ascii_render_mermaid() {
         let renderer = AsciiRenderer;
         // figurehead should render a basic sequence diagram
-        let result = renderer.render_mermaid("sequenceDiagram\n    A->>B: hello", 80);
-        if let Some(lines) = result {
-            assert!(!lines.is_empty());
-            for line in &lines {
-                assert!(matches!(line, DocumentLine::Text(_)));
-            }
-        }
+        let lines = renderer
+            .render_mermaid("sequenceDiagram\n    A->>B: hello", 80)
+            .expect("sequence diagram should render");
+        let text: Vec<String> = lines
+            .iter()
+            .map(|DocumentLine::Text(l)| l.plain_text())
+            .collect();
+        assert!(text.iter().any(|l| l.contains("hello")), "{text:?}");
     }
 }
