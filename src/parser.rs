@@ -1,8 +1,10 @@
 use crate::renderer::DiagramRenderer;
 use crate::style::{DocumentLine, SpanStyle, StyledLine, StyledSpan, hyperlink_target};
 use crate::table::{Alignment, TableState};
+#[cfg(test)]
+use crate::theme;
 use crate::theme::Theme;
-use crate::{highlight, termcaps, theme, wrap};
+use crate::{highlight, wrap};
 use crossterm::style::Color;
 use pulldown_cmark::{
     BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
@@ -44,26 +46,23 @@ pub struct RenderOptions<'t> {
     pub hyperlinks: bool,
 }
 
-impl RenderOptions<'static> {
-    /// The process-wide theme and terminal capabilities.
-    pub fn current() -> Self {
-        Self {
-            theme: theme::current(),
-            hyperlinks: termcaps::current().hyperlinks,
-        }
-    }
-}
-
 /// Render markdown text into document lines for the given terminal width.
 ///
 /// The `renderer` is used for diagram code blocks (mermaid, arrow-flow).
 /// When the renderer returns `None`, the parser falls back to syntax
 /// highlighting for code blocks. Images render as `[img: alt]` placeholders.
+///
+/// Uses the process-wide theme and no hyperlinks (tests).
+#[cfg(test)]
 pub fn render(markdown: &str, width: usize, renderer: &dyn DiagramRenderer) -> Vec<DocumentLine> {
-    render_with(markdown, width, renderer, RenderOptions::current())
+    let options = RenderOptions {
+        theme: theme::current(),
+        hyperlinks: false,
+    };
+    render_with(markdown, width, renderer, options)
 }
 
-/// [`render`] with an explicit theme and hyperlink setting.
+/// Render with an explicit theme and hyperlink setting.
 pub fn render_with(
     markdown: &str,
     width: usize,

@@ -1111,6 +1111,28 @@ mod tests {
         }
     }
 
+    /// Colours belong in themes: no `Color::Rgb` in the non-test code of
+    /// any other module (mermaid.rs uses named colours that the parser
+    /// remaps).
+    #[test]
+    fn test_no_rgb_literals_outside_theme() {
+        let sources = [
+            ("help.rs", include_str!("help.rs")),
+            ("highlight.rs", include_str!("highlight.rs")),
+            ("info.rs", include_str!("info.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("pager.rs", include_str!("pager.rs")),
+            ("parser.rs", include_str!("parser.rs")),
+            ("style.rs", include_str!("style.rs")),
+            ("table.rs", include_str!("table.rs")),
+            ("termcaps.rs", include_str!("termcaps.rs")),
+        ];
+        for (name, src) in sources {
+            let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+            assert!(!code.contains("Color::Rgb"), "{name} uses Color::Rgb");
+        }
+    }
+
     #[test]
     fn test_current_falls_back_to_dark() {
         // `set_current` is never called in unit tests.

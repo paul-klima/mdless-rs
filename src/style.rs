@@ -25,10 +25,12 @@ pub struct Output {
 }
 
 impl Output {
+    #[cfg(test)]
     pub const TRUECOLOR: Self = Self {
         depth: ColorDepth::TrueColor,
         styled_underline: false,
     };
+    #[cfg(test)]
     pub const MONO: Self = Self {
         depth: ColorDepth::Mono,
         styled_underline: false,
@@ -164,34 +166,6 @@ impl SpanStyle {
             strikethrough: self.strikethrough || base.strikethrough,
             dim: self.dim || base.dim,
         }
-    }
-
-    pub const fn with_search_highlight(mut self) -> Self {
-        self.bg = Some(Color::Rgb {
-            r: 100,
-            g: 80,
-            b: 30,
-        });
-        self.fg = Some(Color::Rgb {
-            r: 240,
-            g: 235,
-            b: 220,
-        });
-        self
-    }
-
-    pub const fn with_current_search_highlight(mut self) -> Self {
-        self.bg = Some(Color::Rgb {
-            r: 180,
-            g: 120,
-            b: 30,
-        });
-        self.fg = Some(Color::Rgb {
-            r: 240,
-            g: 235,
-            b: 220,
-        });
-        self
     }
 }
 
@@ -369,27 +343,6 @@ mod tests {
         };
         let merged = self_style.merge_over(&base_style);
         assert_eq!(merged.fg, Some(Color::Red));
-    }
-
-    #[test]
-    fn test_with_search_highlight() {
-        let style = SpanStyle::default().with_search_highlight();
-        assert_eq!(
-            style.bg,
-            Some(Color::Rgb {
-                r: 100,
-                g: 80,
-                b: 30
-            })
-        );
-        assert_eq!(
-            style.fg,
-            Some(Color::Rgb {
-                r: 240,
-                g: 235,
-                b: 220
-            })
-        );
     }
 
     #[test]

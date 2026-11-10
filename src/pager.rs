@@ -4,7 +4,9 @@
 //! line clipping ([`clip_segments`]), search-highlight overlay
 //! ([`line_segments`]), heading detection ([`heading_lines`]) and the state
 //! machine ([`Pager::handle_action`]). Each frame is built into a `Vec<u8>`
-//! and written with a single flush; identical frames are not re-sent.
+//! and written with a single flush inside synchronized-output mode
+//! (`CSI ? 2026 h/l`); identical frames are not re-sent. Linked spans are
+//! wrapped in OSC 8 hyperlinks when the terminal supports them.
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -15,7 +17,7 @@ use crossterm::{
     cursor,
     event::{self, Event, KeyEventKind},
     execute, queue,
-    style::{Attribute, Color, ContentStyle, PrintStyledContent, StyledContent},
+    style::{Attribute, ContentStyle, PrintStyledContent, StyledContent},
     terminal::{self, ClearType},
 };
 use pulldown_cmark::{Event as MdEvent, Options, Parser, Tag, TagEnd};
@@ -26,6 +28,8 @@ use crate::input::{self, Action, InputMode};
 use crate::renderer::DiagramRenderer;
 use crate::search::{Jump, SearchState};
 use crate::style::{Document, DocumentLine, Output, SpanStyle, StyledLine};
+use crate::termcaps::Caps;
+use crate::theme::{ColorDepth, Theme};
 
 /// How long the event loop blocks before re-checking signal flags.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -136,6 +140,8 @@ fn truncate_right(s: &str, max: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatusLine {
     text: String,
+    /// Byte length of the left part (` name`) of `text`.
+    name_len: usize,
     hint: String,
 }
 
@@ -216,17 +222,24 @@ fn compose_status(
         truncate_left(left, left_space)
     };
     let mut text = format!(" {left_text}");
+    let name_len = text.len();
     let pad = avail.saturating_sub(str_width(&text) + str_width(&right) + str_width(&hint));
     text.push_str(&" ".repeat(pad));
     text.push_str(&right);
 
     if str_width(&text) + str_width(&hint) > avail {
+        let text = truncate_right(&text, avail);
         StatusLine {
-            text: truncate_right(&text, avail),
+            name_len: name_len.min(text.len()),
+            text,
             hint: String::new(),
         }
     } else {
-        StatusLine { text, hint }
+        StatusLine {
+            text,
+            name_len,
+            hint,
+        }
     }
 }
 
@@ -249,36 +262,45 @@ fn compose_prompt(query: &str, width: usize) -> (String, usize) {
 // Line drawing (pure)
 // ---------------------------------------------------------------------------
 
-type Segment<'a> = (&'a str, ContentStyle);
+/// A piece of a line: text, its style and its OSC 8 hyperlink target.
+type Segment<'a> = (&'a str, ContentStyle, Option<&'a str>);
 
-const fn output(no_color: bool) -> Output {
-    if no_color {
-        Output::MONO
-    } else {
-        Output::TRUECOLOR
-    }
+/// OSC 8: end the current hyperlink.
+const OSC8_CLOSE: &[u8] = b"\x1b]8;;\x1b\\";
+
+/// How the pager draws: the theme and what the terminal supports.
+#[derive(Clone, Copy)]
+struct Look {
+    theme: &'static Theme,
+    out: Output,
+    hyperlinks: bool,
 }
 
-fn status_style(no_color: bool) -> ContentStyle {
-    if no_color {
-        let mut cs = ContentStyle::new();
-        cs.attributes.set(Attribute::Reverse);
-        cs
-    } else {
-        SpanStyle {
-            fg: Some(Color::Rgb {
-                r: 160,
-                g: 160,
-                b: 165,
-            }),
-            bg: Some(Color::Rgb {
-                r: 40,
-                g: 42,
-                b: 46,
-            }),
-            ..Default::default()
+impl Look {
+    fn new(theme: &'static Theme, caps: &Caps) -> Self {
+        let mono = caps.no_color || theme.is_mono();
+        Self {
+            theme,
+            out: Output {
+                depth: if mono { ColorDepth::Mono } else { caps.depth },
+                styled_underline: caps.styled_underline && !mono,
+            },
+            hyperlinks: caps.hyperlinks,
         }
-        .to_content_style(Output::TRUECOLOR)
+    }
+
+    /// No colours: matches and the status bar use reverse video.
+    fn mono(self) -> bool {
+        self.out.depth == ColorDepth::Mono
+    }
+
+    /// Style of a status-bar role.
+    fn status(self, role: SpanStyle) -> ContentStyle {
+        if self.mono() {
+            with_attr(ContentStyle::new(), Attribute::Reverse)
+        } else {
+            role.to_content_style(self.out)
+        }
     }
 }
 
@@ -287,22 +309,23 @@ fn with_attr(mut cs: ContentStyle, attr: Attribute) -> ContentStyle {
     cs
 }
 
-/// Style for a search match. Under `NO_COLOR` matches use reverse video (the
-/// current match also bold + underlined) so they stay visible without colour.
-fn highlight_style(base: SpanStyle, current: bool, no_color: bool) -> ContentStyle {
-    if no_color {
-        let cs = with_attr(base.to_content_style(Output::MONO), Attribute::Reverse);
+/// Style for a search match. Without colours, matches use reverse video
+/// (the current match also bold + underlined) so they stay visible.
+fn highlight_style(base: SpanStyle, current: bool, look: Look) -> ContentStyle {
+    if look.mono() {
+        let cs = with_attr(base.to_content_style(look.out), Attribute::Reverse);
         if current {
             with_attr(with_attr(cs, Attribute::Bold), Attribute::Underlined)
         } else {
             cs
         }
-    } else if current {
-        base.with_current_search_highlight()
-            .to_content_style(Output::TRUECOLOR)
     } else {
-        base.with_search_highlight()
-            .to_content_style(Output::TRUECOLOR)
+        let role = if current {
+            look.theme.search_current
+        } else {
+            look.theme.search_match
+        };
+        role.merge_over(&base).to_content_style(look.out)
     }
 }
 
@@ -311,12 +334,13 @@ fn highlight_style(base: SpanStyle, current: bool, no_color: bool) -> ContentSty
 fn line_segments<'a>(
     line: &'a StyledLine,
     matches: &[(usize, usize, bool)],
-    no_color: bool,
+    look: Look,
 ) -> Vec<Segment<'a>> {
     let mut out = Vec::with_capacity(line.spans.len() + matches.len() * 2);
     let mut span_start = 0;
     for span in &line.spans {
-        let base = span.style.to_content_style(output(no_color));
+        let base = span.style.to_content_style(look.out);
+        let target = span.link.as_deref();
         let span_end = span_start + span.text.len();
         let slice = |a: usize, b: usize| span.text.get(a - span_start..b - span_start);
         let mut pos = span_start;
@@ -326,20 +350,20 @@ fn line_segments<'a>(
             }
             if ms > pos {
                 if let Some(t) = slice(pos, ms) {
-                    out.push((t, base));
+                    out.push((t, base, target));
                 }
                 pos = ms;
             }
             let end = me.min(span_end);
             if let Some(t) = slice(pos, end) {
-                out.push((t, highlight_style(span.style, current, no_color)));
+                out.push((t, highlight_style(span.style, current, look), target));
             }
             pos = end;
         }
         if pos < span_end
             && let Some(t) = slice(pos, span_end)
         {
-            out.push((t, base));
+            out.push((t, base, target));
         }
         span_start = span_end;
     }
@@ -351,10 +375,10 @@ fn line_segments<'a>(
 fn clip_segments<'a>(segments: &[Segment<'a>], width: usize) -> (Vec<Segment<'a>>, usize) {
     let mut out = Vec::with_capacity(segments.len());
     let mut used = 0;
-    for &(text, style) in segments {
+    for &(text, style, link) in segments {
         let (fit, w) = prefix_fitting(text, width - used);
         if !fit.is_empty() {
-            out.push((fit, style));
+            out.push((fit, style, link));
         }
         used += w;
         if fit.len() < text.len() {
@@ -684,7 +708,7 @@ pub struct Pager {
     markdown: String,
     /// Sanitised file name for the status bar.
     display_name: String,
-    no_color: bool,
+    look: Look,
     renderer: Box<dyn DiagramRenderer>,
     document: Document,
     headings: Vec<usize>,
@@ -706,7 +730,7 @@ impl Pager {
     pub fn new(
         markdown: String,
         filename: Option<&str>,
-        no_color: bool,
+        caps: &Caps,
         width: u16,
         height: u16,
         renderer: Box<dyn DiagramRenderer>,
@@ -715,7 +739,7 @@ impl Pager {
         let mut pager = Self {
             markdown,
             display_name,
-            no_color,
+            look: Look::new(crate::theme::current(), caps),
             renderer,
             document: Document::from_document_lines(Vec::new()),
             headings: Vec::new(),
@@ -760,7 +784,12 @@ impl Pager {
 
     fn rebuild(&mut self) {
         let width = self.term_width.max(1);
-        let lines = crate::parser::render(&self.markdown, width, self.renderer.as_ref());
+        let options = crate::parser::RenderOptions {
+            theme: self.look.theme,
+            hyperlinks: self.look.hyperlinks,
+        };
+        let lines =
+            crate::parser::render_with(&self.markdown, width, self.renderer.as_ref(), options);
         self.document = Document::from_document_lines(lines);
         self.headings = heading_lines(&self.markdown, &self.document);
     }
@@ -1205,10 +1234,26 @@ impl Pager {
         line: &StyledLine,
         matches: &[(usize, usize, bool)],
     ) -> io::Result<usize> {
-        let segments = line_segments(line, matches, self.no_color);
+        let segments = line_segments(line, matches, self.look);
         let (clipped, used) = clip_segments(&segments, self.term_width);
-        for (text, style) in clipped {
+        // Hyperlinks are opened and closed around linked runs and always
+        // closed before the end of the (clipped) line.
+        let mut open: Option<&str> = None;
+        for (text, style, target) in clipped {
+            let wanted = target.filter(|_| self.look.hyperlinks);
+            if wanted != open {
+                if open.is_some() {
+                    buf.extend_from_slice(OSC8_CLOSE);
+                }
+                if let Some(url) = wanted {
+                    write!(buf, "\x1b]8;;{url}\x1b\\")?;
+                }
+                open = wanted;
+            }
             queue!(buf, PrintStyledContent(StyledContent::new(style, text)))?;
+        }
+        if open.is_some() {
+            buf.extend_from_slice(OSC8_CLOSE);
         }
         Ok(used)
     }
@@ -1256,7 +1301,8 @@ impl Pager {
 
     fn draw_status(&self, buf: &mut Vec<u8>) -> io::Result<()> {
         let row = to_u16(self.viewport_height);
-        let style = status_style(self.no_color);
+        let theme = self.look.theme;
+        let style = self.look.status(theme.status_bar);
         queue!(buf, cursor::MoveTo(0, row))?;
         if self.mode == InputMode::Search {
             let (text, col) = compose_prompt(&self.search_input, self.term_width);
@@ -1270,22 +1316,30 @@ impl Pager {
             return Ok(());
         }
         let status = self.status_line();
-        let text_style = if self.message.is_some() {
+        // The file name is drawn in the text colour, a message in bold.
+        let (name, rest) = status
+            .text
+            .split_at_checked(status.name_len)
+            .unwrap_or(("", status.text.as_str()));
+        let name_style = if self.message.is_some() || self.count.is_some() {
             with_attr(style, Attribute::Bold)
         } else {
-            style
+            self.look.status(theme.status_name)
         };
         queue!(
             buf,
-            PrintStyledContent(StyledContent::new(text_style, status.text.as_str()))
+            PrintStyledContent(StyledContent::new(name_style, name)),
+            PrintStyledContent(StyledContent::new(style, rest))
         )?;
         if !status.hint.is_empty() {
+            let hint_style = if self.look.mono() {
+                with_attr(style, Attribute::Dim)
+            } else {
+                self.look.status(theme.status_dim)
+            };
             queue!(
                 buf,
-                PrintStyledContent(StyledContent::new(
-                    with_attr(style, Attribute::Dim),
-                    status.hint.as_str()
-                ))
+                PrintStyledContent(StyledContent::new(hint_style, status.hint.as_str()))
             )?;
         }
         queue!(buf, terminal::Clear(ClearType::UntilNewLine))?;
@@ -1309,7 +1363,7 @@ mod tests {
         Pager::new(
             md.to_owned(),
             Some("doc.md"),
-            false,
+            &Caps::default(),
             w,
             h,
             Box::new(NoopRenderer),
@@ -1434,10 +1488,10 @@ mod tests {
     #[test]
     fn test_clip_segments_wide_chars() {
         let cs = ContentStyle::new();
-        let segs = vec![("ab", cs), ("日本", cs), ("cd", cs)];
+        let segs = vec![("ab", cs, None), ("日本", cs, None), ("cd", cs, None)];
         let (out, used) = clip_segments(&segs, 5);
         assert_eq!(used, 4);
-        let text: String = out.iter().map(|(t, _)| *t).collect();
+        let text: String = out.iter().map(|(t, _, _)| *t).collect();
         assert_eq!(text, "ab日");
         let (out, used) = clip_segments(&segs, 100);
         assert_eq!(used, 8);
@@ -1460,8 +1514,9 @@ mod tests {
         // Match "lo wö" spans the boundary; it is current.
         let start = "hel".len();
         let end = "hello wö".len();
-        let segs = line_segments(&line, &[(start, end, true)], false);
-        let texts: Vec<&str> = segs.iter().map(|(t, _)| *t).collect();
+        let look = Look::new(crate::theme::current(), &Caps::default());
+        let segs = line_segments(&line, &[(start, end, true)], look);
+        let texts: Vec<&str> = segs.iter().map(|(t, _, _)| *t).collect();
         assert_eq!(texts, vec!["hel", "lo ", "wö", "rld"]);
         let joined: String = texts.concat();
         assert_eq!(joined, line.plain_text());
@@ -1469,13 +1524,93 @@ mod tests {
 
     #[test]
     fn test_no_color_highlight_uses_reverse() {
-        let cs = highlight_style(SpanStyle::default(), false, true);
+        let caps = Caps {
+            no_color: true,
+            ..Caps::default()
+        };
+        let mono = Look::new(crate::theme::current(), &caps);
+        let cs = highlight_style(SpanStyle::default(), false, mono);
         assert!(cs.attributes.has(Attribute::Reverse));
         assert_eq!(cs.background_color, None);
-        let cs = highlight_style(SpanStyle::default(), true, true);
+        let cs = highlight_style(SpanStyle::default(), true, mono);
         assert!(cs.attributes.has(Attribute::Bold));
-        assert!(status_style(true).attributes.has(Attribute::Reverse));
-        assert!(status_style(false).background_color.is_some());
+        assert!(
+            mono.status(SpanStyle::PLAIN)
+                .attributes
+                .has(Attribute::Reverse)
+        );
+
+        let colour = Look::new(crate::theme::current(), &Caps::default());
+        let theme = crate::theme::current();
+        assert!(colour.status(theme.status_bar).background_color.is_some());
+        let cs = highlight_style(SpanStyle::default(), true, colour);
+        assert_eq!(cs.background_color, theme.search_current.bg);
+        let cs = highlight_style(SpanStyle::default(), false, colour);
+        assert_eq!(cs.background_color, theme.search_match.bg);
+    }
+
+    #[test]
+    fn test_256_colour_output_is_quantized() {
+        let caps = Caps {
+            depth: ColorDepth::Ansi256,
+            ..Caps::default()
+        };
+        let look = Look::new(crate::theme::current(), &caps);
+        let style = look.status(crate::theme::current().status_bar);
+        assert!(matches!(
+            style.background_color,
+            Some(crossterm::style::Color::AnsiValue(_))
+        ));
+    }
+
+    fn frame_of(md: &str, caps: &Caps) -> String {
+        let p = Pager::new(md.to_owned(), None, caps, 60, 6, Box::new(NoopRenderer));
+        String::from_utf8(p.render_frame().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_osc8_only_when_supported() {
+        let md = "Read [the docs](https://example.com/d) now.";
+        let on = Caps {
+            hyperlinks: true,
+            ..Caps::default()
+        };
+        let frame = frame_of(md, &on);
+        let open = "\x1b]8;;https://example.com/d\x1b\\";
+        assert_eq!(frame.matches(open).count(), 1, "{frame:?}");
+        let after = &frame[frame.find(open).unwrap() + open.len()..];
+        let close = after.find("\x1b]8;;\x1b\\").expect("link closed");
+        assert!(after[..close].contains("docs"));
+        assert!(!after[..close].contains("now"));
+        assert!(!frame.contains("(https://example.com/d)"));
+
+        let off = frame_of(md, &Caps::default());
+        assert!(!off.contains("\x1b]8;"), "{off:?}");
+        assert!(off.contains("(https://example.com/d)"));
+    }
+
+    #[test]
+    fn test_osc8_closed_when_clipped() {
+        // The link text is wrapped over several lines: each line opens and
+        // closes its own hyperlink.
+        let md = format!("[{}](https://e.org/x)\n", "word ".repeat(30).trim_end());
+        let on = Caps {
+            hyperlinks: true,
+            ..Caps::default()
+        };
+        let p = Pager::new(md, None, &on, 20, 4, Box::new(NoopRenderer));
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        let opens = frame.matches("\x1b]8;;https://e.org/x\x1b\\").count();
+        let closes = frame.matches("\x1b]8;;\x1b\\").count();
+        assert!(opens > 0);
+        assert_eq!(opens, closes, "{frame:?}");
+    }
+
+    #[test]
+    fn test_frame_uses_synchronized_output() {
+        let frame = frame_of("hello", &Caps::default());
+        assert!(frame.starts_with("\x1b[?2026h"), "{frame:?}");
+        assert!(frame.ends_with("\x1b[?2026l"), "{frame:?}");
     }
 
     // -- headings --
@@ -1639,7 +1774,7 @@ mod tests {
         let p = Pager::new(
             md,
             Some("/a/very/long/path/name/that/does/not/fit/in/the/status/bar/at/all.md"),
-            false,
+            &Caps::default(),
             30,
             6,
             Box::new(NoopRenderer),

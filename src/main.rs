@@ -96,12 +96,11 @@ fn run() -> Result<ExitCode> {
     }
 
     let caps = setup_theme(theme::ThemeName::Auto);
-    let no_color = caps.no_color || theme::current().is_mono();
     let (width, height) = terminal::size().context("cannot get the terminal size")?;
     let mut pager = pager::Pager::new(
         input.text,
         input.name.as_deref(),
-        no_color,
+        &caps,
         width,
         height,
         diagram_renderer,
@@ -114,7 +113,7 @@ fn run() -> Result<ExitCode> {
 }
 
 /// Detect the terminal's capabilities, ask it for its colours if the theme
-/// is `auto`, and set the process-wide theme and capabilities.
+/// is `auto`, and set the process-wide theme.
 fn setup_theme(choice: theme::ThemeName) -> termcaps::Caps {
     let mut caps = termcaps::detect_from_env();
     let only_16 = caps.depth == theme::ColorDepth::Ansi16;
@@ -133,7 +132,6 @@ fn setup_theme(choice: theme::ThemeName) -> termcaps::Caps {
         light_hint: caps.colorfgbg_light,
     };
     theme::set_current(theme::resolve(choice, &ctx));
-    termcaps::set_current(caps);
     caps
 }
 

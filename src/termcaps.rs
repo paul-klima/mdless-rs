@@ -12,7 +12,6 @@
 //! sends a DA1 query so terminals that don't answer OSC 11 are detected
 //! without waiting for the timeout.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::theme::{ColorDepth, Rgb};
@@ -186,18 +185,6 @@ pub fn query_colors(timeout: Duration) -> ColorQuery {
     })
 }
 
-static CURRENT: OnceLock<Caps> = OnceLock::new();
-
-/// Set the capabilities for this process. Only the first call has an effect.
-pub fn set_current(caps: Caps) {
-    let _ = CURRENT.set(caps);
-}
-
-/// The capabilities set with [`set_current`], or [`Caps::default`] (tests).
-pub fn current() -> Caps {
-    CURRENT.get().copied().unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +342,5 @@ mod tests {
         assert!(!c.hyperlinks && !c.styled_underline);
         assert_eq!(c.depth, ColorDepth::TrueColor);
         assert_eq!(c.bg_fg(), None);
-        assert_eq!(current(), c, "set_current is never called in tests");
     }
 }
