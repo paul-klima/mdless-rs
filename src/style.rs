@@ -114,6 +114,8 @@ impl StyledSpan {
 #[derive(Debug, Clone)]
 pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
+    /// Total display width of all spans. Read by `mermaid.rs` tests; kept
+    /// for the pager to clip lines.
     #[allow(dead_code)]
     pub display_width: usize,
 }
@@ -149,38 +151,17 @@ pub enum DocumentLine {
 pub struct Document {
     /// All document content — one entry per terminal row.
     pub doc_lines: Vec<DocumentLine>,
-    #[allow(dead_code)]
-    pub plain_text: String,
-    #[allow(dead_code)]
-    pub plain_line_offsets: Vec<usize>,
 }
 
 impl Document {
-    pub fn from_document_lines(input_lines: Vec<DocumentLine>) -> Self {
-        let mut doc_lines = Vec::new();
-        let mut plain_text = String::new();
-        let mut plain_line_offsets = Vec::new();
-
-        for doc_line in input_lines {
-            let DocumentLine::Text(ref line) = doc_line;
-            plain_line_offsets.push(plain_text.len());
-            plain_text.push_str(&line.plain_text());
-            plain_text.push('\n');
-            doc_lines.push(doc_line);
-        }
-
-        Self {
-            doc_lines,
-            plain_text,
-            plain_line_offsets,
-        }
+    pub const fn from_document_lines(doc_lines: Vec<DocumentLine>) -> Self {
+        Self { doc_lines }
     }
 
-    /// Build a document from text-only lines (backward compatible).
-    #[allow(dead_code)]
+    /// Build a document from text-only lines (used by tests).
+    #[cfg(test)]
     pub fn from_lines(lines: Vec<StyledLine>) -> Self {
-        let input: Vec<DocumentLine> = lines.into_iter().map(DocumentLine::Text).collect();
-        Self::from_document_lines(input)
+        Self::from_document_lines(lines.into_iter().map(DocumentLine::Text).collect())
     }
 }
 
@@ -208,17 +189,6 @@ mod tests {
             ),
         ]);
         assert_eq!(line.plain_text(), "hello world");
-    }
-
-    #[test]
-    fn test_document_plain_text_offsets() {
-        let lines = vec![
-            StyledLine::new(vec![StyledSpan::plain("abc")]),
-            StyledLine::new(vec![StyledSpan::plain("de")]),
-        ];
-        let doc = Document::from_lines(lines);
-        assert_eq!(doc.plain_text, "abc\nde\n");
-        assert_eq!(doc.plain_line_offsets, vec![0, 4]);
     }
 
     #[test]
@@ -293,7 +263,5 @@ mod tests {
         ];
         let doc = Document::from_lines(lines);
         assert_eq!(doc.doc_lines.len(), 2);
-        assert_eq!(doc.plain_text, "abc\nde\n");
-        assert_eq!(doc.plain_line_offsets, vec![0, 4]);
     }
 }
