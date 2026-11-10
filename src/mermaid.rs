@@ -34,10 +34,9 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
         })
         .count();
 
-    // figurehead can panic on certain inputs, so catch panics
-    let rendered = std::panic::catch_unwind(|| figurehead::render(&cleaned_source))
-        .ok()?
-        .ok()?;
+    // figurehead can panic on certain inputs: contain it without running
+    // the (terminal-restoring) panic hook, then fall back to raw code.
+    let rendered = catch_silently(|| figurehead::render(&cleaned_source))?.ok()?;
 
     // Post-process: inject notes if possible
     let final_rendered = if notes.is_empty() {
@@ -75,6 +74,38 @@ pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
     }
 
     Some(lines)
+}
+
+/// Serializes panic-hook swaps so concurrent callers (tests run in
+/// parallel) always restore the real hook rather than another caller's
+/// silent one.
+static HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f`, catching any panic **silently**: the global panic hook is
+/// replaced by a no-op for the duration of the call and restored afterwards
+/// (on the success and the panic path alike).
+///
+/// Panic hooks run *before* unwinding, so a plain `catch_unwind` would still
+/// fire the pager's hook (which leaves the alternate screen and raw mode)
+/// and print the message to stderr (review F1/S5). Returns `None` if `f`
+/// panicked.
+///
+/// This relies on `panic = "unwind"`; never set `panic = "abort"` in a
+/// Cargo profile, or every figurehead panic becomes a crash.
+fn catch_silently<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Option<R> {
+    let _guard = HOOK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    catch_silently_unlocked(f)
+}
+
+/// [`catch_silently`] without taking [`HOOK_LOCK`] (caller must hold it).
+fn catch_silently_unlocked<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Option<R> {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(f);
+    std::panic::set_hook(previous);
+    result.ok()
 }
 
 /// Truncate `text` to fit within `max_width` display columns (unicode-aware).
@@ -2112,5 +2143,58 @@ mod flowchart_tests {
             assert!(text.contains(n), "missing {n}:\n{text}");
         }
         assert!(!text.contains("<b>") && !text.contains("<br"), "{text}");
+    }
+}
+
+/// Tests for panic containment around figurehead (T5.1, review F1/S5).
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Known figurehead panic: a self-message that preprocessing does not
+    /// rewrite (typo'd header, so no sequence preprocessing happens).
+    const PANICS: &str = "sequenceDiaram\n    A->>A: self";
+
+    #[test]
+    fn input_really_panics_figurehead() {
+        let r = catch_silently(|| figurehead::render(PANICS));
+        assert!(r.is_none(), "fixture must make figurehead panic");
+    }
+
+    #[test]
+    fn panic_falls_back_to_none() {
+        assert!(render_mermaid(PANICS, 80).is_none());
+    }
+
+    #[test]
+    fn silent_hook_is_used_and_previous_hook_restored() {
+        let _guard = HOOK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let r: Option<()> = catch_silently_unlocked(|| panic!("boom"));
+        assert!(r.is_none());
+        let during = calls.load(Ordering::SeqCst);
+
+        // the counting hook must be back in place afterwards
+        let _ = std::panic::catch_unwind(|| panic!("after"));
+        let after = calls.load(Ordering::SeqCst);
+
+        std::panic::set_hook(original);
+        assert_eq!(during, 0, "the installed hook must not see a caught panic");
+        assert_eq!(after, 1, "the previous hook must be restored");
+    }
+
+    #[test]
+    fn non_panicking_closure_returns_value() {
+        assert_eq!(catch_silently(|| 7), Some(7));
     }
 }
