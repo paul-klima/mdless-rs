@@ -367,6 +367,33 @@ pub struct Syntax {
     pub toward: Option<Rgb>,
 }
 
+/// Styles of the parts of a rendered diagram (Mermaid, arrow-flow).
+///
+/// Structure recedes (`border`, `line`), content reads like text (`node`,
+/// `title`), only direction gets the accent (`arrow`), annotations are
+/// secondary (`label`) and notes use the warm tone (`note_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagramStyles {
+    /// Outlines of node, participant and class boxes.
+    pub border: SpanStyle,
+    /// Connectors, lifelines and message lines.
+    pub line: SpanStyle,
+    /// Arrowheads and markers at line ends.
+    pub arrow: SpanStyle,
+    /// Text inside boxes.
+    pub node: SpanStyle,
+    /// Participant and class names.
+    pub title: SpanStyle,
+    /// Text outside boxes: edge labels, message texts.
+    pub label: SpanStyle,
+    /// Outline of a sequence note.
+    pub note_border: SpanStyle,
+    /// Text of a sequence note.
+    pub note_text: SpanStyle,
+    /// The `mermaid` / `flow` caption above a diagram.
+    pub caption: SpanStyle,
+}
+
 /// A complete theme: one style per semantic role.
 ///
 /// Roles are [`SpanStyle`]s rather than bare colours so that themes without
@@ -444,8 +471,8 @@ pub struct Theme {
     pub help_key: SpanStyle,
     pub help_text: SpanStyle,
 
-    pub diagram_line: SpanStyle,
-    pub diagram_text: SpanStyle,
+    /// Diagram parts (see [`DiagramStyles`]).
+    pub diagram: DiagramStyles,
 
     pub syntax: Syntax,
 }
@@ -543,8 +570,17 @@ impl Theme {
             help_title: PLAIN.bold(),
             help_key: accent_s,
             help_text: PLAIN,
-            diagram_line: subtle_s,
-            diagram_text: accent_s,
+            diagram: DiagramStyles {
+                border: fg(mix_with_contrast(bg, text_fg, 0.42, 2.2)),
+                line: subtle_s,
+                arrow: accent_s.bold(),
+                node: PLAIN,
+                title: PLAIN.bold(),
+                label: muted_s.italic(),
+                note_border: fg(mix(bg, warm, 0.55)),
+                note_text: fg(warm),
+                caption: subtle_s,
+            },
             syntax: Syntax {
                 theme: if dark {
                     "base16-ocean.dark"
@@ -633,8 +669,19 @@ impl Theme {
             help_title: PLAIN.bold(),
             help_key: accent,
             help_text: PLAIN,
-            diagram_line: subtle,
-            diagram_text: accent,
+            // The warm tone is DarkYellow (ANSI 3, as for `mark`): bright
+            // Yellow is unreadable on light terminals.
+            diagram: DiagramStyles {
+                border: subtle,
+                line: subtle.dim(),
+                arrow: accent.bold(),
+                node: PLAIN,
+                title: PLAIN.bold(),
+                label: PLAIN.dim().italic(),
+                note_border: SpanStyle::fg(Color::DarkYellow).dim(),
+                note_text: SpanStyle::fg(Color::DarkYellow),
+                caption: subtle,
+            },
             syntax: Syntax {
                 theme: "base16-ocean.dark",
                 mode: SyntaxMode::Ansi,
@@ -704,8 +751,17 @@ impl Theme {
             help_title: PLAIN.bold(),
             help_key: PLAIN.bold(),
             help_text: PLAIN,
-            diagram_line: PLAIN,
-            diagram_text: PLAIN,
+            diagram: DiagramStyles {
+                border: PLAIN,
+                line: muted,
+                arrow: PLAIN.bold(),
+                node: PLAIN,
+                title: PLAIN.bold(),
+                label: PLAIN.italic(),
+                note_border: muted,
+                note_text: PLAIN.italic(),
+                caption: muted,
+            },
             syntax: Syntax {
                 theme: "InspiredGitHub",
                 mode: SyntaxMode::Mono,
@@ -784,8 +840,18 @@ impl Theme {
             help_title: green.bold(),
             help_key: orange.bold(),
             help_text: PLAIN,
-            diagram_line: SpanStyle::fg(Color::DarkGrey).dim(),
-            diagram_text: SpanStyle::fg(Color::Cyan),
+            // The 1.x look: cyan diagrams, grey lines and labels.
+            diagram: DiagramStyles {
+                border: SpanStyle::fg(Color::Cyan),
+                line: SpanStyle::fg(Color::DarkGrey),
+                arrow: SpanStyle::fg(Color::Cyan),
+                node: SpanStyle::fg(Color::Cyan),
+                title: SpanStyle::fg(Color::Cyan).bold(),
+                label: SpanStyle::fg(Color::DarkGrey),
+                note_border: SpanStyle::fg(Color::DarkGrey),
+                note_text: SpanStyle::fg(Color::Yellow),
+                caption: SpanStyle::fg(Color::DarkGrey).dim(),
+            },
             syntax: Syntax {
                 theme: "base16-ocean.dark",
                 mode: SyntaxMode::Rgb,
@@ -959,7 +1025,6 @@ mod tests {
             ("table_header", theme.table_header),
             ("mark", theme.mark),
             ("help_key", theme.help_key),
-            ("diagram_text", theme.diagram_text),
         ];
         for (i, h) in theme.headings.iter().take(5).enumerate() {
             roles.push((["h1", "h2", "h3", "h4", "h5"][i], *h));
@@ -998,6 +1063,86 @@ mod tests {
                 let c = rgb_of(style).unwrap();
                 assert!(contrast(c, bg) >= MIN_CONTRAST, "{c} on {bg}");
             }
+        }
+    }
+
+    /// Diagram roles against the theme's background: content (node, title,
+    /// label, note text) 4.5:1, arrowheads 3:1, borders 2.2:1, lines 1.8:1.
+    /// Uncoloured roles use the terminal's text colour; no role has to beat
+    /// the contrast of the text colour itself.
+    fn assert_diagram_contrast(theme: &Theme) {
+        let bg = theme.bg.expect("rgb theme has a bg");
+        let text = theme.fg.expect("rgb theme has a fg");
+        let d = theme.diagram;
+        for (name, style, min) in [
+            ("node", d.node, MIN_CONTRAST),
+            ("title", d.title, MIN_CONTRAST),
+            ("label", d.label, MIN_CONTRAST),
+            ("note_text", d.note_text, MIN_CONTRAST),
+            ("arrow", d.arrow, 3.0),
+            ("border", d.border, 2.2),
+            ("line", d.line, 1.8),
+        ] {
+            let c = rgb_of(style).unwrap_or(text);
+            let min = min.min(contrast(text, bg));
+            let cr = contrast(c, bg);
+            assert!(
+                cr >= min - 1e-9,
+                "{}: diagram {name} {c} = {cr:.2}",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_diagram_contrast() {
+        assert_diagram_contrast(&Theme::dark());
+        assert_diagram_contrast(&Theme::light());
+        for (bg, fg) in [
+            (BLACK, WHITE),
+            (WHITE, BLACK),
+            (MID_GREY, BLACK),
+            (Rgb::new(0x00, 0x2b, 0x36), Rgb::new(0x83, 0x94, 0x96)), // solarized dark
+            (Rgb::new(0xfd, 0xf6, 0xe3), Rgb::new(0x65, 0x7b, 0x83)), // solarized light
+        ] {
+            assert_diagram_contrast(&Theme::derived(ThemeName::Auto, bg, fg));
+        }
+    }
+
+    #[test]
+    fn test_diagram_roles_are_calm() {
+        for t in [Theme::dark(), Theme::light()] {
+            let d = t.diagram;
+            // Only arrowheads carry the accent; node text is body text.
+            assert_eq!(d.arrow.fg, t.accent.fg);
+            assert!(d.arrow.bold);
+            assert_eq!(d.node, SpanStyle::PLAIN);
+            assert_eq!(d.title, SpanStyle::PLAIN.bold());
+            assert_eq!(d.label, t.muted.italic());
+            assert_eq!(d.line, t.subtle);
+            assert_eq!(d.caption, t.code_label);
+            // Notes use the warm tone of inline code.
+            assert_eq!(d.note_text.fg, t.inline_code.fg);
+            for s in [d.border, d.line, d.label, d.note_border] {
+                assert_ne!(s.fg, t.accent.fg);
+            }
+        }
+        let classic = Theme::classic().diagram;
+        assert_eq!(classic.node.fg, Some(Color::Cyan));
+        assert_eq!(classic.line.fg, Some(Color::DarkGrey));
+        let mono = Theme::mono().diagram;
+        for s in [
+            mono.border,
+            mono.line,
+            mono.arrow,
+            mono.label,
+            mono.note_text,
+        ] {
+            assert!(s.fg.is_none() && s.bg.is_none());
+        }
+        let ansi = Theme::ansi().diagram;
+        for s in [ansi.border, ansi.arrow, ansi.label, ansi.note_text] {
+            assert!(rgb_of(s).is_none());
         }
     }
 

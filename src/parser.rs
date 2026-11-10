@@ -979,8 +979,8 @@ impl<'a> Renderer<'a> {
     /// text in cyan; map those to the theme's diagram roles.
     const fn diagram_style(&self, style: SpanStyle) -> SpanStyle {
         match style.fg {
-            Some(Color::DarkGrey) => self.theme.diagram_line,
-            Some(Color::Cyan) => self.theme.diagram_text,
+            Some(Color::DarkGrey) => self.theme.diagram.line,
+            Some(Color::Cyan) => self.theme.diagram.node,
             _ => style,
         }
     }
@@ -2264,8 +2264,8 @@ mod tests {
         };
         let doc = render_with("```mermaid\nx\n```", 40, &ColouredDiagram, options);
         let spans = &text_lines(&doc)[0].spans;
-        assert_eq!(spans[0].style, theme.diagram_line);
-        assert_eq!(spans[1].style, theme.diagram_text);
+        assert_eq!(spans[0].style, theme.diagram.line);
+        assert_eq!(spans[1].style, theme.diagram.node);
         assert_eq!(spans[2].style.fg, Some(Color::Red), "other colours kept");
     }
 
