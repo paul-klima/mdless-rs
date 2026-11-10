@@ -888,64 +888,63 @@ fn diagram_keyword(source: &str) -> &str {
         .map_or("", |w| w.trim_end_matches(';'))
 }
 
+/// `ClassName : member` shorthand (relationship lines have no `: `).
+static CLASS_SHORTHAND_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*(\w+)\s*:\s+(.+)$").ok());
+
 /// Pre-process classDiagram source: convert `ClassName : member` shorthand
 /// into `class ClassName { members }` body syntax that figurehead understands.
 ///
-/// Returns the source unchanged if it's not a classDiagram or has no shorthand lines.
-#[cfg(feature = "ascii")]
+/// The generated blocks go directly after the `classDiagram` header, i.e.
+/// before any relationship: figurehead creates a class from the first
+/// mention, and a body that came after a relationship produced a second box
+/// for the same class (review F14).
+///
+/// Returns the source unchanged if it has no shorthand lines.
 fn preprocess_class_diagram(source: &str) -> String {
-    let trimmed = source.trim();
-    if !trimmed.starts_with("classDiagram") {
-        return source.to_owned();
-    }
-
-    // Pattern: `  ClassName : member_text`
-    // Relationship lines use operators like <|--, -->, *--, etc. without `: `
-    // so this pattern only matches shorthand member declarations.
-    let Ok(shorthand_re) = Regex::new(r"^\s*(\w+)\s*:\s+(.+)$") else {
+    let Some(shorthand_re) = CLASS_SHORTHAND_RE.as_ref() else {
         return source.to_owned();
     };
 
-    // Ordered collection: Vec of (class_name, members) preserving insertion order
+    // (class_name, members) in first-mention order
     let mut class_members: Vec<(String, Vec<String>)> = Vec::new();
-    let mut result_lines: Vec<String> = Vec::new();
-    let mut found_shorthand = false;
+    let mut header: Vec<String> = Vec::new();
+    let mut body: Vec<String> = Vec::new();
+    let mut seen_header = false;
 
     for line in source.lines() {
+        if !seen_header {
+            header.push(line.to_owned());
+            seen_header = line.trim_start().starts_with("classDiagram");
+            continue;
+        }
         if let Some(caps) = shorthand_re.captures(line) {
-            found_shorthand = true;
             let class_name = &caps[1];
             let member = caps[2].trim().to_owned();
-
-            // Find or create entry for this class
-            if let Some(entry) = class_members
-                .iter_mut()
-                .find(|(name, _)| name == class_name)
-            {
+            if let Some(entry) = class_members.iter_mut().find(|(n, _)| n == class_name) {
                 entry.1.push(member);
             } else {
                 class_members.push((class_name.to_owned(), vec![member]));
             }
         } else {
-            result_lines.push(line.to_owned());
+            body.push(line.to_owned());
         }
     }
 
-    if !found_shorthand {
+    if class_members.is_empty() {
         return source.to_owned();
     }
 
-    // Append class blocks for collected members
+    let mut out = header;
     for (name, members) in &class_members {
-        result_lines.push(String::new());
-        result_lines.push(format!("    class {name} {{"));
+        out.push(format!("    class {name} {{"));
         for member in members {
-            result_lines.push(format!("        {member}"));
+            out.push(format!("        {member}"));
         }
-        result_lines.push("    }".to_owned());
+        out.push("    }".to_owned());
     }
-
-    result_lines.join("\n")
+    out.extend(body);
+    out.join("\n")
 }
 
 /// Pre-process flowchart source into the subset figurehead parses reliably.
@@ -2673,5 +2672,42 @@ mod sequence_tests {
         assert!(prepared.source.contains("hello world"));
         assert!(prepared.source.contains("foo bar"));
         assert_eq!(prepared.sequence.unwrap().messages, 2);
+    }
+}
+
+/// Tests for classDiagram shorthand (T5.4, review F14).
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+
+    fn render_text(source: &str) -> String {
+        render_mermaid(source, 200)
+            .expect("class diagram should render")
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn f14_shorthand_members_do_not_duplicate_classes() {
+        let text = render_text(
+            "classDiagram\n    Animal <|-- Duck\n    Animal : +int age\n    Duck : +swim()",
+        );
+        assert_eq!(text.matches("Animal").count(), 1, "{text}");
+        assert_eq!(text.matches("Duck").count(), 1, "{text}");
+        assert!(
+            text.contains("+int age") && text.contains("+swim()"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn generated_blocks_follow_the_header() {
+        let out = preprocess_class_diagram("classDiagram\n    A <|-- B\n    A : +x");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "classDiagram");
+        assert_eq!(lines[1].trim(), "class A {");
+        assert!(out.find("class A {").unwrap() < out.find("A <|-- B").unwrap());
     }
 }
