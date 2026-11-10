@@ -14,11 +14,7 @@ mod renderer;
 mod search;
 mod style;
 mod table;
-// Wired into main in T7.4.
-#[allow(dead_code)]
 mod termcaps;
-// Wired into the renderer in T7.4.
-#[allow(dead_code)]
 mod theme;
 mod wrap;
 
@@ -73,7 +69,6 @@ fn run() -> Result<ExitCode> {
         info::print_info()?;
         return Ok(ExitCode::SUCCESS);
     }
-    let no_color = cli::no_color_requested();
     let input = read_input(&args)?;
 
     // Resolve diagram renderer
@@ -87,13 +82,21 @@ fn run() -> Result<ExitCode> {
         let width = piped_width(std::env::var("COLUMNS").ok().as_deref(), || {
             terminal::size().ok().map(|(w, _)| usize::from(w))
         });
-        let doc_lines = parser::render(&input.text, width, diagram_renderer.as_ref());
+        // Plain text: the mono theme keeps the text markers (back-ticks,
+        // gutters) and links keep their URL.
+        let options = parser::RenderOptions {
+            theme: &theme::Theme::mono(),
+            hyperlinks: false,
+        };
+        let doc_lines = parser::render_with(&input.text, width, diagram_renderer.as_ref(), options);
         return match write_plain(&doc_lines) {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
             other => other.map(|()| ExitCode::SUCCESS).map_err(Into::into),
         };
     }
 
+    let caps = setup_theme(theme::ThemeName::Auto);
+    let no_color = caps.no_color || theme::current().is_mono();
     let (width, height) = terminal::size().context("cannot get the terminal size")?;
     let mut pager = pager::Pager::new(
         input.text,
@@ -108,6 +111,30 @@ fn run() -> Result<ExitCode> {
     }
     let outcome = pager.run()?;
     Ok(outcome.map_or(ExitCode::SUCCESS, pager::exit_with_signal))
+}
+
+/// Detect the terminal's capabilities, ask it for its colours if the theme
+/// is `auto`, and set the process-wide theme and capabilities.
+fn setup_theme(choice: theme::ThemeName) -> termcaps::Caps {
+    let mut caps = termcaps::detect_from_env();
+    let only_16 = caps.depth == theme::ColorDepth::Ansi16;
+    if choice == theme::ThemeName::Auto
+        && !caps.no_color
+        && !only_16
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+    {
+        caps.colors = termcaps::query_colors(termcaps::QUERY_TIMEOUT);
+    }
+    let ctx = theme::ThemeContext {
+        no_color: caps.no_color,
+        only_16_colors: only_16,
+        colors: caps.bg_fg(),
+        light_hint: caps.colorfgbg_light,
+    };
+    theme::set_current(theme::resolve(choice, &ctx));
+    termcaps::set_current(caps);
+    caps
 }
 
 fn read_input(args: &cli::Args) -> Result<Input> {

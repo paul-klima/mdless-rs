@@ -294,6 +294,8 @@ pub enum ThemeName {
     Classic,
 }
 
+// `ALL`, `description` and `parse` are used by the CLI from T7.6 on.
+#[allow(dead_code)]
 impl ThemeName {
     pub const ALL: [Self; 6] = [
         Self::Auto,

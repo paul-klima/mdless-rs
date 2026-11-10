@@ -237,11 +237,8 @@ impl StyledSpan {
     }
 }
 
-// Used by the parser from T7.4 on.
-#[allow(dead_code)]
 /// Longest URL that is turned into an OSC 8 hyperlink.
 const MAX_LINK_LEN: usize = 2048;
-#[allow(dead_code)]
 /// URL schemes a terminal can open.
 const LINK_SCHEMES: [&str; 5] = ["http://", "https://", "mailto:", "ftp://", "file://"];
 
@@ -249,7 +246,6 @@ const LINK_SCHEMES: [&str; 5] = ["http://", "https://", "mailto:", "ftp://", "fi
 /// hyperlink: relative or unknown-scheme URLs, overlong URLs, and URLs with
 /// control characters. Spaces and non-ASCII bytes are percent-encoded so
 /// the result is printable ASCII and cannot end the escape sequence.
-#[allow(dead_code)]
 pub fn hyperlink_target(url: &str) -> Option<Arc<str>> {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     if !LINK_SCHEMES.iter().any(|s| lower.starts_with(s)) || url.chars().any(char::is_control) {

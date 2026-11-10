@@ -726,7 +726,7 @@ impl Pager {
             mode: InputMode::Normal,
             search_state: None,
             search_input: String::new(),
-            help_lines: help::help_lines(),
+            help_lines: help::help_lines(crate::theme::current()),
             help_scroll: 0,
             count: None,
             message: None,
