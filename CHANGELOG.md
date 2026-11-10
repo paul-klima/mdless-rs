@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Themes: `auto` (default; derives a calm palette from the terminal's
+  background and foreground, queried with OSC 11/10), `dark`, `light`, `ansi`
+  (16 ANSI colours), `mono` (no colours) and `classic` (the 1.x palette).
+  Selected with `--theme` or `MDLESS_THEME`; `--list-themes` shows a sample
+  of each.
+- Terminal capability detection: colour depth (truecolor, 256 with
+  nearest-colour mapping, 16 → `ansi`), OSC 8 hyperlinks and dotted,
+  coloured link underlines in known modern terminals (off inside tmux and
+  screen). `--info` reports them together with the resolved theme.
+- Clickable links (OSC 8): where supported, link text is a hyperlink and the
+  `(url)` suffix is hidden.
+- Code blocks are drawn as a full-width panel with a language label.
+
 - Mermaid diagrams rendered as Unicode box-drawing text via the `figurehead`
   crate, behind the optional `ascii` feature: flowcharts (`graph`/`flowchart`),
   sequence, class, state and git-graph diagrams. Unsupported or malformed
@@ -27,8 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Color palette overhauled with custom RGB values for headings, code, quotes,
-  links and the status bar.
+- Calmer default look: one accent colour for H1/H2 and links, typography for
+  everything else, thin `─` H1 rule and no H2 rule, `▏` quote bar with muted
+  quote text, ☐/☑ task markers, padded inline code on a tinted background,
+  syntax colours muted toward the text colour (`InspiredGitHub` on light
+  backgrounds). The previous colourful palette is available as `--theme
+  classic`.
+- Piped output now uses the `mono` layout (code-block gutter and back-ticked
+  inline code, as before).
 - Release profile uses `opt-level = 3` instead of `"z"` (rendering 1.6–2.5×
   faster, binary about 0.8 MB larger).
 - The Makefile runs `cargo` directly instead of Docker, and every cargo call
