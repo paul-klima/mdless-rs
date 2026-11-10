@@ -530,6 +530,7 @@ dependencies = [
  "figurehead",
  "pulldown-cmark",
  "regex",
+ "signal-hook",
  "syntect",
  "unicode-width 0.2.2",
 ]

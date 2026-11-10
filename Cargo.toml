@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive"] }
 regex = "1"
 unicode-width = "0.2"
 anyhow = "1"
+signal-hook = "0.3"
 figurehead = { version = "0.4", optional = true }
 
 [features]

@@ -1,183 +1,957 @@
+//! Interactive pager: terminal setup/teardown, event loop, and frame drawing.
+//!
+//! Most logic is pure and unit-tested: status-bar layout ([`compose_status`]),
+//! line clipping ([`clip_segments`]), search-highlight overlay
+//! ([`line_segments`]), heading detection ([`heading_lines`]) and the state
+//! machine ([`Pager::handle_action`]). Each frame is built into a `Vec<u8>`
+//! and written with a single flush; identical frames are not re-sent.
+
 use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crossterm::{
-    cursor, event, execute, queue,
-    style::Print,
+    cursor,
+    event::{self, Event, KeyEventKind},
+    execute, queue,
+    style::{Attribute, Color, ContentStyle, PrintStyledContent, StyledContent},
     terminal::{self, ClearType},
 };
+use pulldown_cmark::{Event as MdEvent, Options, Parser, Tag, TagEnd};
+use unicode_width::UnicodeWidthChar;
 
 use crate::help;
 use crate::input::{self, Action, InputMode};
 use crate::renderer::DiagramRenderer;
-use crate::search::SearchState;
-use crate::style::{Document, DocumentLine, SpanStyle, StyledLine, StyledSpan};
+use crate::search::{Jump, SearchState};
+use crate::style::{Document, DocumentLine, SpanStyle, StyledLine};
+
+/// How long the event loop blocks before re-checking signal flags.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Upper bound on events drained in one batch (resize coalescing).
+const MAX_EVENT_BATCH: usize = 4096;
+/// Upper bound for a numeric count prefix.
+const MAX_COUNT: usize = 9_999_999;
+/// Upper bound on the search query length (chars).
+const MAX_QUERY_CHARS: usize = 1024;
+/// Minimum cells kept for the file name before optional status parts are dropped.
+const MIN_NAME_CELLS: usize = 12;
+/// Maximum cells the search query may take in the status bar.
+const MAX_STATUS_QUERY_CELLS: usize = 24;
+
+/// Set by the panic hook after it restored the terminal. A panic that is
+/// later caught (e.g. by `catch_unwind` around a diagram renderer) leaves the
+/// pager running on a restored terminal, so the loop re-enters raw mode.
+static PANIC_RESTORED: AtomicBool = AtomicBool::new(false);
+
+// ---------------------------------------------------------------------------
+// Text helpers (pure)
+// ---------------------------------------------------------------------------
+
+/// Characters that must never reach the terminal from untrusted text (file
+/// names, queries, error messages): C0 controls, DEL, C1 controls and bidi
+/// overrides/isolates/marks.
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Replace control and bidi characters with `?` so the text is safe to show.
+pub fn sanitize_for_display(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_unsafe_char(c) { '?' } else { c })
+        .collect()
+}
+
+fn char_width(c: char) -> usize {
+    c.width().unwrap_or(0)
+}
+
+fn str_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
+/// Longest prefix of `s` that fits in `max` cells; never splits a wide char.
+fn prefix_fitting(s: &str, max: usize) -> (&str, usize) {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        let w = char_width(c);
+        if used + w > max {
+            return (s.get(..i).unwrap_or(""), used);
+        }
+        used += w;
+    }
+    (s, used)
+}
+
+/// Longest suffix of `s` that fits in `max` cells; never splits a wide char.
+fn suffix_fitting(s: &str, max: usize) -> &str {
+    let mut used = 0;
+    let mut start = s.len();
+    for (i, c) in s.char_indices().rev() {
+        let w = char_width(c);
+        if used + w > max {
+            break;
+        }
+        used += w;
+        start = i;
+    }
+    s.get(start..).unwrap_or("")
+}
+
+/// Fit `s` into `max` cells, replacing the *start* with `…` if needed
+/// (keeps the end of a path, which is the informative part).
+fn truncate_left(s: &str, max: usize) -> String {
+    if str_width(s) <= max {
+        s.to_owned()
+    } else if max == 0 {
+        String::new()
+    } else {
+        format!("…{}", suffix_fitting(s, max - 1))
+    }
+}
+
+/// Fit `s` into `max` cells, replacing the *end* with `…` if needed.
+fn truncate_right(s: &str, max: usize) -> String {
+    if str_width(s) <= max {
+        s.to_owned()
+    } else if max == 0 {
+        String::new()
+    } else {
+        format!("{}…", prefix_fitting(s, max - 1).0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status bar (pure)
+// ---------------------------------------------------------------------------
+
+/// The status bar split into the main text and a dim help hint. The combined
+/// display width never exceeds `width - 1`, so the last cell of the last row
+/// is never written (which could scroll the screen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusLine {
+    text: String,
+    hint: String,
+}
+
+#[cfg(test)]
+impl StatusLine {
+    fn width(&self) -> usize {
+        str_width(&self.text) + str_width(&self.hint)
+    }
+}
+
+/// `"{top}-{bottom}/{total} {marker}"` where the marker is `ALL` (everything
+/// visible), `TOP`, `END` (last line visible) or the percentage of the
+/// document above the *bottom* visible line.
+#[allow(clippy::integer_division)]
+fn position_text(offset: usize, viewport: usize, total: usize) -> String {
+    if total == 0 {
+        return "(empty)".to_owned();
+    }
+    let top = (offset + 1).min(total);
+    let bottom = offset.saturating_add(viewport.max(1)).min(total).max(top);
+    let marker = match (offset == 0, bottom == total) {
+        (true, true) => "ALL".to_owned(),
+        (false, true) => "END".to_owned(),
+        (true, false) => "TOP".to_owned(),
+        (false, false) => format!("{}%", bottom.saturating_mul(100) / total),
+    };
+    format!("{top}-{bottom}/{total} {marker}")
+}
+
+/// Lay out `left` (file name, or a message) and the right-hand parts so the
+/// result fits `width - 1` cells. Parts are dropped in this order: the help
+/// hint, the search info; then the left text is truncated (file names from
+/// the left with `…`, messages from the right) and finally everything is
+/// clipped.
+fn compose_status(
+    left: &str,
+    left_is_message: bool,
+    search: Option<&str>,
+    position: &str,
+    show_hint: bool,
+    width: usize,
+) -> StatusLine {
+    let avail = width.saturating_sub(1);
+    let min_left = str_width(left).min(MIN_NAME_CELLS);
+
+    let mut candidates: Vec<(Option<&str>, bool)> = Vec::with_capacity(3);
+    if search.is_some() {
+        if show_hint {
+            candidates.push((search, true));
+        }
+        candidates.push((search, false));
+    } else if show_hint {
+        candidates.push((None, true));
+    }
+    candidates.push((None, false));
+
+    let mut chosen = (String::new(), String::new());
+    for (i, &(search_part, with_hint)) in candidates.iter().enumerate() {
+        let right =
+            search_part.map_or_else(|| format!("{position} "), |s| format!("{s}  {position} "));
+        let hint = if with_hint {
+            format!(" {} ", "h:help")
+        } else {
+            String::new()
+        };
+        let need = 1 + min_left + 2 + str_width(&right) + str_width(&hint);
+        chosen = (right, hint);
+        if need <= avail || i + 1 == candidates.len() {
+            break;
+        }
+    }
+    let (right, hint) = chosen;
+
+    let left_space = avail.saturating_sub(1 + 2 + str_width(&right) + str_width(&hint));
+    let left_text = if left_is_message {
+        truncate_right(left, left_space)
+    } else {
+        truncate_left(left, left_space)
+    };
+    let mut text = format!(" {left_text}");
+    let pad = avail.saturating_sub(str_width(&text) + str_width(&right) + str_width(&hint));
+    text.push_str(&" ".repeat(pad));
+    text.push_str(&right);
+
+    if str_width(&text) + str_width(&hint) > avail {
+        StatusLine {
+            text: truncate_right(&text, avail),
+            hint: String::new(),
+        }
+    } else {
+        StatusLine { text, hint }
+    }
+}
+
+/// The search prompt (`/query`), showing the tail of a long query, padded to
+/// `width - 1` cells. Returns the text and the cursor column.
+fn compose_prompt(query: &str, width: usize) -> (String, usize) {
+    let avail = width.saturating_sub(1);
+    if avail == 0 {
+        return (String::new(), 0);
+    }
+    // One cell for '/', one for the cursor.
+    let shown = truncate_left(query, avail.saturating_sub(2));
+    let mut text = format!("/{shown}");
+    let cursor_col = str_width(&text);
+    text.push_str(&" ".repeat(avail.saturating_sub(cursor_col)));
+    (text, cursor_col)
+}
+
+// ---------------------------------------------------------------------------
+// Line drawing (pure)
+// ---------------------------------------------------------------------------
+
+type Segment<'a> = (&'a str, ContentStyle);
+
+fn status_style(no_color: bool) -> ContentStyle {
+    if no_color {
+        let mut cs = ContentStyle::new();
+        cs.attributes.set(Attribute::Reverse);
+        cs
+    } else {
+        SpanStyle {
+            fg: Some(Color::Rgb {
+                r: 160,
+                g: 160,
+                b: 165,
+            }),
+            bg: Some(Color::Rgb {
+                r: 40,
+                g: 42,
+                b: 46,
+            }),
+            ..Default::default()
+        }
+        .to_content_style(false)
+    }
+}
+
+fn with_attr(mut cs: ContentStyle, attr: Attribute) -> ContentStyle {
+    cs.attributes.set(attr);
+    cs
+}
+
+/// Style for a search match. Under `NO_COLOR` matches use reverse video (the
+/// current match also bold + underlined) so they stay visible without colour.
+fn highlight_style(base: SpanStyle, current: bool, no_color: bool) -> ContentStyle {
+    if no_color {
+        let cs = with_attr(base.to_content_style(true), Attribute::Reverse);
+        if current {
+            with_attr(with_attr(cs, Attribute::Bold), Attribute::Underlined)
+        } else {
+            cs
+        }
+    } else if current {
+        base.with_current_search_highlight().to_content_style(false)
+    } else {
+        base.with_search_highlight().to_content_style(false)
+    }
+}
+
+/// Split a line's spans into styled segments, overlaying search matches
+/// (`(start, end, is_current)` byte ranges into the line's plain text).
+fn line_segments<'a>(
+    line: &'a StyledLine,
+    matches: &[(usize, usize, bool)],
+    no_color: bool,
+) -> Vec<Segment<'a>> {
+    let mut out = Vec::with_capacity(line.spans.len() + matches.len() * 2);
+    let mut span_start = 0;
+    for span in &line.spans {
+        let base = span.style.to_content_style(no_color);
+        let span_end = span_start + span.text.len();
+        let slice = |a: usize, b: usize| span.text.get(a - span_start..b - span_start);
+        let mut pos = span_start;
+        for &(ms, me, current) in matches {
+            if me <= pos || ms >= span_end {
+                continue;
+            }
+            if ms > pos {
+                if let Some(t) = slice(pos, ms) {
+                    out.push((t, base));
+                }
+                pos = ms;
+            }
+            let end = me.min(span_end);
+            if let Some(t) = slice(pos, end) {
+                out.push((t, highlight_style(span.style, current, no_color)));
+            }
+            pos = end;
+        }
+        if pos < span_end
+            && let Some(t) = slice(pos, span_end)
+        {
+            out.push((t, base));
+        }
+        span_start = span_end;
+    }
+    out
+}
+
+/// Clip segments to `width` display cells. A wide character that would
+/// straddle the edge is dropped. Returns the kept segments and their width.
+fn clip_segments<'a>(segments: &[Segment<'a>], width: usize) -> (Vec<Segment<'a>>, usize) {
+    let mut out = Vec::with_capacity(segments.len());
+    let mut used = 0;
+    for &(text, style) in segments {
+        let (fit, w) = prefix_fitting(text, width - used);
+        if !fit.is_empty() {
+            out.push((fit, style));
+        }
+        used += w;
+        if fit.len() < text.len() {
+            break;
+        }
+    }
+    (out, used)
+}
+
+// ---------------------------------------------------------------------------
+// Heading detection
+// ---------------------------------------------------------------------------
+
+/// First characters of each heading's text, in document order.
+fn heading_snippets(markdown: &str) -> Vec<String> {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut snippets = Vec::new();
+    let mut current: Option<String> = None;
+    for ev in Parser::new_ext(markdown, options) {
+        match ev {
+            MdEvent::Start(Tag::Heading { .. }) => current = Some(String::new()),
+            MdEvent::End(TagEnd::Heading(_)) => {
+                if let Some(text) = current.take() {
+                    let word: String = text
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(12)
+                        .collect();
+                    if !word.is_empty() {
+                        snippets.push(word);
+                    }
+                }
+            }
+            MdEvent::Text(t) | MdEvent::Code(t) => {
+                if let Some(buf) = current.as_mut() {
+                    buf.push_str(&t);
+                }
+            }
+            MdEvent::SoftBreak | MdEvent::HardBreak => {
+                if let Some(buf) = current.as_mut() {
+                    buf.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+    snippets
+}
+
+const fn text_line(doc_line: &DocumentLine) -> &StyledLine {
+    let DocumentLine::Text(line) = doc_line;
+    line
+}
+
+/// Whether the span covering byte `pos` of the line's plain text is bold.
+fn bold_at(line: &StyledLine, pos: usize) -> bool {
+    let mut start = 0;
+    for span in &line.spans {
+        let end = start + span.text.len();
+        if pos < end {
+            return span.style.bold;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Rendered line indices of headings.
+///
+/// The rendered `Document` carries no heading marker, so this is a
+/// heuristic: the markdown is parsed again for heading texts, and each
+/// heading is located, in order, as the next rendered line that contains the
+/// first word of the heading in a **bold** span (the parser renders all
+/// heading levels bold). A heading that cannot be found is skipped without
+/// advancing. A proper `is_heading`/level field on `StyledLine` set by the
+/// parser would make this exact.
+fn heading_lines(markdown: &str, document: &Document) -> Vec<usize> {
+    let snippets = heading_snippets(markdown);
+    if snippets.is_empty() {
+        return Vec::new();
+    }
+    let plain: Vec<String> = document
+        .doc_lines
+        .iter()
+        .map(|l| text_line(l).plain_text())
+        .collect();
+    let mut found = Vec::with_capacity(snippets.len());
+    let mut cursor = 0;
+    for snippet in &snippets {
+        let hit = plain
+            .iter()
+            .enumerate()
+            .skip(cursor)
+            .find(|(i, text)| {
+                text.find(snippet.as_str()).is_some_and(|pos| {
+                    document
+                        .doc_lines
+                        .get(*i)
+                        .is_some_and(|l| bold_at(text_line(l), pos))
+                })
+            })
+            .map(|(i, _)| i);
+        if let Some(i) = hit {
+            found.push(i);
+            cursor = i + 1;
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Scroll math (pure)
+// ---------------------------------------------------------------------------
+
+/// Offset that makes `line` visible: unchanged if it already is, otherwise
+/// the line is centred.
+#[allow(clippy::integer_division)]
+fn reveal_offset(offset: usize, line: usize, viewport: usize, max: usize) -> usize {
+    let viewport = viewport.max(1);
+    if line >= offset && line < offset + viewport {
+        offset
+    } else {
+        line.saturating_sub(viewport / 2).min(max)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal setup / teardown
+// ---------------------------------------------------------------------------
+
+/// Restore the terminal. Every step is attempted even if an earlier one fails.
+fn restore_terminal() {
+    let mut out = io::stdout();
+    let _ = execute!(out, terminal::EndSynchronizedUpdate);
+    let _ = execute!(
+        out,
+        crossterm::style::SetAttribute(Attribute::Reset),
+        crossterm::style::ResetColor
+    );
+    let _ = execute!(out, cursor::Show);
+    let _ = execute!(out, terminal::EnableLineWrap);
+    let _ = execute!(out, terminal::LeaveAlternateScreen);
+    let _ = terminal::disable_raw_mode();
+}
+
+/// Raw mode + alternate screen, restored on drop.
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        let mut guard = Self { active: false };
+        guard.activate()?;
+        Ok(guard)
+    }
+
+    fn activate(&mut self) -> io::Result<()> {
+        // Drop any stale saved state (after an external stop/continue the
+        // shell may have reset the tty), so raw mode really is re-applied.
+        let _ = terminal::disable_raw_mode();
+        terminal::enable_raw_mode()?;
+        self.active = true;
+        execute!(
+            io::stdout(),
+            terminal::EnterAlternateScreen,
+            terminal::DisableLineWrap,
+            cursor::Hide
+        )
+    }
+
+    fn deactivate(&mut self) {
+        if self.active {
+            restore_terminal();
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.deactivate();
+    }
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// Installs a panic hook that restores the terminal; the previous hook is
+/// reinstalled on drop. (Kept in addition to [`TerminalGuard`] because with
+/// `panic = "abort"` destructors would not run.)
+struct PanicHookGuard {
+    original: Arc<PanicHook>,
+}
+
+impl PanicHookGuard {
+    fn install() -> Self {
+        let original: Arc<PanicHook> = Arc::new(std::panic::take_hook());
+        let chained = Arc::clone(&original);
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            PANIC_RESTORED.store(true, Ordering::SeqCst);
+            chained(info);
+        }));
+        Self { original }
+    }
+}
+
+impl Drop for PanicHookGuard {
+    fn drop(&mut self) {
+        // set_hook panics when called while panicking.
+        if !std::thread::panicking() {
+            let original = Arc::clone(&self.original);
+            std::panic::set_hook(Box::new(move |info| original(info)));
+        }
+    }
+}
+
+/// Signal flags: SIGTERM/SIGHUP/SIGINT end the pager (after restoring the
+/// terminal), SIGTSTP suspends it, SIGCONT forces a re-setup and redraw.
+#[cfg(unix)]
+struct Signals {
+    terminate: Arc<std::sync::atomic::AtomicUsize>,
+    suspend: Arc<AtomicBool>,
+    resumed: Arc<AtomicBool>,
+    ids: Vec<signal_hook::SigId>,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn install() -> io::Result<Self> {
+        use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGTSTP};
+        use signal_hook::flag;
+
+        let mut signals = Self {
+            terminate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            suspend: Arc::new(AtomicBool::new(false)),
+            resumed: Arc::new(AtomicBool::new(false)),
+            ids: Vec::new(),
+        };
+        for sig in [SIGTERM, SIGHUP, SIGINT] {
+            let value = usize::try_from(sig).unwrap_or(usize::MAX);
+            let id = flag::register_usize(sig, Arc::clone(&signals.terminate), value)?;
+            signals.ids.push(id);
+        }
+        let id = flag::register(SIGTSTP, Arc::clone(&signals.suspend))?;
+        signals.ids.push(id);
+        let id = flag::register(SIGCONT, Arc::clone(&signals.resumed))?;
+        signals.ids.push(id);
+        Ok(signals)
+    }
+
+    fn take_terminate(&self) -> Option<i32> {
+        match self.terminate.swap(0, Ordering::SeqCst) {
+            0 => None,
+            v => Some(i32::try_from(v).unwrap_or(signal_hook::consts::SIGTERM)),
+        }
+    }
+
+    fn take_suspend(&self) -> bool {
+        self.suspend.swap(false, Ordering::SeqCst)
+    }
+
+    fn take_resumed(&self) -> bool {
+        self.resumed.swap(false, Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct Signals;
+
+#[cfg(not(unix))]
+impl Signals {
+    #[allow(clippy::unnecessary_wraps)]
+    const fn install() -> io::Result<Self> {
+        Ok(Self)
+    }
+    const fn take_terminate(&self) -> Option<i32> {
+        None
+    }
+    const fn take_suspend(&self) -> bool {
+        false
+    }
+    const fn take_resumed(&self) -> bool {
+        false
+    }
+}
+
+/// Terminate the process the way `sig` would by default (so the parent sees
+/// "killed by signal"); falls back to exit status `128 + sig`.
+pub fn exit_with_signal(sig: i32) -> std::process::ExitCode {
+    #[cfg(unix)]
+    {
+        let _ = signal_hook::low_level::emulate_default_handler(sig);
+    }
+    std::process::ExitCode::from(u8::try_from(128 + sig).unwrap_or(1))
+}
+
+// ---------------------------------------------------------------------------
+// Pager
+// ---------------------------------------------------------------------------
+
+/// What the event loop should do after an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Redraw,
+    Suspend,
+    Quit,
+}
 
 pub struct Pager {
     markdown: String,
-    filename: Option<String>,
+    /// Sanitised file name for the status bar.
+    display_name: String,
     no_color: bool,
+    renderer: Box<dyn DiagramRenderer>,
     document: Document,
-    scroll_offset: usize,
+    headings: Vec<usize>,
+    term_width: usize,
+    term_height: usize,
     viewport_height: usize,
-    viewport_width: usize,
-    input_mode: InputMode,
+    scroll_offset: usize,
+    mode: InputMode,
     search_state: Option<SearchState>,
     search_input: String,
-    show_help: bool,
-    renderer: Box<dyn DiagramRenderer>,
+    help_lines: Vec<StyledLine>,
+    help_scroll: usize,
+    count: Option<usize>,
+    message: Option<String>,
+    last_frame: Vec<u8>,
 }
 
 impl Pager {
     pub fn new(
         markdown: String,
-        filename: Option<String>,
+        filename: Option<&str>,
         no_color: bool,
         width: u16,
         height: u16,
         renderer: Box<dyn DiagramRenderer>,
     ) -> Self {
-        let viewport_width = width as usize;
-        let viewport_height = (height as usize).saturating_sub(1); // Reserve status bar
-        let doc_lines = crate::parser::render(&markdown, viewport_width, renderer.as_ref());
-        let document = Document::from_document_lines(doc_lines);
-
-        Self {
+        let display_name = sanitize_for_display(filename.unwrap_or("[stdin]"));
+        let mut pager = Self {
             markdown,
-            filename,
+            display_name,
             no_color,
-            document,
+            renderer,
+            document: Document::from_document_lines(Vec::new()),
+            headings: Vec::new(),
+            term_width: usize::from(width),
+            term_height: usize::from(height),
+            viewport_height: usize::from(height).saturating_sub(1),
             scroll_offset: 0,
-            viewport_height,
-            viewport_width,
-            input_mode: InputMode::Normal,
+            mode: InputMode::Normal,
             search_state: None,
             search_input: String::new(),
-            show_help: false,
-            renderer,
-        }
+            help_lines: help::help_lines(),
+            help_scroll: 0,
+            count: None,
+            message: None,
+            last_frame: Vec::new(),
+        };
+        pager.rebuild();
+        pager
     }
 
-    pub fn run(&mut self) -> anyhow::Result<()> {
-        let mut stdout = io::stdout();
+    /// Show a one-off message in the status bar (cleared on the next key).
+    pub fn set_message(&mut self, message: impl Into<String>) {
+        self.message = Some(sanitize_for_display(&message.into()));
+    }
 
-        // Install panic hook to restore terminal state on panic
-        let original_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let mut stdout = io::stdout();
-            let _ = execute!(stdout, cursor::Show, terminal::LeaveAlternateScreen);
-            let _ = terminal::disable_raw_mode();
-            original_hook(info);
-        }));
+    /// Run the pager. Returns `Some(signal)` if a terminating signal ended it;
+    /// the caller should then call [`exit_with_signal`].
+    pub fn run(&mut self) -> anyhow::Result<Option<i32>> {
+        // Signals first: if this fails the terminal is still untouched.
+        let signals = Signals::install()?;
+        let hook = PanicHookGuard::install();
+        let mut guard = TerminalGuard::enter()?;
+        let mut out = io::stdout();
 
-        terminal::enable_raw_mode()?;
-        execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)?;
+        let result = self.event_loop(&mut out, &mut guard, &signals);
 
-        let result = self.event_loop(&mut stdout);
-
-        execute!(stdout, cursor::Show, terminal::LeaveAlternateScreen)?;
-        terminal::disable_raw_mode()?;
-
-        // Remove custom panic hook; Rust re-installs the default one.
-        let _ = std::panic::take_hook();
-
+        drop(guard);
+        drop(hook);
+        drop(signals);
         result
     }
 
-    #[allow(clippy::integer_division)]
-    fn event_loop(&mut self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
-        self.draw(stdout)?;
+    fn rebuild(&mut self) {
+        let width = self.term_width.max(1);
+        let lines = crate::parser::render(&self.markdown, width, self.renderer.as_ref());
+        self.document = Document::from_document_lines(lines);
+        self.headings = heading_lines(&self.markdown, &self.document);
+    }
+
+    fn event_loop(
+        &mut self,
+        out: &mut io::Stdout,
+        guard: &mut TerminalGuard,
+        signals: &Signals,
+    ) -> anyhow::Result<Option<i32>> {
+        self.present(out, true)?;
 
         loop {
-            let event = event::read()?;
-            let action = input::map_event(&event, self.input_mode);
+            if let Some(sig) = signals.take_terminate() {
+                return Ok(Some(sig));
+            }
+            let mut dirty = false;
+            let suspended = signals.take_suspend();
+            if suspended {
+                self.suspend(guard, signals)?;
+            }
+            let resumed = signals.take_resumed();
+            if resumed {
+                guard.activate()?;
+                self.sync_size();
+            }
+            let mut force = suspended || resumed;
 
-            match action {
-                Action::Quit => {
-                    if self.show_help {
-                        self.show_help = false;
-                    } else {
-                        break;
+            if event::poll(POLL_INTERVAL)? {
+                let mut events = vec![event::read()?];
+                while events.len() < MAX_EVENT_BATCH && event::poll(Duration::ZERO)? {
+                    events.push(event::read()?);
+                }
+                dirty = true;
+
+                // Coalesce resizes: only the last size before a key (or at
+                // the end of the batch) is rendered.
+                let mut pending_resize = None;
+                for ev in &events {
+                    if let Event::Resize(w, h) = *ev {
+                        pending_resize = Some((w, h));
+                        continue;
                     }
-                }
-                Action::ScrollDown(n) => {
-                    self.scroll_down(n);
-                }
-                Action::ScrollUp(n) => {
-                    self.scroll_up(n);
-                }
-                Action::HalfPageDown => {
-                    self.scroll_down(self.viewport_height / 2);
-                }
-                Action::HalfPageUp => {
-                    self.scroll_up(self.viewport_height / 2);
-                }
-                Action::PageDown => {
-                    self.scroll_down(self.viewport_height.saturating_sub(1));
-                }
-                Action::PageUp => {
-                    self.scroll_up(self.viewport_height.saturating_sub(1));
-                }
-                Action::GoTop => {
-                    self.scroll_offset = 0;
-                }
-                Action::GoBottom => {
-                    self.scroll_offset = self.max_scroll();
-                }
-                Action::StartSearch => {
-                    self.input_mode = InputMode::Search;
-                    self.search_input.clear();
-                }
-                Action::SearchInput(c) => {
-                    self.search_input.push(c);
-                }
-                Action::SearchBackspace => {
-                    self.search_input.pop();
-                }
-                Action::SearchConfirm => {
-                    self.input_mode = InputMode::Normal;
-                    let query = std::mem::take(&mut self.search_input);
-                    if let Some(state) = SearchState::new(query, &self.document) {
-                        if let Some(m) = state.current_match() {
-                            self.scroll_to_line(m.line_idx);
+                    if let Some((w, h)) = pending_resize.take() {
+                        self.resize(w, h);
+                    }
+                    match self.handle_event(ev) {
+                        Flow::Quit => return Ok(None),
+                        Flow::Redraw => force = true,
+                        Flow::Suspend => {
+                            self.suspend(guard, signals)?;
+                            force = true;
                         }
-                        self.search_state = Some(state);
+                        Flow::Continue => {}
                     }
                 }
-                Action::SearchCancel => {
-                    self.input_mode = InputMode::Normal;
-                    self.search_input.clear();
+                if let Some((w, h)) = pending_resize {
+                    self.resize(w, h);
                 }
-                Action::NextMatch => {
-                    let line = self.search_state.as_mut().and_then(|s| {
-                        s.next_match();
-                        s.current_match().map(|m| m.line_idx)
-                    });
-                    if let Some(l) = line {
-                        self.scroll_to_line(l);
-                    }
-                }
-                Action::PrevMatch => {
-                    let line = self.search_state.as_mut().and_then(|s| {
-                        s.prev_match();
-                        s.current_match().map(|m| m.line_idx)
-                    });
-                    if let Some(l) = line {
-                        self.scroll_to_line(l);
-                    }
-                }
-                Action::ToggleHelp => {
-                    self.show_help = !self.show_help;
-                }
-                Action::Resize(w, h) => {
-                    self.resize(w as usize, h as usize);
-                }
-                Action::None => continue,
             }
 
-            self.draw(stdout)?;
+            if PANIC_RESTORED.swap(false, Ordering::SeqCst) {
+                guard.activate()?;
+                force = true;
+            }
+            if dirty || force {
+                self.present(out, force)?;
+            }
+        }
+    }
+
+    /// Ctrl-Z / SIGTSTP: restore the terminal, stop, and set it up again
+    /// when continued.
+    #[cfg_attr(not(unix), allow(clippy::unnecessary_wraps, clippy::unused_self))]
+    fn suspend(&mut self, guard: &mut TerminalGuard, signals: &Signals) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            guard.deactivate();
+            // Stops the process (SIGSTOP); returns once continued.
+            let _ = signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTSTP);
+            signals.take_suspend();
+            signals.take_resumed();
+            guard.activate()?;
+            self.sync_size();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (guard, signals);
+            self.set_message("Suspend is not supported on this platform");
+        }
+        Ok(())
+    }
+
+    fn sync_size(&mut self) {
+        if let Ok((w, h)) = terminal::size() {
+            self.resize(w, h);
+        }
+    }
+
+    /// Build the frame and write it with one flush, unless it is identical to
+    /// the last one. `force` clears the screen first (Ctrl-L, resume).
+    fn present(&mut self, out: &mut impl Write, force: bool) -> io::Result<()> {
+        let frame = self.render_frame()?;
+        if !force && frame == self.last_frame {
+            return Ok(());
+        }
+        if force {
+            queue!(out, terminal::Clear(ClearType::All))?;
+        }
+        out.write_all(&frame)?;
+        out.flush()?;
+        self.last_frame = frame;
+        Ok(())
+    }
+
+    // -- state machine ------------------------------------------------------
+
+    fn handle_event(&mut self, ev: &Event) -> Flow {
+        if let Event::Key(key) = ev {
+            if key.kind == KeyEventKind::Release {
+                return Flow::Continue;
+            }
+            // Messages are transient: any key press clears them.
+            self.message = None;
+        }
+        let action = input::map_event(ev, self.mode);
+        self.handle_action(&action)
+    }
+
+    fn handle_action(&mut self, action: &Action) -> Flow {
+        if let Action::Digit(d) = *action {
+            if d > 0 || self.count.is_some() {
+                let c = self.count.unwrap_or(0);
+                self.count = Some(
+                    c.saturating_mul(10)
+                        .saturating_add(usize::from(d))
+                        .min(MAX_COUNT),
+                );
+            }
+            return Flow::Continue;
+        }
+        let count = self.count.take();
+        let n = count.unwrap_or(1).max(1);
+
+        if self.apply_motion(action, count) {
+            return Flow::Continue;
         }
 
-        Ok(())
+        match action {
+            Action::Quit => return Flow::Quit,
+            Action::Redraw => return Flow::Redraw,
+            Action::Suspend => return Flow::Suspend,
+            Action::Resize(w, h) => self.resize(*w, *h),
+            Action::ToggleHelp => {
+                self.mode = if self.mode == InputMode::Help {
+                    InputMode::Normal
+                } else {
+                    self.help_scroll = 0;
+                    InputMode::Help
+                };
+            }
+            Action::Escape => {
+                self.search_state = None;
+                self.message = None;
+            }
+            Action::StartSearch => {
+                self.mode = InputMode::Search;
+                self.search_input.clear();
+            }
+            Action::SearchInput(c) => {
+                if !is_unsafe_char(*c) && self.search_input.chars().count() < MAX_QUERY_CHARS {
+                    self.search_input.push(*c);
+                }
+            }
+            Action::SearchBackspace => {
+                if self.search_input.pop().is_none() {
+                    self.mode = InputMode::Normal;
+                }
+            }
+            Action::SearchClearLine => self.search_input.clear(),
+            Action::SearchDeleteWord => {
+                let kept = self.search_input.trim_end().len();
+                self.search_input.truncate(kept);
+                let kept = self
+                    .search_input
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |i| i + 1);
+                self.search_input.truncate(kept);
+            }
+            Action::SearchCancel => {
+                self.mode = InputMode::Normal;
+                self.search_input.clear();
+            }
+            Action::SearchConfirm => self.confirm_search(),
+            Action::NextMatch => self.step_match(true, n),
+            Action::PrevMatch => self.step_match(false, n),
+            Action::NextHeading => self.next_heading(n),
+            Action::PrevHeading => self.prev_heading(n),
+            _ => {}
+        }
+        Flow::Continue
     }
 
     const fn max_scroll(&self) -> usize {
@@ -187,218 +961,681 @@ impl Pager {
             .saturating_sub(self.viewport_height)
     }
 
-    fn scroll_down(&mut self, n: usize) {
-        self.scroll_offset = (self.scroll_offset + n).min(self.max_scroll());
+    const fn help_max_scroll(&self) -> usize {
+        self.help_lines.len().saturating_sub(self.viewport_height)
     }
 
-    const fn scroll_up(&mut self, n: usize) {
-        self.scroll_offset = self.scroll_offset.saturating_sub(n);
+    /// Scrolling actions, for the document or (in help mode) the help text.
+    /// Returns `false` if `action` is not a motion.
+    #[allow(clippy::integer_division)]
+    fn apply_motion(&mut self, action: &Action, count: Option<usize>) -> bool {
+        let n = count.unwrap_or(1).max(1);
+        let vh = self.viewport_height;
+        let page = vh.saturating_sub(1).max(1).saturating_mul(n);
+        let half = (vh / 2).max(1).saturating_mul(n);
+        let help = self.mode == InputMode::Help;
+        let (cur, max) = if help {
+            (self.help_scroll, self.help_max_scroll())
+        } else {
+            (self.scroll_offset, self.max_scroll())
+        };
+        let target = match action {
+            Action::ScrollDown(k) => cur.saturating_add(k.saturating_mul(n)),
+            Action::ScrollUp(k) => cur.saturating_sub(k.saturating_mul(n)),
+            Action::HalfPageDown => cur.saturating_add(half),
+            Action::HalfPageUp => cur.saturating_sub(half),
+            Action::PageDown => cur.saturating_add(page),
+            Action::PageUp => cur.saturating_sub(page),
+            Action::GoTop => count.map_or(0, |line| line.saturating_sub(1)),
+            Action::GoBottom => count.map_or(max, |line| line.saturating_sub(1)),
+            _ => return false,
+        }
+        .min(max);
+        if help {
+            self.help_scroll = target;
+        } else {
+            self.scroll_offset = target;
+        }
+        true
+    }
+
+    fn reveal(&mut self, line: usize) {
+        self.scroll_offset = reveal_offset(
+            self.scroll_offset,
+            line,
+            self.viewport_height,
+            self.max_scroll(),
+        );
+    }
+
+    fn confirm_search(&mut self) {
+        self.mode = InputMode::Normal;
+        let query = std::mem::take(&mut self.search_input);
+        if query.is_empty() {
+            // Like less: an empty search repeats the previous one.
+            if self.search_state.is_some() {
+                self.step_match(true, 1);
+            }
+            return;
+        }
+        match SearchState::new(query, &self.document) {
+            Err(msg) => self.message = Some(sanitize_for_display(&msg)),
+            Ok(state) if state.match_count() == 0 => {
+                self.message = Some(format!(
+                    "Pattern not found: {}",
+                    sanitize_for_display(&state.query)
+                ));
+            }
+            Ok(mut state) => {
+                // Search from the top of the screen, like less.
+                if state.select_from_line(self.scroll_offset) == Jump::Wrapped {
+                    self.message = Some("Search hit BOTTOM, continuing at TOP".to_owned());
+                }
+                let line = state.current_match().map(|m| m.line_idx);
+                self.search_state = Some(state);
+                if let Some(line) = line {
+                    self.reveal(line);
+                }
+            }
+        }
+    }
+
+    fn step_match(&mut self, forward: bool, n: usize) {
+        let max = self.max_scroll();
+        let vh = self.viewport_height.max(1);
+        let Some(state) = self.search_state.as_mut() else {
+            self.message = Some("No previous search".to_owned());
+            return;
+        };
+        let mut wrapped = false;
+        for _ in 0..n.min(state.match_count().max(1)) {
+            let top = self.scroll_offset;
+            let jump = if forward {
+                state.next_from(top, top + vh)
+            } else {
+                state.prev_from(top, top + vh)
+            };
+            match jump {
+                Jump::NoMatches => {
+                    self.message = Some(format!(
+                        "Pattern not found: {}",
+                        sanitize_for_display(&state.query)
+                    ));
+                    return;
+                }
+                Jump::Wrapped => wrapped = true,
+                Jump::Moved => {}
+            }
+            if let Some(m) = state.current_match() {
+                self.scroll_offset = reveal_offset(self.scroll_offset, m.line_idx, vh, max);
+            }
+        }
+        if wrapped {
+            self.message = Some(
+                if forward {
+                    "Search hit BOTTOM, continuing at TOP"
+                } else {
+                    "Search hit TOP, continuing at BOTTOM"
+                }
+                .to_owned(),
+            );
+        }
+    }
+
+    fn next_heading(&mut self, n: usize) {
+        let max = self.max_scroll();
+        for _ in 0..n.min(self.headings.len().max(1)) {
+            let idx = self.headings.partition_point(|&h| h <= self.scroll_offset);
+            match self.headings.get(idx) {
+                Some(&h) if h.min(max) > self.scroll_offset => self.scroll_offset = h.min(max),
+                _ => {
+                    self.message = Some("No next heading".to_owned());
+                    return;
+                }
+            }
+        }
+    }
+
+    fn prev_heading(&mut self, n: usize) {
+        for _ in 0..n.min(self.headings.len().max(1)) {
+            let idx = self.headings.partition_point(|&h| h < self.scroll_offset);
+            let Some(&h) = idx.checked_sub(1).and_then(|i| self.headings.get(i)) else {
+                self.message = Some("No previous heading".to_owned());
+                return;
+            };
+            self.scroll_offset = h;
+        }
     }
 
     #[allow(clippy::integer_division)]
-    fn scroll_to_line(&mut self, line_idx: usize) {
-        // Center the match in the viewport
-        let half = self.viewport_height / 2;
-        self.scroll_offset = line_idx.saturating_sub(half).min(self.max_scroll());
-    }
-
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss
-    )]
-    fn resize(&mut self, width: usize, height: usize) {
+    fn resize(&mut self, width: u16, height: u16) {
+        let (width, height) = (usize::from(width), usize::from(height));
+        if width == self.term_width && height == self.term_height {
+            return;
+        }
         let old_total = self.document.doc_lines.len().max(1);
-        let proportion = self.scroll_offset as f64 / old_total as f64;
+        let old_offset = self.scroll_offset;
+        let current_visible = self.search_state.as_ref().is_some_and(|s| {
+            s.current_match().is_some_and(|m| {
+                m.line_idx >= old_offset && m.line_idx < old_offset + self.viewport_height
+            })
+        });
 
-        self.viewport_width = width;
+        self.term_width = width;
+        self.term_height = height;
         self.viewport_height = height.saturating_sub(1);
+        self.rebuild();
 
-        // Re-render
-        let doc_lines =
-            crate::parser::render(&self.markdown, self.viewport_width, self.renderer.as_ref());
-        self.document = Document::from_document_lines(doc_lines);
-
-        // Restore proportional scroll position
+        // Restore the proportional scroll position.
         let new_total = self.document.doc_lines.len().max(1);
-        self.scroll_offset = ((proportion * new_total as f64) as usize).min(self.max_scroll());
+        self.scroll_offset = old_offset
+            .saturating_mul(new_total)
+            .checked_div(old_total)
+            .unwrap_or(0)
+            .min(self.max_scroll());
+        self.help_scroll = self.help_scroll.min(self.help_max_scroll());
 
-        // Re-run search
-        if let Some(ref state) = self.search_state {
-            let query = state.query.clone();
-            self.search_state = SearchState::new(query, &self.document);
+        // Re-run the search on the new layout and keep the current match.
+        if let Some(old) = self.search_state.take()
+            && let Ok(mut state) = SearchState::new(old.query.clone(), &self.document)
+        {
+            if state.match_count() == old.match_count() {
+                state.current_idx = old.current_idx;
+            } else {
+                state.select_from_line(self.scroll_offset);
+            }
+            let line = state.current_match().map(|m| m.line_idx);
+            self.search_state = Some(state);
+            if current_visible && let Some(line) = line {
+                self.reveal(line);
+            }
         }
     }
 
-    fn draw(&self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
-        queue!(
-            stdout,
-            terminal::Clear(ClearType::All),
-            cursor::MoveTo(0, 0)
-        )?;
+    // -- drawing --------------------------------------------------------------
 
-        if self.show_help {
-            self.draw_help(stdout)?;
-        } else {
-            self.draw_viewport(stdout)?;
+    fn render_frame(&self) -> io::Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(16 * 1024);
+        queue!(buf, terminal::BeginSynchronizedUpdate, cursor::Hide)?;
+        if self.term_height > 0 && self.term_width > 0 {
+            for row in 0..self.viewport_height {
+                queue!(buf, cursor::MoveTo(0, to_u16(row)))?;
+                let used = if self.mode == InputMode::Help {
+                    self.help_lines
+                        .get(self.help_scroll + row)
+                        .map_or(Ok(0), |line| self.draw_line(&mut buf, line, &[]))?
+                } else {
+                    let idx = self.scroll_offset + row;
+                    match self.document.doc_lines.get(idx) {
+                        Some(doc_line) => {
+                            let matches = self
+                                .search_state
+                                .as_ref()
+                                .map(|s| s.matches_on_line(idx))
+                                .unwrap_or_default();
+                            self.draw_line(&mut buf, text_line(doc_line), &matches)?
+                        }
+                        None => 0,
+                    }
+                };
+                if used < self.term_width {
+                    queue!(buf, terminal::Clear(ClearType::UntilNewLine))?;
+                }
+            }
+            self.draw_status(&mut buf)?;
         }
-
-        self.draw_status_bar(stdout)?;
-        stdout.flush()?;
-        Ok(())
+        queue!(buf, terminal::EndSynchronizedUpdate)?;
+        Ok(buf)
     }
 
-    #[allow(clippy::cast_possible_truncation)]
-    fn draw_viewport(&self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
-        let start = self.scroll_offset;
-        let end = (start + self.viewport_height).min(self.document.doc_lines.len());
-
-        for (row, line_idx) in (start..end).enumerate() {
-            queue!(stdout, cursor::MoveTo(0, row as u16))?;
-            let DocumentLine::Text(line) = &self.document.doc_lines[line_idx];
-            self.draw_line(stdout, line, line_idx)?;
-        }
-
-        Ok(())
-    }
-
+    /// Draw one line clipped to the terminal width; returns the cells used.
     fn draw_line(
         &self,
-        stdout: &mut io::Stdout,
+        buf: &mut Vec<u8>,
         line: &StyledLine,
-        line_idx: usize,
-    ) -> anyhow::Result<()> {
-        let search_matches = self
-            .search_state
-            .as_ref()
-            .map(|s| s.matches_on_line(line_idx))
-            .unwrap_or_default();
+        matches: &[(usize, usize, bool)],
+    ) -> io::Result<usize> {
+        let segments = line_segments(line, matches, self.no_color);
+        let (clipped, used) = clip_segments(&segments, self.term_width);
+        for (text, style) in clipped {
+            queue!(buf, PrintStyledContent(StyledContent::new(style, text)))?;
+        }
+        Ok(used)
+    }
 
-        if search_matches.is_empty() {
-            // No search matches — render spans directly
-            for span in &line.spans {
-                queue!(stdout, Print(span.to_styled_content(self.no_color)))?;
+    fn status_line(&self) -> StatusLine {
+        let width = self.term_width;
+        if self.mode == InputMode::Help {
+            let position = position_text(
+                self.help_scroll,
+                self.viewport_height,
+                self.help_lines.len(),
+            );
+            return compose_status(
+                "Help: j/k scroll, Esc/q close",
+                true,
+                None,
+                &position,
+                false,
+                width,
+            );
+        }
+        let position = position_text(
+            self.scroll_offset,
+            self.viewport_height,
+            self.document.doc_lines.len(),
+        );
+        let search = self.search_state.as_ref().map(|s| {
+            let q = truncate_right(&sanitize_for_display(&s.query), MAX_STATUS_QUERY_CELLS);
+            s.current_match_number().map_or_else(
+                || format!("/{q} [0/0]"),
+                |i| format!("/{q} [{i}/{}]", s.match_count()),
+            )
+        });
+        let pending;
+        let (left, is_message) = match (&self.message, self.count) {
+            (Some(m), _) => (m.as_str(), true),
+            (None, Some(c)) => {
+                pending = format!("{c}");
+                (pending.as_str(), true)
             }
+            (None, None) => (self.display_name.as_str(), false),
+        };
+        compose_status(left, is_message, search.as_deref(), &position, true, width)
+    }
+
+    fn draw_status(&self, buf: &mut Vec<u8>) -> io::Result<()> {
+        let row = to_u16(self.viewport_height);
+        let style = status_style(self.no_color);
+        queue!(buf, cursor::MoveTo(0, row))?;
+        if self.mode == InputMode::Search {
+            let (text, col) = compose_prompt(&self.search_input, self.term_width);
+            queue!(
+                buf,
+                PrintStyledContent(StyledContent::new(style, text.as_str())),
+                terminal::Clear(ClearType::UntilNewLine),
+                cursor::MoveTo(to_u16(col), row),
+                cursor::Show
+            )?;
+            return Ok(());
+        }
+        let status = self.status_line();
+        let text_style = if self.message.is_some() {
+            with_attr(style, Attribute::Bold)
         } else {
-            // Need to overlay search highlights
-            let mut byte_pos = 0;
-
-            for span in &line.spans {
-                let span_start = byte_pos;
-                let span_end = byte_pos + span.text.len();
-
-                // Check if any search match overlaps this span
-                let mut pos = span_start;
-                for &(match_start, match_end, is_current) in &search_matches {
-                    if match_end <= span_start || match_start >= span_end {
-                        continue;
-                    }
-
-                    // Render portion before match
-                    if pos < match_start && match_start < span_end {
-                        let pre = &span.text[pos - span_start..match_start - span_start];
-                        let s = StyledSpan::new(pre, span.style);
-                        queue!(stdout, Print(s.to_styled_content(self.no_color)))?;
-                        pos = match_start;
-                    }
-
-                    // Render matched portion
-                    let hl_start = pos.max(match_start) - span_start;
-                    let hl_end = match_end.min(span_end) - span_start;
-                    if hl_start < hl_end {
-                        let hl_text = &span.text[hl_start..hl_end];
-                        let hl_style = if is_current {
-                            span.style.with_current_search_highlight()
-                        } else {
-                            span.style.with_search_highlight()
-                        };
-                        let s = StyledSpan::new(hl_text, hl_style);
-                        queue!(stdout, Print(s.to_styled_content(self.no_color)))?;
-                        pos = match_end.min(span_end);
-                    }
-                }
-
-                // Render remaining portion of span
-                if pos < span_end {
-                    let rest = &span.text[pos - span_start..];
-                    let s = StyledSpan::new(rest, span.style);
-                    queue!(stdout, Print(s.to_styled_content(self.no_color)))?;
-                }
-
-                byte_pos = span_end;
-            }
+            style
+        };
+        queue!(
+            buf,
+            PrintStyledContent(StyledContent::new(text_style, status.text.as_str()))
+        )?;
+        if !status.hint.is_empty() {
+            queue!(
+                buf,
+                PrintStyledContent(StyledContent::new(
+                    with_attr(style, Attribute::Dim),
+                    status.hint.as_str()
+                ))
+            )?;
         }
-
+        queue!(buf, terminal::Clear(ClearType::UntilNewLine))?;
         Ok(())
     }
+}
 
-    #[allow(clippy::cast_possible_truncation)]
-    fn draw_help(&self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
-        let help_lines = help::help_lines();
-        let end = help_lines.len().min(self.viewport_height);
+fn to_u16(v: usize) -> u16 {
+    u16::try_from(v).unwrap_or(u16::MAX)
+}
 
-        for (row, line) in help_lines.iter().enumerate().take(end) {
-            queue!(stdout, cursor::MoveTo(0, row as u16))?;
-            for span in &line.spans {
-                queue!(stdout, Print(span.to_styled_content(self.no_color)))?;
-            }
-        }
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::renderer::NoopRenderer;
+    use crate::style::{SpanStyle, StyledSpan};
+    use std::fmt::Write as _;
 
-        Ok(())
+    fn pager(md: &str, w: u16, h: u16) -> Pager {
+        Pager::new(
+            md.to_owned(),
+            Some("doc.md"),
+            false,
+            w,
+            h,
+            Box::new(NoopRenderer),
+        )
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::integer_division)]
-    fn draw_status_bar(&self, stdout: &mut io::Stdout) -> anyhow::Result<()> {
-        let row = self.viewport_height as u16;
-        queue!(stdout, cursor::MoveTo(0, row))?;
+    fn long_doc(n: usize) -> String {
+        (0..n).fold(String::new(), |mut s, i| {
+            let _ = writeln!(s, "line {i}\n");
+            s
+        })
+    }
 
-        let status_style = SpanStyle {
-            fg: Some(crossterm::style::Color::Rgb {
-                r: 160,
-                g: 160,
-                b: 165,
-            }),
-            bg: Some(crossterm::style::Color::Rgb {
-                r: 40,
-                g: 42,
-                b: 46,
-            }),
+    // -- text helpers --
+
+    #[test]
+    fn test_sanitize_strips_controls_and_bidi() {
+        let s = sanitize_for_display("a\x1b]0;x\x07b\u{9b}c\u{202e}d\u{7f}e");
+        assert_eq!(s, "a?]0;x?b?c?d?e");
+        assert_eq!(sanitize_for_display("日本.md"), "日本.md");
+    }
+
+    #[test]
+    fn test_truncate_left_and_right() {
+        assert_eq!(truncate_left("/a/b/file.md", 20), "/a/b/file.md");
+        assert_eq!(truncate_left("/a/b/file.md", 8), "…file.md");
+        assert_eq!(truncate_right("hello world", 6), "hello…");
+        assert_eq!(truncate_left("x", 0), "");
+        // Wide chars are never split.
+        assert_eq!(truncate_left("日本語.md", 6), "…語.md");
+        assert_eq!(str_width(&truncate_left("日本語", 4)), 3);
+        assert_eq!(truncate_right("日本語", 4), "日…");
+    }
+
+    // -- status bar --
+
+    #[test]
+    fn test_position_text() {
+        assert_eq!(position_text(0, 10, 0), "(empty)");
+        assert_eq!(position_text(0, 10, 5), "1-5/5 ALL");
+        assert_eq!(position_text(0, 10, 100), "1-10/100 TOP");
+        assert_eq!(position_text(40, 10, 100), "41-50/100 50%");
+        assert_eq!(position_text(90, 10, 100), "91-100/100 END");
+        assert_eq!(position_text(0, 0, 100), "1-1/100 TOP");
+    }
+
+    #[test]
+    fn test_status_never_exceeds_width() {
+        let names = [
+            "short.md",
+            "/tmp/a_really_long_directory_name_for_testing_the_status_bar_layout/file.md",
+            "日本語のドキュメント日本語のドキュメント.md",
+        ];
+        for name in names {
+            for msg in [false, true] {
+                for search in [None, Some("/日本語 [12/345]")] {
+                    for width in 0..120 {
+                        let s =
+                            compose_status(name, msg, search, "1234-1260/99999 50%", true, width);
+                        assert!(
+                            s.width() < width.max(1),
+                            "width {width}: {:?} ({})",
+                            s,
+                            s.width()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_status_fills_and_shows_hint_when_room() {
+        let s = compose_status("doc.md", false, None, "1-10/100 TOP", true, 80);
+        assert_eq!(s.width(), 79);
+        assert!(s.text.starts_with(" doc.md"));
+        assert!(s.text.ends_with("1-10/100 TOP "));
+        assert_eq!(s.hint, " h:help ");
+    }
+
+    #[test]
+    fn test_status_truncates_name_from_left() {
+        let name = "/very/long/path/to/some/directory/README.md";
+        let s = compose_status(name, false, None, "1-10/100 TOP", true, 40);
+        assert!(s.text.contains("…"), "{s:?}");
+        assert!(s.text.contains("README.md"));
+        assert!(s.text.contains("1-10/100 TOP"));
+        assert!(s.width() <= 39);
+    }
+
+    #[test]
+    fn test_status_drops_hint_then_search() {
+        let s = compose_status("a.md", false, Some("/foo [1/2]"), "1-10/100 TOP", true, 40);
+        assert!(s.hint.is_empty());
+        assert!(s.text.contains("/foo [1/2]"));
+        let s = compose_status("a.md", false, Some("/foo [1/2]"), "1-10/100 TOP", true, 28);
+        assert!(!s.text.contains("/foo"));
+        assert!(s.text.contains("1-10/100 TOP"));
+        let s = compose_status("a.md", false, None, "1-10/100 TOP", false, 80);
+        assert!(s.hint.is_empty());
+        assert_eq!(s.width(), 79);
+    }
+
+    #[test]
+    fn test_prompt_fits_and_cursor() {
+        let (text, col) = compose_prompt("abc", 20);
+        assert_eq!(str_width(&text), 19);
+        assert_eq!(col, 4);
+        let long = "x".repeat(100);
+        let (text, col) = compose_prompt(&long, 30);
+        assert_eq!(str_width(&text), 29);
+        assert!(text.starts_with("/…"));
+        assert!(col <= 28);
+        let (text, col) = compose_prompt("日本語日本語日本語日本語", 10);
+        assert!(str_width(&text) <= 9);
+        assert!(col <= 8);
+        assert_eq!(compose_prompt("abc", 0), (String::new(), 0));
+    }
+
+    // -- line drawing --
+
+    #[test]
+    fn test_clip_segments_wide_chars() {
+        let cs = ContentStyle::new();
+        let segs = vec![("ab", cs), ("日本", cs), ("cd", cs)];
+        let (out, used) = clip_segments(&segs, 5);
+        assert_eq!(used, 4);
+        let text: String = out.iter().map(|(t, _)| *t).collect();
+        assert_eq!(text, "ab日");
+        let (out, used) = clip_segments(&segs, 100);
+        assert_eq!(used, 8);
+        assert_eq!(out.len(), 3);
+        let (out, used) = clip_segments(&segs, 0);
+        assert!(out.is_empty());
+        assert_eq!(used, 0);
+    }
+
+    #[test]
+    fn test_line_segments_overlay() {
+        let bold = SpanStyle {
+            bold: true,
             ..Default::default()
         };
+        let line = StyledLine::new(vec![
+            StyledSpan::plain("hello "),
+            StyledSpan::new("wörld", bold),
+        ]);
+        // Match "lo wö" spans the boundary; it is current.
+        let start = "hel".len();
+        let end = "hello wö".len();
+        let segs = line_segments(&line, &[(start, end, true)], false);
+        let texts: Vec<&str> = segs.iter().map(|(t, _)| *t).collect();
+        assert_eq!(texts, vec!["hel", "lo ", "wö", "rld"]);
+        let joined: String = texts.concat();
+        assert_eq!(joined, line.plain_text());
+    }
 
-        if self.input_mode == InputMode::Search {
-            let prompt = format!("/{}", self.search_input);
-            let padded = format!("{:width$}", prompt, width = self.viewport_width);
-            let span = StyledSpan::new(padded, status_style);
-            queue!(stdout, Print(span.to_styled_content(self.no_color)))?;
-        } else {
-            let filename = self.filename.as_deref().unwrap_or("[stdin]");
-            let total = self.document.doc_lines.len();
-            let current = self.scroll_offset + 1;
-            let pct = if total == 0 {
-                100
-            } else {
-                ((self.scroll_offset + self.viewport_height).min(total) * 100) / total
-            };
+    #[test]
+    fn test_no_color_highlight_uses_reverse() {
+        let cs = highlight_style(SpanStyle::default(), false, true);
+        assert!(cs.attributes.has(Attribute::Reverse));
+        assert_eq!(cs.background_color, None);
+        let cs = highlight_style(SpanStyle::default(), true, true);
+        assert!(cs.attributes.has(Attribute::Bold));
+        assert!(status_style(true).attributes.has(Attribute::Reverse));
+        assert!(status_style(false).background_color.is_some());
+    }
 
-            let search_info = self
-                .search_state
-                .as_ref()
-                .map_or_else(String::new, |state| {
-                    state.current_match_number().map_or_else(
-                        || format!("  /{} [0/0]", state.query),
-                        |n| format!("  /{} [{}/{}]", state.query, n, state.match_count()),
-                    )
-                });
+    // -- headings --
 
-            let left = format!(" {filename}");
-            let right = format!("{current}/{total} ({pct}%){search_info} ");
-            let mid_len = self.viewport_width.saturating_sub(left.len() + right.len());
-            let status = format!("{}{}{}", left, " ".repeat(mid_len), right);
-            let span = StyledSpan::new(status, status_style);
-            queue!(stdout, Print(span.to_styled_content(self.no_color)))?;
+    #[test]
+    fn test_heading_lines_detected() {
+        let md = "# Title\n\nSome **bold** text.\n\n## Second\n\npara\n\n### Third `code`\n\nend\n";
+        let p = pager(md, 60, 20);
+        assert_eq!(p.headings.len(), 3);
+        for (&idx, word) in p.headings.iter().zip(["Title", "Second", "Third"]) {
+            let text = text_line(&p.document.doc_lines[idx]).plain_text();
+            assert!(text.contains(word), "{text:?}");
         }
+    }
 
-        Ok(())
+    #[test]
+    fn test_heading_navigation() {
+        let mut md = String::from("# One\n\n");
+        md.push_str(&long_doc(30));
+        md.push_str("# Two\n\n");
+        md.push_str(&long_doc(30));
+        md.push_str("# Three\n\n");
+        md.push_str(&long_doc(30));
+        let mut p = pager(&md, 60, 10);
+        let h = p.headings.clone();
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[0], 0);
+        p.handle_action(&Action::NextHeading);
+        assert_eq!(p.scroll_offset, h[1]);
+        p.handle_action(&Action::NextHeading);
+        assert_eq!(p.scroll_offset, h[2]);
+        p.handle_action(&Action::NextHeading);
+        assert!(p.message.is_some());
+        p.handle_action(&Action::PrevHeading);
+        assert_eq!(p.scroll_offset, h[1]);
+        p.handle_action(&Action::Digit(2));
+        p.handle_action(&Action::PrevHeading);
+        assert_eq!(p.scroll_offset, 0);
+    }
+
+    // -- state machine --
+
+    #[test]
+    fn test_count_prefix() {
+        let mut p = pager(&long_doc(100), 60, 11);
+        p.handle_action(&Action::Digit(5));
+        p.handle_action(&Action::ScrollDown(1));
+        assert_eq!(p.scroll_offset, 5);
+        p.handle_action(&Action::Digit(5));
+        p.handle_action(&Action::Digit(0));
+        p.handle_action(&Action::GoTop);
+        assert_eq!(p.scroll_offset, 49);
+        p.handle_action(&Action::Digit(1));
+        p.handle_action(&Action::GoBottom);
+        assert_eq!(p.scroll_offset, 0);
+        p.handle_action(&Action::GoBottom);
+        assert_eq!(p.scroll_offset, p.max_scroll());
+        // A leading 0 is not a count.
+        p.handle_action(&Action::Digit(0));
+        assert!(p.count.is_none());
+    }
+
+    #[test]
+    fn test_paging_on_tiny_viewport() {
+        let mut p = pager(&long_doc(20), 60, 2);
+        p.handle_action(&Action::PageDown);
+        assert_eq!(p.scroll_offset, 1);
+        p.handle_action(&Action::HalfPageDown);
+        assert_eq!(p.scroll_offset, 2);
+    }
+
+    #[test]
+    fn test_help_mode_is_modal() {
+        let mut p = pager(&long_doc(100), 60, 11);
+        p.handle_action(&Action::ToggleHelp);
+        assert_eq!(p.mode, InputMode::Help);
+        p.handle_action(&Action::ScrollDown(1));
+        assert_eq!(p.scroll_offset, 0);
+        assert_eq!(p.help_scroll, 1);
+        p.handle_action(&Action::ToggleHelp);
+        assert_eq!(p.mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn test_search_flow_and_messages() {
+        let mut md = long_doc(50);
+        md.push_str("Needle here\n\n");
+        md.push_str(&long_doc(50));
+        let mut p = pager(&md, 60, 11);
+        p.handle_action(&Action::StartSearch);
+        for c in "needle".chars() {
+            p.handle_action(&Action::SearchInput(c));
+        }
+        p.handle_action(&Action::SearchConfirm);
+        let state = p.search_state.as_ref().unwrap();
+        assert_eq!(state.match_count(), 1);
+        let line = state.current_match().unwrap().line_idx;
+        assert!(line >= p.scroll_offset && line < p.scroll_offset + p.viewport_height);
+
+        p.handle_action(&Action::NextMatch);
+        assert!(p.message.as_deref().unwrap().contains("BOTTOM"));
+
+        p.handle_action(&Action::StartSearch);
+        for c in "zzz".chars() {
+            p.handle_action(&Action::SearchInput(c));
+        }
+        p.handle_action(&Action::SearchConfirm);
+        assert_eq!(p.message.as_deref(), Some("Pattern not found: zzz"));
+        // Old search kept.
+        assert_eq!(p.search_state.as_ref().unwrap().query, "needle");
+
+        p.handle_action(&Action::Escape);
+        assert!(p.search_state.is_none());
+        p.handle_action(&Action::NextMatch);
+        assert_eq!(p.message.as_deref(), Some("No previous search"));
+    }
+
+    #[test]
+    fn test_search_prompt_editing() {
+        let mut p = pager("x", 60, 11);
+        p.handle_action(&Action::StartSearch);
+        for c in "foo bar".chars() {
+            p.handle_action(&Action::SearchInput(c));
+        }
+        p.handle_action(&Action::SearchInput('\u{9b}'));
+        assert_eq!(p.search_input, "foo bar");
+        p.handle_action(&Action::SearchDeleteWord);
+        assert_eq!(p.search_input, "foo ");
+        p.handle_action(&Action::SearchClearLine);
+        assert_eq!(p.search_input, "");
+        p.handle_action(&Action::SearchBackspace);
+        assert_eq!(p.mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn test_resize_keeps_current_match() {
+        let md = (0..40).fold(String::new(), |mut s, i| {
+            let _ = writeln!(s, "para {i} foo\n");
+            s
+        });
+        let mut p = pager(&md, 60, 11);
+        p.handle_action(&Action::StartSearch);
+        for c in "foo".chars() {
+            p.handle_action(&Action::SearchInput(c));
+        }
+        p.handle_action(&Action::SearchConfirm);
+        for _ in 0..5 {
+            p.handle_action(&Action::NextMatch);
+        }
+        let before = p.search_state.as_ref().unwrap().current_idx;
+        p.handle_action(&Action::Resize(70, 15));
+        let state = p.search_state.as_ref().unwrap();
+        assert_eq!(state.current_idx, before);
+        let line = state.current_match().unwrap().line_idx;
+        assert!(line >= p.scroll_offset && line < p.scroll_offset + p.viewport_height);
+    }
+
+    #[test]
+    fn test_frame_skips_last_cell_and_clips() {
+        let md = format!("```\n{}\n```\n\n{}\n", "x".repeat(200), "word ".repeat(50));
+        let p = Pager::new(
+            md,
+            Some("/a/very/long/path/name/that/does/not/fit/in/the/status/bar/at/all.md"),
+            false,
+            30,
+            6,
+            Box::new(NoopRenderer),
+        );
+        assert!(p.status_line().width() <= 29);
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(frame.contains("all.md"));
     }
 }

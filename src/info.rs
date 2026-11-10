@@ -55,7 +55,7 @@ pub fn print_info() -> Result<()> {
     writeln!(stderr, "Terminal size:     {size_str}")?;
 
     // Color status
-    let color = if std::env::var("NO_COLOR").is_ok() {
+    let color = if crate::cli::no_color_requested() {
         "disabled"
     } else {
         "enabled"
