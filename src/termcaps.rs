@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use crate::theme::{ColorDepth, Rgb};
+use crate::theme::{ColorDepth, Rgb, ThemeContext};
 
 /// How long to wait for the terminal's OSC 10/11 answer.
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(100);
@@ -78,6 +78,16 @@ impl Caps {
         match self.colors {
             ColorQuery::Answered { bg, fg } => Some((bg, fg)),
             _ => None,
+        }
+    }
+
+    /// What theme resolution needs to know.
+    pub const fn theme_context(&self) -> ThemeContext {
+        ThemeContext {
+            no_color: self.no_color,
+            only_16_colors: matches!(self.depth, ColorDepth::Ansi16),
+            colors: self.bg_fg(),
+            light_hint: self.colorfgbg_light,
         }
     }
 }

@@ -2,14 +2,23 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser, error::ErrorKind};
 
+use crate::theme::ThemeName;
+
+/// Environment variable that selects the theme (the `--theme` flag wins).
+pub const THEME_ENV: &str = "MDLESS_THEME";
+
 const AFTER_HELP: &str = "\
 Keys: j/k scroll, Space/b page, g/G top/bottom, ]/[ headings, / search,
       n/N next/prev match, h or ? help, q quit.
 
 When stdout is not a terminal, the rendered document is written as plain text.
 
+Themes: auto (default), dark, light, ansi, mono, classic. `auto` asks the
+terminal for its colours and adapts; see --list-themes.
+
 Environment:
-  NO_COLOR   if set to a non-empty value, disable colors
+  MDLESS_THEME  theme to use when --theme is not given
+  NO_COLOR      if set to a non-empty value, disable colors (mono theme)
 
 Examples:
   mdless-rs README.md
@@ -27,6 +36,20 @@ pub struct Args {
     /// Markdown file to display (`-` or omitted: read standard input)
     pub file: Option<PathBuf>,
 
+    /// Colour theme
+    #[arg(
+        long,
+        value_enum,
+        ignore_case = true,
+        value_name = "THEME",
+        help = "Colour theme [default: auto; env: MDLESS_THEME]"
+    )]
+    pub theme: Option<ThemeName>,
+
+    /// List the available themes and exit
+    #[arg(long)]
+    pub list_themes: bool,
+
     /// Show detected terminal capabilities and exit
     #[arg(long)]
     pub info: bool,
@@ -39,9 +62,30 @@ impl Args {
     }
 }
 
-/// `NO_COLOR` is honoured only when present *and non-empty* (no-color.org).
-pub fn no_color_requested() -> bool {
-    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+/// Where the theme choice came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeSource {
+    Flag,
+    Env,
+    /// `MDLESS_THEME` holds an unknown name (it is ignored).
+    InvalidEnv(String),
+    Default,
+}
+
+/// The theme to use: `--theme`, else `MDLESS_THEME`, else `auto`.
+pub fn theme_choice(flag: Option<ThemeName>, env: Option<&str>) -> (ThemeName, ThemeSource) {
+    let from_env = || {
+        env.map(str::trim).filter(|v| !v.is_empty()).map_or(
+            (ThemeName::Auto, ThemeSource::Default),
+            |value| {
+                ThemeName::parse(value).map_or_else(
+                    || (ThemeName::Auto, ThemeSource::InvalidEnv(value.to_owned())),
+                    |theme| (theme, ThemeSource::Env),
+                )
+            },
+        )
+    };
+    flag.map_or_else(from_env, |theme| (theme, ThemeSource::Flag))
 }
 
 pub fn parse() -> Args {
@@ -98,6 +142,40 @@ mod tests {
         let args = Args::try_parse_from(["mdless-rs", "--info", "test.md"]).unwrap();
         assert!(args.info);
         assert_eq!(args.file, Some(PathBuf::from("test.md")));
+    }
+
+    #[test]
+    fn test_theme_flag() {
+        let args = Args::try_parse_from(["mdless-rs", "--theme", "light", "a.md"]).unwrap();
+        assert_eq!(args.theme, Some(ThemeName::Light));
+        let args = Args::try_parse_from(["mdless-rs", "--theme=Classic"]).unwrap();
+        assert_eq!(args.theme, Some(ThemeName::Classic));
+        assert!(Args::try_parse_from(["mdless-rs", "--theme", "solarized"]).is_err());
+        assert!(
+            Args::try_parse_from(["mdless-rs", "--list-themes"])
+                .unwrap()
+                .list_themes
+        );
+    }
+
+    #[test]
+    fn test_theme_choice_precedence() {
+        use ThemeName::{Auto, Dark, Light};
+        assert_eq!(
+            theme_choice(Some(Dark), Some("light")),
+            (Dark, ThemeSource::Flag)
+        );
+        assert_eq!(theme_choice(None, Some("light")), (Light, ThemeSource::Env));
+        assert_eq!(
+            theme_choice(None, Some(" LIGHT ")),
+            (Light, ThemeSource::Env)
+        );
+        assert_eq!(theme_choice(None, None), (Auto, ThemeSource::Default));
+        assert_eq!(theme_choice(None, Some("")), (Auto, ThemeSource::Default));
+        assert_eq!(
+            theme_choice(None, Some("neon")),
+            (Auto, ThemeSource::InvalidEnv("neon".to_owned()))
+        );
     }
 
     #[test]

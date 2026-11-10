@@ -65,8 +65,27 @@ fn is_broken_pipe(err: &anyhow::Error) -> bool {
 
 fn run() -> Result<ExitCode> {
     let args = cli::parse();
+    let env_theme = std::env::var(cli::THEME_ENV).ok();
+    let (choice, source) = cli::theme_choice(args.theme, env_theme.as_deref());
+    if let cli::ThemeSource::InvalidEnv(value) = &source {
+        let value = pager::sanitize_for_display(value);
+        let _ = writeln!(
+            io::stderr(),
+            "mdless-rs: ignoring {}={value}: not a theme (see --list-themes)",
+            cli::THEME_ENV
+        );
+    }
+    if args.list_themes {
+        let styled = io::stdout().is_terminal();
+        let caps = detect_caps(choice == theme::ThemeName::Auto);
+        let mut out = io::stdout().lock();
+        return match info::list_themes(&mut out, &caps, choice, styled) {
+            Err(e) if is_broken_pipe(&e) => Ok(ExitCode::SUCCESS),
+            other => other.map(|()| ExitCode::SUCCESS),
+        };
+    }
     if args.info {
-        info::print_info()?;
+        info::print_info(&detect_caps(true), choice, &source)?;
         return Ok(ExitCode::SUCCESS);
     }
     let input = read_input(&args)?;
@@ -95,7 +114,8 @@ fn run() -> Result<ExitCode> {
         };
     }
 
-    let caps = setup_theme(theme::ThemeName::Auto);
+    let caps = detect_caps(choice == theme::ThemeName::Auto);
+    theme::set_current(theme::resolve(choice, &caps.theme_context()));
     let (width, height) = terminal::size().context("cannot get the terminal size")?;
     let mut pager = pager::Pager::new(
         input.text,
@@ -112,26 +132,20 @@ fn run() -> Result<ExitCode> {
     Ok(outcome.map_or(ExitCode::SUCCESS, pager::exit_with_signal))
 }
 
-/// Detect the terminal's capabilities, ask it for its colours if the theme
-/// is `auto`, and set the process-wide theme.
-fn setup_theme(choice: theme::ThemeName) -> termcaps::Caps {
+/// Detect the terminal's capabilities from the environment and, with
+/// `query`, ask the terminal for its background and foreground (OSC 11/10).
+/// The query is only sent when stdin and stdout are terminals, colours are
+/// on and the terminal has more than 16 colours.
+fn detect_caps(query: bool) -> termcaps::Caps {
     let mut caps = termcaps::detect_from_env();
-    let only_16 = caps.depth == theme::ColorDepth::Ansi16;
-    if choice == theme::ThemeName::Auto
+    if query
         && !caps.no_color
-        && !only_16
+        && caps.depth != theme::ColorDepth::Ansi16
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
     {
         caps.colors = termcaps::query_colors(termcaps::QUERY_TIMEOUT);
     }
-    let ctx = theme::ThemeContext {
-        no_color: caps.no_color,
-        only_16_colors: only_16,
-        colors: caps.bg_fg(),
-        light_hint: caps.colorfgbg_light,
-    };
-    theme::set_current(theme::resolve(choice, &ctx));
     caps
 }
 
