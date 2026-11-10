@@ -469,6 +469,9 @@ impl Theme {
         let muted = mix_with_contrast(bg, text_fg, 0.62, MIN_CONTRAST);
         let subtle = mix_with_contrast(bg, text_fg, 0.30, 1.8);
         let rule = mix(bg, text_fg, 0.20);
+        // URLs are content when they can't be clicked: dimmer than text, but
+        // readable (subtle is only ~1.8:1 on light backgrounds).
+        let url = mix_with_contrast(bg, text_fg, 0.45, 3.0);
         let code_bg = mix(bg, text_fg, if dark { 0.06 } else { 0.045 });
         let inline_bg = mix(bg, text_fg, 0.10);
         let status_bg = mix(bg, text_fg, 0.08);
@@ -514,7 +517,7 @@ impl Theme {
             task_done: muted_s,
             task_glyphs: ["☐ ", "☑ "],
             link: accent_s.dotted_underline(Some(subtle.color())),
-            link_url: subtle_s,
+            link_url: fg(url),
             image: muted_s.italic(),
             footnote: accent_s,
             meta_key: muted_s,
@@ -624,7 +627,7 @@ impl Theme {
             ],
             search_match: SpanStyle::fg(Color::Black).on(Color::DarkYellow),
             search_current: SpanStyle::fg(Color::Black).on(Color::DarkCyan).bold(),
-            status_bar: PLAIN,
+            status_bar: muted,
             status_name: PLAIN.bold(),
             status_dim: subtle,
             help_title: PLAIN.bold(),
@@ -972,6 +975,10 @@ mod tests {
         }
         let subtle = rgb_of(theme.subtle).expect("subtle has a colour");
         assert!(contrast(subtle, bg) >= 1.8, "{}: subtle", theme.name);
+        if theme.name != ThemeName::Classic {
+            let url = rgb_of(theme.link_url).expect("link_url has a colour");
+            assert!(contrast(url, bg) >= 3.0, "{}: link_url", theme.name);
+        }
     }
 
     #[test]
