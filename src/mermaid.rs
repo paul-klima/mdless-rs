@@ -593,6 +593,7 @@ fn preprocess_class_diagram(source: &str) -> String {
 #[cfg(feature = "ascii")]
 fn preprocess_flowchart(source: &str) -> String {
     let mut result = String::with_capacity(source.len());
+    let mut subgraph_depth: usize = 0;
 
     for line in source.lines() {
         let trimmed = line.trim();
@@ -606,16 +607,163 @@ fn preprocess_flowchart(source: &str) -> String {
             continue;
         }
 
+        // Strip subgraph wrappers (figurehead can't parse them, inner nodes are fine)
+        if trimmed.starts_with("subgraph ") || trimmed == "subgraph" {
+            subgraph_depth += 1;
+            continue;
+        }
+        if trimmed == "end" && subgraph_depth > 0 {
+            subgraph_depth -= 1;
+            continue;
+        }
+
         if !result.is_empty() {
             result.push('\n');
         }
 
         // Strip double quotes and replace \n literal in node labels
-        let processed = line.replace('"', "").replace("\\n", " ");
+        let mut processed = line.replace('"', "").replace("\\n", " ");
+
+        // Strip <br/> variants → space
+        processed = strip_br_tags(&processed);
+
+        // Strip HTML tags (e.g. <i>, </i>, <b>, </b>)
+        processed = strip_html_tags(&processed);
+
+        // Convert edge labels: -- text --> to -->|text|
+        processed = convert_edge_labels(&processed);
+
         result.push_str(&processed);
     }
 
     result
+}
+
+/// Replace `<br/>`, `<br>`, `<br />` (case-insensitive) with a space.
+fn strip_br_tags(line: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            // Try to match <br/>, <br>, <br /> (case-insensitive)
+            if let Some(end) = match_br_tag(line, i) {
+                result.push(' ');
+                i = end;
+                continue;
+            }
+        }
+        result.push(line[i..].chars().next().unwrap_or(' '));
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    result
+}
+
+/// If `line[start..]` begins with a `<br>` variant, return the index past the closing `>`.
+fn match_br_tag(line: &str, start: usize) -> Option<usize> {
+    let rest = &line[start..];
+    let lower = rest.to_ascii_lowercase();
+    for pat in &["<br/>", "<br>", "<br />"] {
+        if lower.starts_with(pat) {
+            return Some(start + pat.len());
+        }
+    }
+    None
+}
+
+/// Strip simple HTML tags like `<i>`, `</i>`, `<b>`, `</b>`, `<em>`, `</em>`, etc.
+fn strip_html_tags(line: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let mut chars = line.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            // Peek ahead to see if this looks like a simple HTML tag
+            let mut tag = String::new();
+            let mut found_close = false;
+            for inner in chars.by_ref() {
+                if inner == '>' {
+                    found_close = true;
+                    break;
+                }
+                tag.push(inner);
+            }
+            if found_close && is_simple_html_tag(&tag) {
+                // Skip the tag entirely
+            } else {
+                // Not a recognized tag, keep it
+                result.push('<');
+                result.push_str(&tag);
+                if found_close {
+                    result.push('>');
+                }
+            }
+        } else {
+            result.push(ch);
+        }
+    }
+
+    result
+}
+
+/// Check if a tag body (without `<` `>`) is a simple formatting HTML tag.
+fn is_simple_html_tag(tag: &str) -> bool {
+    let tag = tag.trim();
+    let tag = tag.strip_prefix('/').unwrap_or(tag);
+    let tag = tag.to_ascii_lowercase();
+    matches!(
+        tag.as_str(),
+        "i" | "b" | "em" | "strong" | "u" | "s" | "sub" | "sup" | "small"
+    )
+}
+
+/// Convert `-- "text" -->` and `-- text -->` edge labels to `-->|text|`.
+/// Also handles `-.->`, `==>`, and unquoted variants.
+fn convert_edge_labels(line: &str) -> String {
+    // Pattern: `-- text -->` or `-- text ---` or `-- text -.->` or `-- text ==>`
+    // We scan for ` -- ` then find the next arrow.
+    let mut result = String::with_capacity(line.len());
+    let mut rest: &str = line;
+
+    while let Some(dash_pos) = rest.find(" -- ") {
+        // Look for the arrow after the label text
+        let after_dashes = &rest[dash_pos + 4..];
+        if let Some((label, arrow, arrow_end)) = find_edge_arrow(after_dashes) {
+            // Emit everything before the ` -- `
+            result.push_str(&rest[..dash_pos]);
+            // Emit ` arrow|label|`
+            result.push(' ');
+            result.push_str(arrow);
+            result.push('|');
+            result.push_str(label.trim());
+            result.push('|');
+            rest = &after_dashes[arrow_end..];
+        } else {
+            // No arrow found, keep as-is up to past ` -- `
+            result.push_str(&rest[..dash_pos + 4]);
+            rest = &rest[dash_pos + 4..];
+        }
+    }
+    result.push_str(rest);
+
+    result
+}
+
+/// Find the arrow at the end of an edge label.
+/// Input is the text after ` -- `, e.g. `"Yes" --> B[End]` or `Yes --> B`.
+/// Returns `(label_text, arrow, end_index_in_input)`.
+fn find_edge_arrow(s: &str) -> Option<(&str, &str, usize)> {
+    // Try each arrow pattern — longest first to avoid prefix conflicts
+    for arrow in &[" -->", " --->", " -.->", " ==>"] {
+        if let Some(pos) = s.find(arrow) {
+            let label = &s[..pos];
+            return Some((label, arrow.trim_start(), pos + arrow.len()));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
