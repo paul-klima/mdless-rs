@@ -1,6 +1,26 @@
 # mdless-rs
 
-A terminal markdown pager with syntax highlighting, written in Rust.
+A terminal markdown pager with syntax highlighting, written in Rust — and it
+**draws your Mermaid diagrams as text, right in the terminal**.
+
+````markdown
+```mermaid
+graph LR
+    A[Write] --> B[Render] --> C[Read]
+```
+````
+
+renders as
+
+```text
+┌───────┐    ┌────────┐    ┌──────┐
+│ Write │───▶│ Render │───▶│ Read │
+└───────┘    └────────┘    └──────┘
+```
+
+No browser, no image protocol, no external process: diagrams are rendered in
+pure Rust (via [figurehead](https://crates.io/crates/figurehead)) as Unicode
+box-drawing text that works in any terminal, over SSH, and in `tmux`.
 
 ## AI Disclosure
 
@@ -8,8 +28,11 @@ A terminal markdown pager with syntax highlighting, written in Rust.
 
 ## Features
 
+- **Diagrams as text** (with the `ascii` feature, see below): Mermaid
+  flowcharts, sequence, class, state and git-graph diagrams, plus "arrow-flow"
+  step lists
 - Syntax-highlighted code blocks (via syntect)
-- Search with match highlighting
+- Search with match highlighting (literal, case-sensitive)
 - Word wrap with proper Unicode support
 - Tables with box-drawing borders
 - Blockquote rendering with gutters
@@ -17,63 +40,99 @@ A terminal markdown pager with syntax highlighting, written in Rust.
 - Task list checkboxes
 - Link URLs displayed inline
 - `NO_COLOR` environment variable support
-- Diagram rendering (ASCII art and inline images, via optional features)
 
-## Feature Flags
+## Diagrams
 
-mdless-rs supports two optional feature flags for extended rendering capabilities:
+Diagram rendering is behind the optional **`ascii`** Cargo feature. It adds no
+system dependencies. Without it, diagram blocks are shown as ordinary code
+blocks.
 
-- **`ascii`** — Enables rendering of diagrams (e.g. Mermaid) as ASCII art using a text-based backend. Works in any terminal. No additional system dependencies required.
-- **`graphics`** — Enables inline image rendering for both diagrams and Markdown image references (`![alt](path)`). Requires a terminal that supports the Kitty graphics protocol or iTerm2 inline image protocol. Supported image formats: PNG, JPEG, GIF (first frame only), BMP, WebP. Only local file paths are supported; network URLs are not fetched.
+```sh
+cargo install mdless-rs --features ascii   # with diagram rendering (recommended)
+cargo install mdless-rs                    # minimal, no diagram rendering
+```
 
-The two features are independent and can be combined. When both are enabled, `graphics` takes precedence for terminals that support it and `ascii` is used as a fallback.
+Run `mdless-rs --info` to check whether your binary was built with `ascii`.
 
-## Terminal Compatibility
+### Mermaid
 
-| Terminal | Protocol | Image Support |
-|----------|----------|---------------|
-| Kitty | Kitty graphics | Full inline images |
-| iTerm2 | iTerm2 inline | Full inline images |
-| WezTerm | Kitty/iTerm2 | Full inline images |
-| Any terminal | Text | Diagrams as ASCII art |
+Fenced code blocks tagged `mermaid` are rendered as diagrams. Supported types:
+
+| Diagram | Header |
+|---------|--------|
+| Flowchart | `graph TD` / `graph LR` / `flowchart ...` |
+| Sequence diagram | `sequenceDiagram` |
+| Class diagram | `classDiagram` (including `Class : member` shorthand) |
+| State diagram | `stateDiagram` / `stateDiagram-v2` |
+| Git graph | `gitGraph` |
+
+Other diagram types (e.g. `pie`, `gantt`) and anything that fails to parse
+fall back to a normal code block, so nothing is lost. Diagrams wider than the
+terminal are clipped at the right edge.
+
+### Arrow-flow
+
+An **untagged** fenced code block that looks like a step list is drawn as a
+vertical chain of boxes. It needs a title line followed by at least three
+lines that start with an arrow (`→`, `->`, `=>`, `==>` or `-->`), and the
+arrow lines must not contain `{`, `}` or `;` (so ordinary code is left alone):
+
+````markdown
+```
+Login flow
+    → getIdToken()
+    → Bearer token in headers
+    → API call
+```
+````
+
+```text
+┌─────────────────────────┐
+│ Login flow              │
+└────────────┬────────────┘
+             │
+             ▼
+┌─────────────────────────┐
+│ getIdToken()            │
+└────────────┬────────────┘
+             ...
+```
+
+See [`samples/mermaid.md`](samples/mermaid.md) for more examples.
 
 ## Installation
 
-Build from source with full features (recommended):
+From source with diagram support (recommended):
 
-```bash
-# Full features (recommended)
-cargo install mdless-rs --features ascii,graphics
-
-# Lightweight (text-only diagrams)
+```sh
 cargo install mdless-rs --features ascii
-
-# Minimal (no diagram support)
-cargo install mdless-rs
 ```
 
 Or build locally:
 
 ```sh
-cargo build --release
+make build          # release build with --features ascii, copied to dist/mdless-rs
+# or
+cargo build --release --features ascii
 cp target/release/mdless-rs /usr/local/bin/
 ```
 
-Or using Docker (outputs to `dist/mdless-rs`):
-
-```sh
-make build
-```
+Requires Rust 1.88 or newer.
 
 ## Usage
 
 ```sh
 mdless-rs <file.md>
 cat file.md | mdless-rs
+mdless-rs --info        # show detected terminal info and compiled features, then exit
 ```
+
+When stdout is not a terminal (e.g. `mdless-rs file.md | head`), the document
+is rendered once and printed without the pager.
 
 ## Key Bindings
 
+<!-- KEYS-TABLE -->
 | Key | Action |
 |-----|--------|
 | j / Down / Enter | Scroll down one line |
@@ -87,14 +146,27 @@ cat file.md | mdless-rs
 | / | Start search |
 | n | Next match |
 | N | Previous match |
-| Esc | Cancel search |
+| Esc / Ctrl+C | Cancel search (while typing a search) |
 | h | Toggle help |
-| q | Quit |
+| q / Ctrl+C | Quit |
 
 ## Environment Variables
 
 - `NO_COLOR` - When set, disables all color output.
 - `COLUMNS` - Used as terminal width when output is piped.
+
+## Development
+
+```sh
+make ci        # the quality gate: fmt check, clippy --all-targets and tests for both feature sets
+make test      # cargo test, with and without --features ascii
+make lint      # clippy --all-targets -D warnings, with and without --features ascii
+make release   # make ci, then make build
+```
+
+`make build` alone is a fast release build and runs no checks; `make ci` (also
+run by GitHub Actions) is the gate. All cargo commands in the Makefile run
+under `nice -n 10`; use `make NICE= <target>` to run at normal priority.
 
 ## Security
 
