@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-11-12
+
 ### Added
 
 - Themes: `auto` (default; derives a calm palette from the terminal's
@@ -28,7 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text colour, only arrowheads carry the accent, labels are muted italic and
   sequence notes are warm. Every built-in theme defines these roles
   (`classic` keeps the 1.x cyan diagrams).
-
 - Mermaid diagrams rendered as Unicode box-drawing text via the `figurehead`
   crate, behind the optional `ascii` feature: flowcharts (`graph`/`flowchart`),
   sequence, class, state and git-graph diagrams. Unsupported or malformed
@@ -69,9 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed again during development, never released; see `aab15b8`). Images
   are shown as their alt text.
 
-### Fixed (review follow-up)
+### Fixed
 
-See `docs/review/` for the full review and `docs/review/TASKS.md` for task status.
+Follow-up to the project review; see `docs/review/` for the review and `docs/review/TASKS.md` for task status.
 
 - Task-list checkboxes now appear on the correct item; nested lists are indented correctly, with a hanging indent and depth-dependent bullets.
 - Syntax-highlighted comments no longer bleed into the next line; the syntect sets are loaded once per process.
@@ -81,6 +82,17 @@ See `docs/review/` for the full review and `docs/review/TASKS.md` for task statu
 - Pager: the status bar and search prompt fit the width; lines are clipped; frames are buffered; resizes are coalesced; the terminal is restored on SIGTERM/SIGHUP/SIGINT and by a drop guard; Ctrl-Z suspends.
 - New keys: Ctrl-F/B/E/Y, `?`/`H`, Esc, count prefixes (`50g`, `5j`), `[`/`]` heading navigation, Ctrl-L. Search is smart-case, with "not found" and "wrapped" messages.
 - `NO_COLOR` uses reverse video for the status bar and matches; piped output is plain text; a broken pipe exits quietly; `-` reads stdin; invalid UTF-8 input is accepted lossily.
+
+### Known issues
+
+- `]`/`[` heading navigation skips H5 and H6 headings in the `auto`, `dark`,
+  `light`, `ansi` and `mono` themes (they are italic, and headings are found
+  by their bold text).
+- The language label of a code panel is not stripped of control characters,
+  so a crafted fence info string can send escape sequences to the terminal.
+- Some malformed flowchart edges (long runs of `-`/`.` after a label) make
+  Mermaid preprocessing quadratic: a 60 KB block can take seconds, and it is
+  rendered again on every resize.
 
 ## [1.0.0] - 2026-03-14
 

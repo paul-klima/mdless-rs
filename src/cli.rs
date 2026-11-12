@@ -19,6 +19,8 @@ terminal for its colours and adapts; see --list-themes.
 Environment:
   MDLESS_THEME  theme to use when --theme is not given
   NO_COLOR      if set to a non-empty value, disable colors (mono theme)
+  COLORFGBG     light/dark hint for `auto` when the terminal does not answer
+  COLUMNS       output width when stdout is not a terminal
 
 Examples:
   mdless-rs README.md

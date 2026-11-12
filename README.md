@@ -54,8 +54,8 @@ system dependencies. Without it, diagram blocks are shown as ordinary code
 blocks.
 
 ```sh
-cargo install mdless-rs --features ascii   # with diagram rendering (recommended)
-cargo install mdless-rs                    # minimal, no diagram rendering
+cargo install --git https://github.com/axtesys-GmbH/mdless-rs --features ascii   # with diagram rendering (recommended)
+cargo install --git https://github.com/axtesys-GmbH/mdless-rs                    # minimal, no diagram rendering
 ```
 
 Run `mdless-rs --info` to check whether your binary was built with `ascii`.
@@ -170,10 +170,11 @@ See [`samples/mermaid.md`](samples/mermaid.md) for more examples.
 
 ## Installation
 
-From source with diagram support (recommended):
+mdless-rs is not published on crates.io. Install it from the repository
+with diagram support (recommended):
 
 ```sh
-cargo install mdless-rs --features ascii
+cargo install --git https://github.com/axtesys-GmbH/mdless-rs --tag v2.0.0 --features ascii
 ```
 
 Or build locally:
