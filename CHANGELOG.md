@@ -2,6 +2,98 @@
 
 All notable changes to this project will be documented in this file.
 
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [2.0.0] - 2026-11-12
+
+### Added
+
+- Themes: `auto` (default; derives a calm palette from the terminal's
+  background and foreground, queried with OSC 11/10), `dark`, `light`, `ansi`
+  (16 ANSI colours), `mono` (no colours) and `classic` (the 1.x palette).
+  Selected with `--theme` or `MDLESS_THEME`; `--list-themes` shows a sample
+  of each.
+- Terminal capability detection: colour depth (truecolor, 256 with
+  nearest-colour mapping, 16 → `ansi`), OSC 8 hyperlinks and dotted,
+  coloured link underlines in known modern terminals (off inside tmux and
+  screen). `--info` reports them together with the resolved theme.
+- Clickable links (OSC 8): where supported, link text is a hyperlink and the
+  `(url)` suffix is hidden.
+- Code blocks are drawn as a full-width panel with a language label.
+- Structured, calm diagram colours: Mermaid and arrow-flow output is
+  classified cell by cell into borders, lines, arrowheads, node text, titles
+  (participants, class names, the arrow-flow title), labels and notes, each
+  with its own theme style. Borders and lines are quiet, node text uses the
+  text colour, only arrowheads carry the accent, labels are muted italic and
+  sequence notes are warm. Every built-in theme defines these roles
+  (`classic` keeps the 1.x cyan diagrams).
+- Mermaid diagrams rendered as Unicode box-drawing text via the `figurehead`
+  crate, behind the optional `ascii` feature: flowcharts (`graph`/`flowchart`),
+  sequence, class, state and git-graph diagrams. Unsupported or malformed
+  diagrams fall back to a normal code block.
+- Arrow-flow diagrams: untagged code blocks with a title and `→`/`->`/`=>`
+  step lines are drawn as a vertical chain of boxes (`ascii` feature).
+- Mermaid preprocessing: `<br/>` in sequence messages, `Note over` boxes,
+  self-messages, classDiagram `Class : member` shorthand, and flowchart quoted
+  labels, literal `\n` and `style`/`classDef` directives.
+- `--info` flag: prints terminal environment, compiled features, terminal size
+  and color status, then exits.
+- `clippy.toml` (unwrap/expect/panic/print allowed in tests only), `make ci`
+  and `make release` targets, and a GitHub Actions workflow running fmt,
+  clippy `--all-targets` and tests for both feature sets, plus an MSRV job.
+- `rust-version = "1.88"` in `Cargo.toml`.
+
+### Changed
+
+- Calmer default look: one accent colour for H1/H2 and links, typography for
+  everything else, thin `─` H1 rule and no H2 rule, `▏` quote bar with muted
+  quote text, ☐/☑ task markers, padded inline code on a tinted background,
+  syntax colours muted toward the text colour (`InspiredGitHub` on light
+  backgrounds). The previous colourful palette is available as `--theme
+  classic`.
+- Piped output now uses the `mono` layout (code-block gutter and back-ticked
+  inline code, as before).
+- Release profile uses `opt-level = 3` instead of `"z"` (rendering 1.6–2.5×
+  faster, binary about 0.8 MB larger).
+- The Makefile runs `cargo` directly instead of Docker, and every cargo call
+  runs under `nice -n 10` (override with `make NICE= ...`). `make build` no
+  longer runs the checks; `make ci` is the gate.
+- `make lint` now lints all targets (including tests) for both feature sets.
+- README and CLAUDE.md rewritten to match the current feature set.
+
+### Removed
+
+- Kitty/iTerm2 inline graphics support and the `graphics` feature (added and
+  removed again during development, never released; see `aab15b8`). Images
+  are shown as their alt text.
+
+### Fixed
+
+Follow-up to the project review; see `docs/review/` for the review and `docs/review/TASKS.md` for task status.
+
+- Task-list checkboxes now appear on the correct item; nested lists are indented correctly, with a hanging indent and depth-dependent bullets.
+- Syntax-highlighted comments no longer bleed into the next line; the syntect sets are loaded once per process.
+- Long words, code lines (tabs expanded, ` ↪ ` continuation) and tables now always fit the terminal width; tables truncate with `…` (CJK-safe) and switch to a stacked layout when narrow.
+- Hardened control-character sanitizing (DEL, C1, bidi, `\r`) for document text and file names; nesting depth is capped, so deeply nested input can no longer exhaust memory.
+- YAML frontmatter (e.g. OKF) renders as metadata instead of a heading; GFM alerts, image placeholders, HTML text, `<br>`, footnote numbering and autolinks are fixed.
+- Pager: the status bar and search prompt fit the width; lines are clipped; frames are buffered; resizes are coalesced; the terminal is restored on SIGTERM/SIGHUP/SIGINT and by a drop guard; Ctrl-Z suspends.
+- New keys: Ctrl-F/B/E/Y, `?`/`H`, Esc, count prefixes (`50g`, `5j`), `[`/`]` heading navigation, Ctrl-L. Search is smart-case, with "not found" and "wrapped" messages.
+- `NO_COLOR` uses reverse video for the status bar and matches; piped output is plain text; a broken pipe exits quietly; `-` reads stdin; invalid UTF-8 input is accepted lossily.
+
+### Known issues
+
+- `]`/`[` heading navigation skips H5 and H6 headings in the `auto`, `dark`,
+  `light`, `ansi` and `mono` themes (they are italic, and headings are found
+  by their bold text).
+- The language label of a code panel is not stripped of control characters,
+  so a crafted fence info string can send escape sequences to the terminal.
+- Some malformed flowchart edges (long runs of `-`/`.` after a label) make
+  Mermaid preprocessing quadratic: a 60 KB block can take seconds, and it is
+  rendered again on every resize.
+
 ## [1.0.0] - 2026-03-14
 
 ### Added

@@ -1,82 +1,156 @@
-//! Mermaid diagram rendering via the `figurehead` crate.
+//! Mermaid diagram rendering via the `figurehead` crate, plus arrow-flow
+//! step lists drawn as boxes.
 //!
-//! Converts mermaid source into styled terminal lines. Returns `None`
-//! on parse/render failure so the caller can fall back to plain code display.
+//! Pipeline: budget check → [`preprocess_mermaid`] (rewrite the source into
+//! the subset figurehead handles, per diagram type) → `figurehead::render`
+//! inside [`catch_silently`] → validation (flowchart nodes, sequence
+//! participants/messages) and sequence overlays (notes, self-messages) →
+//! width check → styled lines. Every step returns `None` when the diagram
+//! cannot be shown faithfully, and the caller then shows the raw code block.
 
-#[cfg(feature = "ascii")]
+mod classify;
+
+pub use classify::{Kind, Role};
+
 use crate::parser::sanitize_control_chars;
-#[cfg(feature = "ascii")]
-use crate::style::{SpanStyle, StyledLine, StyledSpan};
-#[cfg(feature = "ascii")]
-use crossterm::style::Color;
-#[cfg(feature = "ascii")]
+use crate::style::{StyledLine, StyledSpan};
+use crate::theme::DiagramStyles;
+use crate::wrap::word_wrap;
 use regex::Regex;
-#[cfg(feature = "ascii")]
+use std::sync::LazyLock;
 use unicode_width::UnicodeWidthChar;
+
+/// Diagram styles for tests (the `dark` theme's).
+#[cfg(test)]
+pub fn test_styles() -> DiagramStyles {
+    crate::theme::Theme::dark().diagram
+}
+
+/// Largest mermaid source handed to figurehead (bytes); bigger blocks are
+/// shown as raw code. Bounds figurehead's time and memory (review S7).
+pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
+/// Largest mermaid / arrow-flow source (lines) that is rendered as a diagram.
+pub const MAX_SOURCE_LINES: usize = 2000;
+
+/// Is `source` small enough to render as a diagram?
+fn within_budget(source: &str) -> bool {
+    source.len() <= MAX_SOURCE_BYTES && source.lines().nth(MAX_SOURCE_LINES).is_none()
+}
 
 /// Attempt to render mermaid `source` as Unicode art constrained to `width` columns.
 ///
 /// Returns `Some(lines)` on success (including a "mermaid" label as the first line),
-/// or `None` if figurehead cannot parse/render the input.
-#[cfg(feature = "ascii")]
-pub fn render_mermaid(source: &str, width: usize) -> Option<Vec<StyledLine>> {
-    // Pre-process: strip <br/>, extract notes
-    let (cleaned_source, notes) = preprocess_mermaid(source);
+/// or `None` if figurehead cannot parse/render the input (or panics, or the
+/// output is missing content), so the caller can show the raw source.
+pub fn render_mermaid(
+    source: &str,
+    width: usize,
+    styles: &DiagramStyles,
+) -> Option<Vec<StyledLine>> {
+    if !within_budget(source) {
+        return None;
+    }
+    let prepared = preprocess_mermaid(source);
 
-    // Count expected messages in cleaned source for validation
-    let expected_messages = cleaned_source
-        .lines()
-        .filter(|l| {
-            let t = l.trim();
-            t.contains("->>") || t.contains("-->>")
-        })
-        .count();
+    // figurehead can panic on certain inputs: contain it without running
+    // the (terminal-restoring) panic hook, then fall back to raw code.
+    let rendered = catch_silently(|| figurehead::render(&prepared.source))?.ok()?;
 
-    // figurehead can panic on certain inputs, so catch panics
-    let rendered = std::panic::catch_unwind(|| figurehead::render(&cleaned_source))
-        .ok()?
-        .ok()?;
-
-    // Post-process: inject notes if possible
-    let final_rendered = if notes.is_empty() {
-        rendered
-    } else {
-        inject_notes(&rendered, &notes, expected_messages).unwrap_or(rendered)
-    };
-
-    let label_style = SpanStyle {
-        fg: Some(Color::DarkGrey),
-        dim: true,
-        ..Default::default()
-    };
-    let diagram_style = SpanStyle {
-        fg: Some(Color::Cyan),
-        ..Default::default()
-    };
-
-    let mut lines = Vec::new();
-
-    // "mermaid" label line
-    lines.push(StyledLine::new(vec![StyledSpan::new(
-        "mermaid",
-        label_style,
-    )]));
-
-    // Diagram lines — sanitize, truncate, style
-    for line in final_rendered.lines() {
-        let clean = sanitize_control_chars(line);
-        let truncated = truncate_to_width(&clean, width);
-        lines.push(StyledLine::new(vec![StyledSpan::new(
-            truncated,
-            diagram_style,
-        )]));
+    if !flowchart_complete(&prepared, &rendered) {
+        return None;
     }
 
+    let rows: Vec<Row> = match &prepared.sequence {
+        Some(info) => overlay_sequence(&rendered, info)?,
+        None => classified_cells(&rendered, prepared.kind)
+            .into_iter()
+            .map(cells_to_row)
+            .collect(),
+    };
+
+    // Too wide for the space after the quote/list prefix: show the source
+    // (which wraps) instead of clipping the diagram silently.
+    let widest = rows
+        .iter()
+        .map(|row| {
+            let text: String = row.iter().map(|(t, _)| t.as_str()).collect();
+            unicode_display_width(text.trim_end())
+        })
+        .max()
+        .unwrap_or(0);
+    if widest > width {
+        return None;
+    }
+
+    let mut lines = vec![StyledLine::new(vec![StyledSpan::new(
+        "mermaid",
+        Role::Caption.style(styles),
+    )])];
+    for row in rows {
+        let mut remaining = width;
+        let mut spans = Vec::new();
+        let last = row.len().saturating_sub(1);
+        for (i, (text, role)) in row.into_iter().enumerate() {
+            let text = if i == last { text.trim_end() } else { &text };
+            let clean = truncate_to_width(&sanitize_control_chars(text), remaining);
+            remaining = remaining.saturating_sub(unicode_display_width(&clean));
+            if !clean.is_empty() {
+                spans.push(StyledSpan::new(clean, role.style(styles)));
+            }
+        }
+        lines.push(StyledLine::new(spans));
+    }
     Some(lines)
 }
 
+/// Did figurehead keep every flowchart node? figurehead skips statements it
+/// cannot parse and still returns `Ok`, so a diagram could silently lose
+/// nodes and edges (review F5). Checks that every statement was readable
+/// and that the first word of each node's text (first 10 characters, since
+/// long labels are wrapped) appears in the output.
+fn flowchart_complete(prepared: &Prepared, rendered: &str) -> bool {
+    !prepared.unreadable
+        && prepared.expected.iter().all(|text| {
+            text.split_whitespace().next().is_none_or(|word| {
+                let end = word.char_indices().nth(10).map_or(word.len(), |(i, _)| i);
+                rendered.contains(&word[..end])
+            })
+        })
+}
+
+/// Serializes panic-hook swaps so concurrent callers (tests run in
+/// parallel) always restore the real hook rather than another caller's
+/// silent one.
+static HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f`, catching any panic **silently**: the global panic hook is
+/// replaced by a no-op for the duration of the call and restored afterwards
+/// (on the success and the panic path alike).
+///
+/// Panic hooks run *before* unwinding, so a plain `catch_unwind` would still
+/// fire the pager's hook (which leaves the alternate screen and raw mode)
+/// and print the message to stderr (review F1/S5). Returns `None` if `f`
+/// panicked.
+///
+/// This relies on `panic = "unwind"`; never set `panic = "abort"` in a
+/// Cargo profile, or every figurehead panic becomes a crash.
+fn catch_silently<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Option<R> {
+    let _guard = HOOK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    catch_silently_unlocked(f)
+}
+
+/// [`catch_silently`] without taking [`HOOK_LOCK`] (caller must hold it).
+fn catch_silently_unlocked<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Option<R> {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(f);
+    std::panic::set_hook(previous);
+    result.ok()
+}
+
 /// Truncate `text` to fit within `max_width` display columns (unicode-aware).
-#[cfg(feature = "ascii")]
 fn truncate_to_width(text: &str, max_width: usize) -> String {
     let mut result = String::new();
     let mut current_width = 0;
@@ -144,30 +218,6 @@ pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
     Some(steps)
 }
 
-/// Convert parsed arrow-flow steps into mermaid flowchart syntax.
-///
-/// Takes the output of `parse_arrow_flow()`: first element is the title,
-/// rest are step labels. Produces a `flowchart TD` with sequential edges.
-#[allow(dead_code)]
-pub fn arrow_flow_to_mermaid(steps: &[String]) -> String {
-    use std::fmt::Write as _;
-
-    let mut output = String::from("flowchart TD\n");
-
-    // Node declarations
-    for (i, step) in steps.iter().enumerate() {
-        let escaped = step.replace('"', "#quot;");
-        let _ = writeln!(output, "    N{i}[\"{escaped}\"]");
-    }
-
-    // Sequential edges
-    for i in 0..steps.len().saturating_sub(1) {
-        let _ = writeln!(output, "    N{i} --> N{}", i + 1);
-    }
-
-    output
-}
-
 /// Check whether `source` looks like an arrow-style flow diagram.
 ///
 /// Returns `true` if the text has a title line followed by at least 3 lines
@@ -203,430 +253,1317 @@ pub fn is_arrow_flow(source: &str) -> bool {
 /// Attempt to render `source` as an arrow-flow box diagram.
 ///
 /// Returns `Some(lines)` if the source is detected as an arrow-flow,
-/// or `None` if it doesn't match the heuristic.
-#[cfg(feature = "ascii")]
-pub fn render_arrow_flow(source: &str, width: usize) -> Option<Vec<StyledLine>> {
-    if !is_arrow_flow(source) {
+/// or `None` if it doesn't match the heuristic or `width` is too narrow
+/// for even a one-character box.
+pub fn render_arrow_flow(
+    source: &str,
+    width: usize,
+    styles: &DiagramStyles,
+) -> Option<Vec<StyledLine>> {
+    if !within_budget(source) || !is_arrow_flow(source) {
         return None;
     }
     let steps = parse_arrow_flow(source)?;
-    Some(render_boxes(&steps, width))
+    render_boxes(&steps, width, styles)
 }
 
-/// Render a list of steps as box-and-arrow ASCII art.
+/// Narrowest box worth drawing: borders, padding and a few text columns.
+const MIN_FLOW_WIDTH: usize = 8;
+
+/// Render a list of steps as box-and-arrow art, every box the same width.
 ///
-/// First step is the title, rest are flow steps. All boxes are the same width.
-#[cfg(feature = "ascii")]
-fn render_boxes(steps: &[String], width: usize) -> Vec<StyledLine> {
-    let label_style = SpanStyle {
-        fg: Some(Color::DarkGrey),
-        dim: true,
-        ..Default::default()
-    };
-    let box_style = SpanStyle {
-        fg: Some(Color::Cyan),
-        ..Default::default()
+/// The first step is the title, the rest are flow steps. Labels wider than
+/// the available width are word-wrapped inside their box (never clipped).
+fn render_boxes(steps: &[String], width: usize, styles: &DiagramStyles) -> Option<Vec<StyledLine>> {
+    if width < MIN_FLOW_WIDTH || steps.is_empty() {
+        return None;
+    }
+    let line = |segments: &[(&str, Role)]| {
+        StyledLine::new(
+            segments
+                .iter()
+                .map(|(text, role)| StyledSpan::new(*text, role.style(styles)))
+                .collect(),
+        )
     };
 
-    // Calculate box width: widest step + 4 (2 for padding, 2 for borders), capped at width
-    let max_text_width = steps
+    // `│ text │`: 4 columns of borders and padding
+    let max_text = width - 4;
+    let wrapped: Vec<Vec<String>> = steps
         .iter()
-        .map(|s| unicode_display_width(s))
+        .map(|step| {
+            word_wrap(&[StyledSpan::plain(step.as_str())], max_text, 0, 0)
+                .iter()
+                .map(StyledLine::plain_text)
+                .collect()
+        })
+        .collect();
+    let text_width = wrapped
+        .iter()
+        .flatten()
+        .map(|l| unicode_display_width(l))
         .max()
-        .unwrap_or(0);
-    let box_inner = max_text_width + 2; // 1 space padding each side
-    let box_outer = (box_inner + 2).min(width); // +2 for borders
-    let inner_width = box_outer.saturating_sub(2);
-    let text_width = inner_width.saturating_sub(2); // usable text space
+        .unwrap_or(0)
+        .clamp(1, max_text);
+    let inner_width = text_width + 2;
+    #[allow(clippy::integer_division)]
+    let center = inner_width / 2;
 
-    let mut lines = Vec::new();
-
-    // "flow" label
-    lines.push(StyledLine::new(vec![StyledSpan::new("flow", label_style)]));
-
-    let last_idx = steps.len() - 1;
-    for (i, step) in steps.iter().enumerate() {
-        let display_text = truncate_to_width(step, text_width);
-        let text_display_w = unicode_display_width(&display_text);
-        let pad_right = inner_width.saturating_sub(text_display_w + 2);
-
-        // Top border
-        let top = format!("\u{250c}{}\u{2510}", "\u{2500}".repeat(inner_width));
-        lines.push(StyledLine::new(vec![StyledSpan::new(top, box_style)]));
-
-        // Content
-        let content = format!(
-            "\u{2502} {}{} \u{2502}",
-            display_text,
-            " ".repeat(pad_right)
-        );
-        lines.push(StyledLine::new(vec![StyledSpan::new(
-            truncate_to_width(&content, width),
-            box_style,
-        )]));
-
-        // Bottom border
+    // Roles: outlines border, the first step (the title) title, the other
+    // steps node, connectors line, arrowheads arrow.
+    let mut lines = vec![line(&[("flow", Role::Caption)])];
+    let last_idx = wrapped.len() - 1;
+    for (i, step_lines) in wrapped.iter().enumerate() {
+        let text_role = if i == 0 { Role::Title } else { Role::Node };
+        let top = format!("┌{}┐", "─".repeat(inner_width));
+        lines.push(line(&[(&top, Role::Border)]));
+        for text in step_lines {
+            let pad = text_width.saturating_sub(unicode_display_width(text));
+            let padded = format!("{text}{}", " ".repeat(pad));
+            lines.push(line(&[
+                ("│ ", Role::Border),
+                (&padded, text_role),
+                (" │", Role::Border),
+            ]));
+        }
         if i < last_idx {
-            // connector in center
-            #[allow(clippy::integer_division)]
-            let center = inner_width / 2;
             let bottom = format!(
-                "\u{2514}{}\u{252c}{}\u{2518}",
-                "\u{2500}".repeat(center),
-                "\u{2500}".repeat(inner_width.saturating_sub(center + 1))
+                "└{}┬{}┘",
+                "─".repeat(center),
+                "─".repeat(inner_width - center - 1)
             );
-            lines.push(StyledLine::new(vec![StyledSpan::new(bottom, box_style)]));
-
-            // Vertical connector + arrow
-            let pipe_pad = center + 1; // +1 for └ offset
-            let pipe_line = format!("{}\u{2502}", " ".repeat(pipe_pad));
-            lines.push(StyledLine::new(vec![StyledSpan::new(pipe_line, box_style)]));
-            let arrow_line = format!("{}\u{25bc}", " ".repeat(pipe_pad));
-            lines.push(StyledLine::new(vec![StyledSpan::new(
-                arrow_line, box_style,
-            )]));
+            lines.push(line(&[(&bottom, Role::Border)]));
+            let pipe_pad = " ".repeat(center + 1); // +1 for the └ column
+            lines.push(line(&[(&format!("{pipe_pad}│"), Role::Line)]));
+            lines.push(line(&[(&pipe_pad, Role::Line), ("▼", Role::Arrow)]));
         } else {
-            // Last box: plain bottom
-            let bottom = format!("\u{2514}{}\u{2518}", "\u{2500}".repeat(inner_width));
-            lines.push(StyledLine::new(vec![StyledSpan::new(bottom, box_style)]));
+            let bottom = format!("└{}┘", "─".repeat(inner_width));
+            lines.push(line(&[(&bottom, Role::Border)]));
         }
     }
-
-    lines
+    Some(lines)
 }
 
-/// Calculate the display width of a string (unicode-aware).
-#[cfg(feature = "ascii")]
+/// One output row as `(text, role)` segments.
+pub type Row = Vec<(String, Role)>;
+
+/// Mermaid source rewritten for figurehead, plus what the post-render
+/// steps need.
+#[derive(Debug, Default)]
+pub struct Prepared {
+    /// Source handed to figurehead.
+    pub source: String,
+    /// Diagram type (for the colour roles of the output).
+    pub kind: Kind,
+    /// Sequence diagrams only: data for validation and note/self-message
+    /// overlays.
+    pub sequence: Option<SequenceInfo>,
+    /// Flowcharts: node texts (label, or id) that must show up in
+    /// figurehead's output; a missing one means figurehead dropped it.
+    pub expected: Vec<String>,
+    /// Flowcharts: a statement could not be read, so figurehead would most
+    /// likely drop it silently.
+    pub unreadable: bool,
+}
+
+/// What preprocessing learned about a sequence diagram.
+#[derive(Debug, Default)]
+pub struct SequenceInfo {
+    /// Participant ids in figurehead's order (first appearance).
+    pub participants: Vec<String>,
+    /// Number of messages handed to figurehead.
+    pub messages: usize,
+    /// Notes and self-messages to draw after rendering.
+    pub overlays: Vec<Overlay>,
+}
+
+/// A note or self-message drawn into figurehead's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlay {
+    /// Number of messages that precede it.
+    pub after_messages: usize,
+    pub kind: OverlayKind,
+    /// Text lines (`<br>` splits).
+    pub lines: Vec<String>,
+}
+
+/// Where an [`Overlay`] goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayKind {
+    /// `Note over A`
+    Over(String),
+    /// `Note over A,B`
+    Span(String, String),
+    /// `Note left of A`
+    LeftOf(String),
+    /// `Note right of A`
+    RightOf(String),
+    /// `A->>A: text` (figurehead panics on these); `dotted` for `-->>` etc.
+    SelfMessage { participant: String, dotted: bool },
+}
+
+/// A parsed `From<arrow>To: text` sequence message.
+#[derive(Debug, PartialEq, Eq)]
+struct SeqMessage<'a> {
+    from: &'a str,
+    arrow: &'a str,
+    to: &'a str,
+    text: &'a str,
+}
+
+/// How many `-` positions [`parse_seq_message`] tries per line.
+const MAX_ARROW_CANDIDATES: usize = 64;
+
+/// Sequence arrows, longest first (mermaid syntax).
+const SEQ_ARROWS: [&str; 8] = ["-->>", "--x", "--)", "-->", "->>", "-x", "-)", "->"];
+
+/// Parse a sequence message line. The leftmost arrow whose target is a
+/// plain participant token wins, so ids such as `API-GW` or `Max-xin` work.
+/// Activation markers (`->>+B`, `-->>-A`) are dropped from the target.
+fn parse_seq_message(line: &str) -> Option<SeqMessage<'_>> {
+    let line = line.trim();
+    // Only the first few `-` can start the arrow of a real message; the
+    // bound keeps a line full of dashes linear (each candidate scans for `:`).
+    for (pos, _) in line.match_indices('-').take(MAX_ARROW_CANDIDATES) {
+        let Some(arrow) = SEQ_ARROWS.iter().find(|a| line[pos..].starts_with(*a)) else {
+            continue;
+        };
+        let from = line[..pos].trim();
+        let rest = &line[pos + arrow.len()..];
+        let Some((to, text)) = rest.split_once(':') else {
+            continue;
+        };
+        let to = to.trim().trim_start_matches(['+', '-']).trim();
+        let plain = |s: &str| {
+            !s.is_empty()
+                && !s.contains(char::is_whitespace)
+                // every arrow but `-x` contains `>` or `)`; ids may contain `-x`
+                && !s.contains([':', '>', ')'])
+        };
+        if plain(from) && plain(to) {
+            return Some(SeqMessage {
+                from,
+                arrow,
+                to,
+                text: text.trim(),
+            });
+        }
+    }
+    None
+}
+
+/// Parse `participant X [as Label]` / `actor X [as Label]`; returns the id.
+fn parse_participant(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let rest = line
+        .strip_prefix("participant ")
+        .or_else(|| line.strip_prefix("actor "))?
+        .trim();
+    let id = rest.find(" as ").map_or(rest, |i| rest[..i].trim());
+    (!id.is_empty()).then_some(id)
+}
+
+/// Parse a `Note over|left of|right of …: text` line (keyword case-insensitive).
+fn parse_note(line: &str, after_messages: usize) -> Option<Overlay> {
+    let line = line.trim();
+    let head = line.get(..5)?;
+    if !head.eq_ignore_ascii_case("note ") {
+        return None;
+    }
+    let (place, text) = line[5..].split_once(':')?;
+    let place = place.trim();
+    let lower = place.to_ascii_lowercase();
+    let kind = if lower.starts_with("over ") {
+        let who = place[5..].trim();
+        match who.split_once(',') {
+            Some((a, b)) if a.trim() == b.trim() => OverlayKind::Over(a.trim().to_owned()),
+            Some((a, b)) => OverlayKind::Span(a.trim().to_owned(), b.trim().to_owned()),
+            None => OverlayKind::Over(who.to_owned()),
+        }
+    } else if lower.starts_with("left of ") {
+        OverlayKind::LeftOf(place[8..].trim().to_owned())
+    } else if lower.starts_with("right of ") {
+        OverlayKind::RightOf(place[9..].trim().to_owned())
+    } else {
+        return None;
+    };
+    Some(Overlay {
+        after_messages,
+        kind,
+        lines: split_br(text),
+    })
+}
+
+/// Split text at `<br>` variants into trimmed lines.
+fn split_br(text: &str) -> Vec<String> {
+    BR_RE.as_ref().map_or_else(
+        || vec![text.trim().to_owned()],
+        |re| re.split(text).map(|s| s.trim().to_owned()).collect(),
+    )
+}
+
+/// Pre-process mermaid source for figurehead, dispatching on the diagram
+/// type (front matter and `%%` lines are dropped first).
+pub fn preprocess_mermaid(source: &str) -> Prepared {
+    let body = strip_front_matter_and_comments(source);
+    let source = body.as_str();
+    match diagram_keyword(source) {
+        "classDiagram" | "classDiagram-v2" => Prepared {
+            source: preprocess_class_diagram(source),
+            kind: Kind::Class,
+            ..Prepared::default()
+        },
+        "flowchart" | "graph" => Prepared {
+            kind: Kind::Flowchart,
+            ..preprocess_flowchart(source)
+        },
+        "sequenceDiagram" => Prepared {
+            kind: Kind::Sequence,
+            ..preprocess_sequence(source)
+        },
+        _ => Prepared {
+            source: source.to_owned(),
+            ..Prepared::default()
+        },
+    }
+}
+
+/// Rewrite a sequence diagram for figurehead:
+/// - messages are re-emitted in canonical `From->>To: text` form (`<br>`
+///   → space, activation markers dropped, `-x`/`--x` mapped to
+///   `->>`/`-->>` which figurehead understands);
+/// - self-messages (any arrow form; figurehead panics on them) and
+///   `Note …` lines are removed and recorded as overlays;
+/// - participants only referenced by notes/self-messages are declared so
+///   they still get a lifeline.
+fn preprocess_sequence(source: &str) -> Prepared {
+    let mut info = SequenceInfo::default();
+    let mut out: Vec<String> = Vec::new();
+
+    let ensure = |info: &mut SequenceInfo, out: &mut Vec<String>, id: &str, declare: bool| {
+        if !info.participants.iter().any(|p| p == id) {
+            info.participants.push(id.to_owned());
+            if declare {
+                out.push(format!("    participant {id}"));
+            }
+        }
+    };
+
+    for line in source.lines() {
+        if let Some(id) = parse_participant(line) {
+            ensure(&mut info, &mut out, id, false);
+            out.push(line.to_owned());
+            continue;
+        }
+        if let Some(note) = parse_note(line, info.messages) {
+            match &note.kind {
+                OverlayKind::Over(a) | OverlayKind::LeftOf(a) | OverlayKind::RightOf(a) => {
+                    ensure(&mut info, &mut out, a, true);
+                }
+                OverlayKind::Span(a, b) => {
+                    ensure(&mut info, &mut out, a, true);
+                    ensure(&mut info, &mut out, b, true);
+                }
+                OverlayKind::SelfMessage { .. } => {}
+            }
+            info.overlays.push(note);
+            continue;
+        }
+        if let Some(msg) = parse_seq_message(line) {
+            if msg.from == msg.to {
+                ensure(&mut info, &mut out, msg.from, true);
+                info.overlays.push(Overlay {
+                    after_messages: info.messages,
+                    kind: OverlayKind::SelfMessage {
+                        participant: msg.from.to_owned(),
+                        dotted: msg.arrow.starts_with("--"),
+                    },
+                    lines: vec![split_br(msg.text).join(" ")],
+                });
+                continue;
+            }
+            ensure(&mut info, &mut out, msg.from, false);
+            ensure(&mut info, &mut out, msg.to, false);
+            let arrow = match msg.arrow {
+                "-x" => "->>",
+                "--x" => "-->>",
+                a => a,
+            };
+            out.push(format!(
+                "    {}{arrow}{}: {}",
+                msg.from,
+                msg.to,
+                strip_br_tags(msg.text)
+            ));
+            info.messages += 1;
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+
+    Prepared {
+        source: out.join("\n"),
+        sequence: Some(info),
+        ..Prepared::default()
+    }
+}
+
+/// Display width of a string (unicode-aware).
 fn unicode_display_width(s: &str) -> usize {
     s.chars()
         .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
         .sum()
 }
 
-/// Extracted note information from a mermaid sequence diagram.
-#[cfg(feature = "ascii")]
+/// One terminal cell of an overlay row. `text` is empty for the right
+/// half of a wide character.
 #[derive(Debug, Clone)]
-pub struct NoteInfo {
-    /// The participant name the note is over.
-    pub participant: String,
-    /// The note text split into display lines (from `<br/>` splits).
-    pub lines: Vec<String>,
-    /// Insert this note after the Nth message arrow (0-indexed).
-    pub after_message_index: usize,
+struct Cell {
+    text: String,
+    role: Role,
 }
 
-#[cfg(feature = "ascii")]
-enum ExtractedNote {
-    SingleParticipant {
-        participant: String,
-        lines: Vec<String>,
-    },
-    Unsupported,
-}
-
-#[cfg(feature = "ascii")]
-fn try_extract_note(trimmed: &str, br_re: &Regex) -> Option<ExtractedNote> {
-    if !trimmed.starts_with("Note ") {
-        return None;
-    }
-
-    if trimmed.starts_with("Note left of") || trimmed.starts_with("Note right of") {
-        return Some(ExtractedNote::Unsupported);
-    }
-
-    if let Some(rest) = trimmed.strip_prefix("Note over ") {
-        let (participant_part, text) = rest.split_once(':')?;
-        let participant_part = participant_part.trim();
-
-        if participant_part.contains(',') {
-            return Some(ExtractedNote::Unsupported);
+impl Cell {
+    fn blank() -> Self {
+        Self {
+            text: " ".to_owned(),
+            role: Role::Line,
         }
-
-        let text = text.trim();
-        let lines: Vec<String> = br_re.split(text).map(|s| s.trim().to_owned()).collect();
-
-        return Some(ExtractedNote::SingleParticipant {
-            participant: participant_part.to_owned(),
-            lines,
-        });
     }
-
-    None
 }
 
-/// Pre-process mermaid source: strip `<br/>` variants from messages,
-/// extract `Note over` lines for later injection.
-///
-/// Returns `(cleaned_source, extracted_notes)`.
-#[cfg(feature = "ascii")]
-pub fn preprocess_mermaid(source: &str) -> (String, Vec<NoteInfo>) {
-    let trimmed = source.trim();
-    if trimmed.starts_with("classDiagram") {
-        return (preprocess_class_diagram(source), Vec::new());
-    }
-    if trimmed.starts_with("flowchart ") || trimmed.starts_with("graph ") {
-        return (preprocess_flowchart(source), Vec::new());
-    }
-    if !trimmed.starts_with("sequenceDiagram") {
-        return (source.to_owned(), Vec::new());
-    }
-
-    let Ok(br_re) = Regex::new(r"(?i)<br\s*/?>") else {
-        return (source.to_owned(), Vec::new());
-    };
-    let Ok(self_msg_re) = Regex::new(r"^\s*(\w+)\s*(->>|-->>)\s*(\w+)\s*:\s*(.+)$") else {
-        return (source.to_owned(), Vec::new());
-    };
-
-    // First pass: convert self-messages to Note over lines
-    let converted_source: String = source
-        .lines()
-        .map(|line| {
-            self_msg_re.captures(line).map_or_else(
-                || line.to_owned(),
-                |caps| {
-                    let sender = &caps[1];
-                    let receiver = &caps[3];
-                    let message = &caps[4];
-                    if sender == receiver {
-                        format!("    Note over {sender}: {message}")
-                    } else {
-                        line.to_owned()
-                    }
-                },
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // Second pass: existing logic (br strip, note extraction)
-    let mut cleaned_lines = Vec::new();
-    let mut notes = Vec::new();
-    let mut message_index: usize = 0;
-
-    for line in converted_source.lines() {
-        let trimmed_line = line.trim();
-
-        if let Some(note) = try_extract_note(trimmed_line, &br_re) {
-            match note {
-                ExtractedNote::SingleParticipant { participant, lines } => {
-                    notes.push(NoteInfo {
-                        participant,
-                        lines,
-                        after_message_index: message_index.saturating_sub(1),
-                    });
-                }
-                ExtractedNote::Unsupported => {}
+/// Write `s` into `row` starting at display column `col` (wide characters
+/// take two cells, zero-width ones attach to the previous cell).
+fn put(row: &mut Vec<Cell>, mut col: usize, s: &str, role: Role) {
+    for ch in s.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            if let Some(prev) = col.checked_sub(1).and_then(|c| row.get_mut(c)) {
+                prev.text.push(ch);
             }
             continue;
         }
-
-        let is_message = trimmed_line.contains("->>") || trimmed_line.contains("-->>");
-        if is_message {
-            let cleaned = br_re.replace_all(line, " ");
-            cleaned_lines.push(cleaned.into_owned());
-            message_index += 1;
-        } else {
-            cleaned_lines.push(line.to_owned());
+        if row.len() < col + w {
+            row.resize(col + w, Cell::blank());
         }
+        // Don't leave half of a wide character behind.
+        if row[col].text.is_empty()
+            && let Some(prev) = col.checked_sub(1).and_then(|c| row.get_mut(c))
+        {
+            *prev = Cell::blank();
+        }
+        if let Some(next) = row.get_mut(col + w)
+            && next.text.is_empty()
+        {
+            *next = Cell::blank();
+        }
+        row[col] = Cell {
+            text: ch.to_string(),
+            role,
+        };
+        if w == 2 {
+            row[col + 1] = Cell {
+                text: String::new(),
+                role,
+            };
+        }
+        col += w;
     }
-
-    (cleaned_lines.join("\n"), notes)
 }
 
-/// Inject note boxes into figurehead's rendered output.
-///
-/// Returns `Some(modified_output)` if injection succeeded, or `None` if
-/// injection should be skipped (count mismatch or no notes).
-#[cfg(feature = "ascii")]
-pub fn inject_notes(
-    rendered: &str,
-    notes: &[NoteInfo],
-    expected_message_count: usize,
-) -> Option<String> {
-    if notes.is_empty() {
-        return None;
-    }
-
-    let rendered_lines: Vec<&str> = rendered.lines().collect();
-    let arrow_count = rendered_lines
+/// figurehead's output as rows of cells (display columns), each with the
+/// role [`classify::classify`] gives it.
+fn classified_cells(rendered: &str, kind: Kind) -> Vec<Vec<Cell>> {
+    let mut rows: Vec<Vec<Cell>> = rendered
+        .lines()
+        .map(|line| {
+            let mut cells = Vec::new();
+            put(&mut cells, 0, line, Role::Label);
+            cells
+        })
+        .collect();
+    let grid: Vec<Vec<char>> = rows
         .iter()
-        .filter(|l| (l.contains("───") && l.contains('▶')) || l.contains("╌╌╌"))
-        .count();
-
-    if arrow_count != expected_message_count {
-        return None;
+        .map(|cells| {
+            cells
+                .iter()
+                .map(|c| c.text.chars().next().unwrap_or(classify::WIDE))
+                .collect()
+        })
+        .collect();
+    for (cells, roles) in rows.iter_mut().zip(classify::classify(&grid, kind)) {
+        for (cell, role) in cells.iter_mut().zip(roles) {
+            cell.role = role;
+        }
     }
+    rows
+}
 
-    let header_line = rendered_lines.first().unwrap_or(&"");
+/// Merge cells into `(text, role)` segments, dropping trailing blanks.
+/// Blanks take the role of the cell before them (leading blanks: the
+/// first non-blank), so a label or a box row stays one segment.
+fn cells_to_row(mut cells: Vec<Cell>) -> Row {
+    while cells.last().is_some_and(|c| c.text == " ") {
+        cells.pop();
+    }
+    let mut prev = cells.iter().find(|c| c.text != " ").map(|c| c.role);
+    for cell in &mut cells {
+        if cell.text == " " {
+            if let Some(role) = prev {
+                cell.role = role;
+            }
+        } else {
+            prev = Some(cell.role);
+        }
+    }
+    let mut row: Row = Vec::new();
+    for cell in cells {
+        match row.last_mut() {
+            Some((text, role)) if *role == cell.role => text.push_str(&cell.text),
+            _ => row.push((cell.text, cell.role)),
+        }
+    }
+    row
+}
 
-    let mut result_lines: Vec<String> = Vec::new();
-    let mut current_arrow: usize = 0;
-
-    for line in &rendered_lines {
-        result_lines.push((*line).to_owned());
-
-        let is_arrow = (line.contains("───") && line.contains('▶')) || line.contains("╌╌╌");
-
-        if is_arrow {
-            for note in notes {
-                if note.after_message_index == current_arrow {
-                    let indent =
-                        find_participant_column(header_line, &note.participant).unwrap_or(4);
-                    let note_box = format_note_box(&note.lines, indent);
-                    for note_line in &note_box {
-                        result_lines.push(note_line.clone());
-                    }
+/// Display columns of the `┌`/`┐` pairs on figurehead's top row; the
+/// lifeline of box `[l, r]` sits at `l + (r - l + 1) / 2`.
+fn lifeline_columns(top_row: &str) -> Vec<usize> {
+    let mut cols = Vec::new();
+    let mut start = None;
+    let mut col: usize = 0;
+    for ch in top_row.chars() {
+        match ch {
+            '┌' => start = Some(col),
+            '┐' => {
+                if let Some(l) = start.take() {
+                    cols.push(l + (col - l).div_ceil(2));
                 }
             }
-            current_arrow += 1;
+            _ => {}
         }
+        col += UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+    cols
+}
+
+/// Validate figurehead's sequence output against what preprocessing
+/// handed it and draw notes and self-messages into it.
+///
+/// figurehead's layout is fixed: 3 header rows, then message `i` on row
+/// `3 + 2i` followed by a lifeline row. Overlays that follow `k` messages
+/// are inserted after row `2 + 2k`, each followed by a spacer row.
+///
+/// Returns `None` when the output does not match (a participant box or a
+/// message went missing), so the caller falls back to the raw source
+/// rather than showing an incomplete diagram.
+fn overlay_sequence(rendered: &str, info: &SequenceInfo) -> Option<Vec<Row>> {
+    let rows: Vec<&str> = rendered.lines().collect();
+    let lifelines = lifeline_columns(rows.first().copied().unwrap_or(""));
+    if lifelines.len() != info.participants.len() {
+        return None;
+    }
+    // Below the header, message rows contain more than lifelines (`│`);
+    // there must be exactly one per message, at rows 3, 5, 7, …
+    let is_lifeline_row = |r: &str| r.chars().all(|c| c == '│' || c == ' ');
+    let message_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .skip(3)
+        .filter(|(_, r)| !is_lifeline_row(r))
+        .map(|(i, _)| i)
+        .collect();
+    if message_rows.len() != info.messages
+        || message_rows
+            .iter()
+            .enumerate()
+            .any(|(k, &row)| row != 3 + 2 * k)
+    {
+        return None;
     }
 
-    for note in notes {
-        if note.after_message_index >= current_arrow {
-            let indent = find_participant_column(header_line, &note.participant).unwrap_or(4);
-            let note_box = format_note_box(&note.lines, indent);
-            for note_line in &note_box {
-                result_lines.push(note_line.clone());
+    let x_of = |id: &str| {
+        info.participants
+            .iter()
+            .position(|p| p == id)
+            .and_then(|i| lifelines.get(i).copied())
+            .unwrap_or(0)
+    };
+    let template = || {
+        let mut cells = Vec::new();
+        for &x in &lifelines {
+            put(&mut cells, x, "│", Role::Line);
+        }
+        cells
+    };
+
+    let mut out: Vec<Row> = Vec::new();
+    let emit_overlays = |k: usize, out: &mut Vec<Row>| {
+        for ov in info.overlays.iter().filter(|o| o.after_messages == k) {
+            for cells in draw_overlay(ov, &x_of, &template) {
+                out.push(cells_to_row(cells));
             }
+            out.push(cells_to_row(template()));
+        }
+    };
+
+    let mut next_k = 0;
+    let grid = classified_cells(rendered, Kind::Sequence);
+    for (i, cells) in grid.into_iter().enumerate() {
+        out.push(cells_to_row(cells));
+        // after row 2 + 2k (k = 0 is the header's bottom row)
+        if i == 2 + 2 * next_k && next_k <= info.messages {
+            emit_overlays(next_k, &mut out);
+            next_k += 1;
         }
     }
-
-    Some(result_lines.join("\n"))
+    // Overlays past the last row (short output) still appear.
+    for k in next_k..=info.messages {
+        emit_overlays(k, &mut out);
+    }
+    Some(out)
 }
 
-#[cfg(feature = "ascii")]
-fn find_participant_column(header: &str, participant: &str) -> Option<usize> {
-    header.find(participant)
-}
-
-#[cfg(feature = "ascii")]
-fn format_note_box(note_lines: &[String], indent: usize) -> Vec<String> {
-    let max_width = note_lines
+/// Draw one overlay onto lifeline template rows.
+fn draw_overlay(
+    ov: &Overlay,
+    x_of: &dyn Fn(&str) -> usize,
+    template: &dyn Fn() -> Vec<Cell>,
+) -> Vec<Vec<Cell>> {
+    let text_w = ov
+        .lines
         .iter()
         .map(|l| unicode_display_width(l))
         .max()
         .unwrap_or(0);
-    let inner_width = max_width + 2;
-    let pad = " ".repeat(indent);
 
-    let mut box_lines = Vec::new();
-
-    box_lines.push(format!("{pad}┌{}┐", "─".repeat(inner_width)));
-
-    for line in note_lines {
-        let line_width = unicode_display_width(line);
-        let right_pad = inner_width.saturating_sub(line_width + 2);
-        box_lines.push(format!("{pad}│ {}{} │", line, " ".repeat(right_pad)));
+    if let OverlayKind::SelfMessage {
+        participant,
+        dotted,
+    } = &ov.kind
+    {
+        // │──┐
+        // │  │ text
+        // │◀─┘
+        let x = x_of(participant);
+        let (h, top) = if *dotted {
+            ("╌", "╌╌┐")
+        } else {
+            ("─", "──┐")
+        };
+        let mut rows = Vec::new();
+        let mut r = template();
+        put(&mut r, x + 1, top, Role::Line);
+        rows.push(r);
+        for line in &ov.lines {
+            let mut r = template();
+            put(&mut r, x + 3, "│", Role::Line);
+            put(&mut r, x + 5, line, Role::Label);
+            rows.push(r);
+        }
+        let mut r = template();
+        put(&mut r, x + 1, "◀", Role::Arrow);
+        put(&mut r, x + 2, &format!("{h}┘"), Role::Line);
+        rows.push(r);
+        return rows;
     }
 
-    box_lines.push(format!("{pad}└{}┘", "─".repeat(inner_width)));
-
-    box_lines
+    let box_w = text_w + 4;
+    #[allow(clippy::integer_division)]
+    let start = match &ov.kind {
+        OverlayKind::Over(a) => x_of(a).saturating_sub(box_w / 2),
+        OverlayKind::Span(a, b) => {
+            let (lo, hi) = (x_of(a).min(x_of(b)), x_of(a).max(x_of(b)));
+            let span_w = box_w.max(hi - lo + 3);
+            return note_box(&ov.lines, lo.saturating_sub(1), span_w, template);
+        }
+        OverlayKind::LeftOf(a) => x_of(a).saturating_sub(box_w + 1),
+        OverlayKind::RightOf(a) => x_of(a) + 2,
+        OverlayKind::SelfMessage { .. } => 0,
+    };
+    note_box(&ov.lines, start, box_w, template)
 }
+
+/// A note box `box_w` columns wide at column `start` (`note_border` and
+/// `note_text` roles).
+fn note_box(
+    lines: &[String],
+    start: usize,
+    box_w: usize,
+    template: &dyn Fn() -> Vec<Cell>,
+) -> Vec<Vec<Cell>> {
+    let inner = box_w.saturating_sub(2);
+    let mut rows = Vec::new();
+    let mut top = template();
+    put(
+        &mut top,
+        start,
+        &format!("┌{}┐", "─".repeat(inner)),
+        Role::NoteBorder,
+    );
+    rows.push(top);
+    for line in lines {
+        let pad = inner.saturating_sub(unicode_display_width(line) + 1);
+        let mut r = template();
+        put(&mut r, start, "│", Role::NoteBorder);
+        put(
+            &mut r,
+            start + 1,
+            &format!(" {line}{}", " ".repeat(pad)),
+            Role::NoteText,
+        );
+        put(&mut r, start + 1 + inner, "│", Role::NoteBorder);
+        rows.push(r);
+    }
+    let mut bottom = template();
+    put(
+        &mut bottom,
+        start,
+        &format!("└{}┘", "─".repeat(inner)),
+        Role::NoteBorder,
+    );
+    rows.push(bottom);
+    rows
+}
+
+/// Remove a leading YAML front-matter block (`---` … `---`) and `%%`
+/// comment / directive lines; figurehead understands neither.
+fn strip_front_matter_and_comments(source: &str) -> String {
+    let mut lines = source.lines().peekable();
+    while lines.peek().is_some_and(|l| l.trim().is_empty()) {
+        lines.next();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        let rest: Vec<&str> = lines.collect();
+        // Only treat it as front matter if it is closed.
+        if let Some(close) = rest.iter().skip(1).position(|l| l.trim() == "---") {
+            kept.extend(&rest[close + 2..]);
+        } else {
+            kept.extend(&rest);
+        }
+    } else {
+        kept.extend(lines);
+    }
+    kept.retain(|l| !l.trim_start().starts_with("%%"));
+    kept.join("\n")
+}
+
+/// The diagram type keyword: the first word of the first non-blank line
+/// (call after [`strip_front_matter_and_comments`]).
+fn diagram_keyword(source: &str) -> &str {
+    source
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| l.split_whitespace().next())
+        .map_or("", |w| w.trim_end_matches(';'))
+}
+
+/// `ClassName : member` shorthand (relationship lines have no `: `).
+static CLASS_SHORTHAND_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*(\w+)\s*:\s+(.+)$").ok());
 
 /// Pre-process classDiagram source: convert `ClassName : member` shorthand
 /// into `class ClassName { members }` body syntax that figurehead understands.
 ///
-/// Returns the source unchanged if it's not a classDiagram or has no shorthand lines.
-#[cfg(feature = "ascii")]
+/// The generated blocks go directly after the `classDiagram` header, i.e.
+/// before any relationship: figurehead creates a class from the first
+/// mention, and a body that came after a relationship produced a second box
+/// for the same class (review F14).
+///
+/// Returns the source unchanged if it has no shorthand lines.
 fn preprocess_class_diagram(source: &str) -> String {
-    let trimmed = source.trim();
-    if !trimmed.starts_with("classDiagram") {
-        return source.to_owned();
-    }
-
-    // Pattern: `  ClassName : member_text`
-    // Relationship lines use operators like <|--, -->, *--, etc. without `: `
-    // so this pattern only matches shorthand member declarations.
-    let Ok(shorthand_re) = Regex::new(r"^\s*(\w+)\s*:\s+(.+)$") else {
+    let Some(shorthand_re) = CLASS_SHORTHAND_RE.as_ref() else {
         return source.to_owned();
     };
 
-    // Ordered collection: Vec of (class_name, members) preserving insertion order
+    // (class_name, members) in first-mention order
     let mut class_members: Vec<(String, Vec<String>)> = Vec::new();
-    let mut result_lines: Vec<String> = Vec::new();
-    let mut found_shorthand = false;
+    let mut header: Vec<String> = Vec::new();
+    let mut body: Vec<String> = Vec::new();
+    let mut seen_header = false;
 
     for line in source.lines() {
+        if !seen_header {
+            header.push(line.to_owned());
+            seen_header = line.trim_start().starts_with("classDiagram");
+            continue;
+        }
         if let Some(caps) = shorthand_re.captures(line) {
-            found_shorthand = true;
             let class_name = &caps[1];
             let member = caps[2].trim().to_owned();
-
-            // Find or create entry for this class
-            if let Some(entry) = class_members
-                .iter_mut()
-                .find(|(name, _)| name == class_name)
-            {
+            if let Some(entry) = class_members.iter_mut().find(|(n, _)| n == class_name) {
                 entry.1.push(member);
             } else {
                 class_members.push((class_name.to_owned(), vec![member]));
             }
         } else {
-            result_lines.push(line.to_owned());
+            body.push(line.to_owned());
         }
     }
 
-    if !found_shorthand {
+    if class_members.is_empty() {
         return source.to_owned();
     }
 
-    // Append class blocks for collected members
+    let mut out = header;
     for (name, members) in &class_members {
-        result_lines.push(String::new());
-        result_lines.push(format!("    class {name} {{"));
+        out.push(format!("    class {name} {{"));
         for member in members {
-            result_lines.push(format!("        {member}"));
+            out.push(format!("        {member}"));
         }
-        result_lines.push("    }".to_owned());
+        out.push("    }".to_owned());
     }
-
-    result_lines.join("\n")
+    out.extend(body);
+    out.join("\n")
 }
 
-/// Pre-process flowchart source: strip double quotes from node labels,
-/// replace literal `\n` (backslash + n) with spaces, and remove style directives.
+/// Pre-process flowchart source into the subset figurehead parses reliably.
 ///
-/// Returns the source unchanged if it's not a flowchart or has nothing to transform.
-#[cfg(feature = "ascii")]
-fn preprocess_flowchart(source: &str) -> String {
-    let mut result = String::with_capacity(source.len());
+/// Per line, in order:
+/// - drops `%%` comments, `style`/`classDef`/`linkStyle`/`class`/`click`
+///   directives and `direction` lines (figurehead ignores or rejects them);
+/// - drops `subgraph …`/`end` wrappers (the inner nodes and edges are kept,
+///   the grouping is lost);
+/// - replaces literal `\n` and `<br>` variants with a space and strips simple
+///   inline HTML tags (`<b>`, `<i>`, …);
+/// - splits `;`-separated statements and rewrites each statement with
+///   [`convert_edge_labels`]: one edge per line, `&` groups expanded, and
+///   `-- text -->`, `-. text .->`, `== text ==>` labels turned into
+///   `-->|text|` form;
+/// - strips double quotes (`A["label"]` → `A[label]`).
+///
+/// Statements that cannot be tokenized are passed through unchanged (minus
+/// quotes) and flagged in [`Prepared::unreadable`]; the node texts of the
+/// others are collected in [`Prepared::expected`] (review F5).
+fn preprocess_flowchart(source: &str) -> Prepared {
+    let mut prepared = Prepared::default();
+    let mut out: Vec<String> = Vec::new();
+    // (id, displayed text) in first-mention order; a label wins over the id
+    let mut nodes: Vec<(String, String)> = Vec::new();
+    let mut subgraph_depth: usize = 0;
 
     for line in source.lines() {
         let trimmed = line.trim();
-
-        // Strip style directive lines
-        if trimmed.starts_with("style ")
-            || trimmed.starts_with("classDef ")
-            || trimmed.starts_with("linkStyle ")
-            || trimmed.starts_with("class ")
-        {
+        if trimmed.is_empty() || trimmed.starts_with("%%") {
             continue;
         }
 
-        if !result.is_empty() {
-            result.push('\n');
+        // Strip subgraph wrappers (figurehead can't parse them, inner nodes are fine)
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        if first_word == "subgraph" {
+            subgraph_depth += 1;
+            continue;
+        }
+        if trimmed == "end" && subgraph_depth > 0 {
+            subgraph_depth -= 1;
+            continue;
+        }
+        if is_flowchart_directive(first_word) {
+            continue;
         }
 
-        // Strip double quotes and replace \n literal in node labels
-        let processed = line.replace('"', "").replace("\\n", " ");
-        result.push_str(&processed);
+        // `\n` literal, <br> and simple HTML tags inside labels
+        let cleaned = strip_html_tags(&strip_br_tags(&line.replace("\\n", " ")));
+
+        for statement in split_statements(&cleaned) {
+            let statement = statement.trim();
+            if statement.is_empty() {
+                continue;
+            }
+            let word = statement.split_whitespace().next().unwrap_or("");
+            if word == "graph" || word == "flowchart" {
+                out.push(statement.to_owned());
+                continue;
+            }
+            if is_flowchart_directive(word) {
+                continue;
+            }
+            let lines = if let Some(parsed) = parse_flow_statement(statement) {
+                for node in parsed.groups.iter().flatten() {
+                    match nodes.iter_mut().find(|(id, _)| id == node.id) {
+                        Some((_, shown)) => {
+                            if let Some(label) = &node.label {
+                                shown.clone_from(label);
+                            }
+                        }
+                        None => nodes.push((
+                            node.id.to_owned(),
+                            node.label.clone().unwrap_or_else(|| node.id.to_owned()),
+                        )),
+                    }
+                }
+                flow_statement_lines(&parsed)
+            } else {
+                prepared.unreadable = true;
+                vec![statement.to_owned()]
+            };
+            for line in lines {
+                out.push(format!("    {}", line.replace('"', "")));
+            }
+        }
     }
 
+    prepared.source = out.join("\n");
+    prepared.expected = nodes.into_iter().map(|(_, shown)| shown).collect();
+    prepared
+}
+
+/// Statements figurehead cannot use (styling, interaction, sub-layout).
+fn is_flowchart_directive(word: &str) -> bool {
+    matches!(
+        word,
+        "style" | "classDef" | "linkStyle" | "class" | "click" | "direction"
+    )
+}
+
+/// Split a line at `;` outside brackets and quotes.
+fn split_statements(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth: usize = 0;
+    let mut in_quote = false;
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b'[' | b'(' | b'{' if !in_quote => depth += 1,
+            b']' | b')' | b'}' if !in_quote => depth = depth.saturating_sub(1),
+            // ASCII byte, so `i` and `i + 1` are char boundaries
+            b';' if !in_quote && depth == 0 => {
+                parts.push(&line[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
+/// Matches `<br>`, `<br/>`, `<br />`, `<BR  />` … (compiled once).
+static BR_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>").ok());
+
+/// Replace `<br>` variants (case-insensitive, any inner whitespace) with a space.
+fn strip_br_tags(line: &str) -> String {
+    BR_RE.as_ref().map_or_else(
+        || line.to_owned(),
+        |re| re.replace_all(line, " ").into_owned(),
+    )
+}
+
+/// Strip simple HTML tags like `<i>`, `</i>`, `<b>`, `</b>`, `<em>`, `</em>`, etc.
+/// Anything else that starts with `<` is kept verbatim.
+fn strip_html_tags(line: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let mut rest = line;
+
+    while let Some(lt) = rest.find('<') {
+        result.push_str(&rest[..lt]);
+        let after = &rest[lt + 1..];
+        // Only look a short way ahead: simple tags are at most `</strong>`.
+        let close = after.as_bytes().iter().take(8).position(|&b| b == b'>');
+        match close {
+            Some(gt) if is_simple_html_tag(&after[..gt]) => rest = &after[gt + 1..],
+            _ => {
+                result.push('<');
+                rest = after;
+            }
+        }
+    }
+    result.push_str(rest);
     result
+}
+
+/// Check if a tag body (without `<` `>`) is a simple formatting HTML tag.
+fn is_simple_html_tag(tag: &str) -> bool {
+    // no whitespace allowed after `<` (so `a < b > c` is kept)
+    let tag = tag.trim_end();
+    let tag = tag.strip_prefix('/').unwrap_or(tag);
+    ["i", "b", "em", "strong", "u", "s", "sub", "sup", "small"]
+        .iter()
+        .any(|t| tag.eq_ignore_ascii_case(t))
+}
+
+/// One node reference in a flowchart statement, e.g. `A[Label]:::cls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowNode<'a> {
+    /// Full source text of the reference (id, shape, class suffix).
+    text: &'a str,
+    /// Node id.
+    id: &'a str,
+    /// Shape label (quotes removed), if the reference has a shape.
+    label: Option<String>,
+}
+
+/// One edge between two node groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowEdge {
+    /// Connector in figurehead's vocabulary (`-->`, `-.->`, `==>`, …).
+    connector: &'static str,
+    label: Option<String>,
+}
+
+/// A tokenized flowchart statement: `groups[i] edges[i] groups[i+1] …`,
+/// where each group is one or more `&`-joined nodes.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FlowStatement<'a> {
+    groups: Vec<Vec<FlowNode<'a>>>,
+    edges: Vec<FlowEdge>,
+}
+
+/// Rewrite one flowchart statement into figurehead-friendly lines:
+/// one edge per line (chains and `&` groups expanded), labels in `|…|`
+/// form. A statement that cannot be tokenized is returned unchanged.
+///
+/// `A -- yes --> B -- no --> C` becomes `A -->|yes| B` and `B -->|no| C`;
+/// `A[foo -- bar] --> B` is left alone because `--` inside brackets or
+/// quotes is label text, not an edge.
+#[cfg(test)]
+fn convert_edge_labels(statement: &str) -> Vec<String> {
+    parse_flow_statement(statement)
+        .map_or_else(|| vec![statement.to_owned()], |p| flow_statement_lines(&p))
+}
+
+/// Emit a parsed statement as one `from connector|label| to` line per edge
+/// (or one line per node for a statement without edges).
+fn flow_statement_lines(parsed: &FlowStatement<'_>) -> Vec<String> {
+    if parsed.edges.is_empty() {
+        return parsed
+            .groups
+            .iter()
+            .flatten()
+            .map(|n| n.text.to_owned())
+            .collect();
+    }
+    let mut lines = Vec::new();
+    for (i, edge) in parsed.edges.iter().enumerate() {
+        let (Some(from), Some(to)) = (parsed.groups.get(i), parsed.groups.get(i + 1)) else {
+            continue;
+        };
+        let label = edge
+            .label
+            .as_ref()
+            .map_or_else(String::new, |l| format!("|{l}|"));
+        for a in from {
+            for b in to {
+                lines.push(format!("{} {}{label} {}", a.text, edge.connector, b.text));
+            }
+        }
+    }
+    lines
+}
+
+/// Tokenize a flowchart statement. Returns `None` if it does not look like
+/// `node (connector node)*` with optional `&` groups.
+///
+/// All delimiters are ASCII, so every index this function slices at is a
+/// char boundary even when labels contain multi-byte characters.
+fn parse_flow_statement(s: &str) -> Option<FlowStatement<'_>> {
+    let mut stmt = FlowStatement::default();
+    let mut pos = skip_ws(s, 0);
+    loop {
+        let mut group = Vec::new();
+        loop {
+            let (node, next) = parse_flow_node(s, pos)?;
+            group.push(node);
+            pos = skip_ws(s, next);
+            if s.as_bytes().get(pos) == Some(&b'&') {
+                pos = skip_ws(s, pos + 1);
+                continue;
+            }
+            break;
+        }
+        stmt.groups.push(group);
+        if pos >= s.len() {
+            break;
+        }
+        let (edge, next) = find_edge_arrow(s, pos)?;
+        stmt.edges.push(edge);
+        pos = skip_ws(s, next);
+        if pos >= s.len() {
+            // dangling connector
+            return None;
+        }
+    }
+    Some(stmt)
+}
+
+fn skip_ws(s: &str, mut pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    pos
+}
+
+/// Does a connector (or a label opener) start at `pos`?
+fn connector_starts_at(s: &str, pos: usize) -> bool {
+    let rest = &s.as_bytes()[pos.min(s.len())..];
+    rest.starts_with(b"--")
+        || rest.starts_with(b"-.")
+        || rest.starts_with(b"==")
+        || rest.starts_with(b"~~")
+        || rest.starts_with(b"<-")
+        || rest.starts_with(b"<=")
+}
+
+/// Parse `id`, an optional shape (`[…]`, `(…)`, `{…}`, `>…]`, nested forms)
+/// and an optional `:::class` suffix starting at `pos`.
+fn parse_flow_node(s: &str, pos: usize) -> Option<(FlowNode<'_>, usize)> {
+    let bytes = s.as_bytes();
+    let start = pos;
+    let mut i = pos;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_whitespace()
+            || matches!(b, b'[' | b'(' | b'{' | b'>' | b'&' | b'|' | b';' | b'"')
+            || (b == b':' && bytes.get(i..i + 3) == Some(b":::"))
+            || connector_starts_at(s, i)
+        {
+            break;
+        }
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let id = &s[start..i];
+    let mut label = None;
+
+    if let Some(&open) = bytes.get(i)
+        && matches!(open, b'[' | b'(' | b'{' | b'>')
+    {
+        let end = shape_end(s, i)?;
+        let inner = &s[i..end];
+        label = Some(
+            inner
+                .trim_start_matches(['[', '(', '{', '>', '/', '\\'])
+                .trim_end_matches([']', ')', '}', '/', '\\'])
+                .replace('"', "")
+                .trim()
+                .to_owned(),
+        );
+        i = end;
+    }
+    if bytes.get(i..i + 3) == Some(b":::") {
+        i += 3;
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            i += 1;
+        }
+    }
+    Some((
+        FlowNode {
+            text: &s[start..i],
+            id,
+            label,
+        },
+        i,
+    ))
+}
+
+/// Index just past the shape that opens at `open` (bracket depth and
+/// quotes respected). `>label]` (asymmetric) closes at the first `]`.
+fn shape_end(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth: usize = 0;
+    let mut in_quote = false;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b'>' if i == open => depth += 1,
+            b'[' | b'(' | b'{' if !in_quote => depth += 1,
+            b']' | b')' | b'}' if !in_quote => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parse the connector starting at `pos`: a complete connector with an
+/// optional `|label|`, or a label opener (`--`, `-.`, `==`) followed by
+/// label text and the matching closer (`-->`, `.->`, `==>`, …).
+/// Returns the edge and the index just past it.
+fn find_edge_arrow(s: &str, pos: usize) -> Option<(FlowEdge, usize)> {
+    let bytes = s.as_bytes();
+    let mut end = pos;
+    while bytes
+        .get(end)
+        .is_some_and(|b| matches!(b, b'-' | b'=' | b'.' | b'~' | b'<' | b'>'))
+    {
+        end += 1;
+    }
+    let mut run = &s[pos..end];
+    // `--o` / `--x`: circle / cross heads
+    if run == "--"
+        && bytes.get(end).is_some_and(|b| matches!(b, b'o' | b'x'))
+        && bytes.get(end + 1).is_none_or(u8::is_ascii_whitespace)
+    {
+        end += 1;
+        run = &s[pos..end];
+    }
+
+    if let Some(connector) = normalize_connector(run) {
+        let after = skip_ws(s, end);
+        if bytes.get(after) == Some(&b'|') {
+            let close = s[after + 1..].find('|')? + after + 1;
+            let label = clean_edge_label(&s[after + 1..close]);
+            return Some((
+                FlowEdge {
+                    connector,
+                    label: (!label.is_empty()).then_some(label),
+                },
+                close + 1,
+            ));
+        }
+        return Some((
+            FlowEdge {
+                connector,
+                label: None,
+            },
+            end,
+        ));
+    }
+
+    // Label form: `-- text -->`, `-. text .->`, `== text ==>`
+    let closer_char = match run {
+        "--" => b'-',
+        "-." => b'.',
+        "==" => b'=',
+        _ => return None,
+    };
+    let mut in_quote = false;
+    let mut i = end;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' {
+            in_quote = !in_quote;
+        } else if !in_quote && b == closer_char && closer_at(s, i, run).is_some() {
+            let (connector, close_end) = closer_at(s, i, run)?;
+            let label = clean_edge_label(&s[end..i]);
+            if label.is_empty() {
+                return None;
+            }
+            return Some((
+                FlowEdge {
+                    connector,
+                    label: Some(label),
+                },
+                close_end,
+            ));
+        } else if !in_quote
+            && closer_char != b'.'
+            && bytes.get(i + 1) == Some(&b)
+            && b == closer_char
+        {
+            // a second `--`/`==` that is not a valid closer: ambiguous, give up
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// If a closer matching `opener` starts at `i`, return its normalized
+/// connector and end index.
+fn closer_at(s: &str, i: usize, opener: &str) -> Option<(&'static str, usize)> {
+    let bytes = s.as_bytes();
+    let mut end = i;
+    while bytes
+        .get(end)
+        .is_some_and(|b| matches!(b, b'-' | b'=' | b'.' | b'>'))
+    {
+        end += 1;
+    }
+    let mut run = &s[i..end];
+    if opener == "--"
+        && run == "--"
+        && bytes.get(end).is_some_and(|b| matches!(b, b'o' | b'x'))
+        && bytes.get(end + 1).is_none_or(u8::is_ascii_whitespace)
+    {
+        end += 1;
+        run = &s[i..end];
+    }
+    let connector = match opener {
+        "--" => normalize_connector(run).filter(|c| matches!(*c, "-->" | "---" | "--o" | "--x")),
+        "-." => {
+            // `.->` / `.-` (with any number of dashes)
+            let tail = run.strip_prefix('.')?;
+            let dashes = tail.strip_suffix('>').unwrap_or(tail);
+            if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
+                return None;
+            }
+            Some(if tail.ends_with('>') { "-.->" } else { "-.-" })
+        }
+        "==" => normalize_connector(run).filter(|c| matches!(*c, "==>" | "===")),
+        _ => None,
+    }?;
+    Some((connector, end))
+}
+
+/// Map a connector run (any length) onto figurehead's vocabulary.
+fn normalize_connector(run: &str) -> Option<&'static str> {
+    let all = |s: &str, c: u8| !s.is_empty() && s.bytes().all(|b| b == c);
+    if let Some(body) = run.strip_suffix('>') {
+        if body.len() >= 2 && all(body, b'-') {
+            return Some("-->");
+        }
+        if body.len() >= 2 && all(body, b'=') {
+            return Some("==>");
+        }
+        if let Some(dots) = body.strip_prefix('-').and_then(|b| b.strip_suffix('-'))
+            && all(dots, b'.')
+        {
+            return Some("-.->");
+        }
+        return None;
+    }
+    match run {
+        "--o" => return Some("--o"),
+        "--x" => return Some("--x"),
+        _ => {}
+    }
+    if run.len() >= 3 && all(run, b'-') {
+        return Some("---");
+    }
+    if run.len() >= 3 && all(run, b'=') {
+        return Some("===");
+    }
+    if run.len() >= 3 && all(run, b'~') {
+        return Some("~~~");
+    }
+    if let Some(dots) = run.strip_prefix('-').and_then(|b| b.strip_suffix('-'))
+        && all(dots, b'.')
+    {
+        return Some("-.-");
+    }
+    None
+}
+
+/// Edge label text in a form figurehead accepts: trimmed, without quotes
+/// and without the characters its label grammar rejects (`[](){}|`).
+fn clean_edge_label(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '"' | '[' | ']' | '(' | ')' | '{' | '}' | '|'))
+        .collect();
+    filtered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_simple_flowchart() {
         let source = "graph TD;\n    A-->B;";
-        let result = render_mermaid(source, 80);
+        let result = render_mermaid(source, 80, &test_styles());
         assert!(
             result.is_some(),
             "simple flowchart should render successfully"
@@ -638,73 +1575,56 @@ mod tests {
         assert!(lines.len() > 1);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_invalid_mermaid_returns_none() {
         let source = "this is not valid mermaid syntax at all !!!@@@";
-        let result = render_mermaid(source, 80);
+        let result = render_mermaid(source, 80, &test_styles());
         assert!(result.is_none(), "invalid mermaid should return None");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_width_truncation() {
         let source = "graph LR;\n    A-->B;\n    B-->C;\n    C-->D;\n    D-->E;";
         let width = 40;
-        let result = render_mermaid(source, width);
+        let result = render_mermaid(source, width, &test_styles());
         if let Some(lines) = result {
             for line in &lines {
                 assert!(
-                    line.display_width <= width,
+                    line.width() <= width,
                     "line display_width {} exceeds max {}",
-                    line.display_width,
+                    line.width(),
                     width
                 );
             }
         }
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_sanitize_strips_control_chars() {
         assert_eq!(sanitize_control_chars("hello\x1bworld"), "helloworld");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_sanitize_preserves_normal_text() {
         let clean = "normal box ┌─┐";
         assert_eq!(sanitize_control_chars(clean), clean);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_ascii() {
         assert_eq!(truncate_to_width("hello world", 5), "hello");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_unicode() {
         // Box-drawing chars are 1 column wide
         assert_eq!(truncate_to_width("┌──┐", 3), "┌──");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_truncate_to_width_cjk() {
         // CJK chars are 2 columns wide
         assert_eq!(truncate_to_width("你好世界", 4), "你好");
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_figurehead_panic_returns_none() {
-        // figurehead panics on certain sequence diagrams due to a slice
-        // index bug in its layout code. Verify we catch it gracefully.
-        let source = "sequenceDiagram\n    A->>B: x\n    B-->>A: y\n    A->>B: z\n    B-->>A: w";
-        // Should not panic — returns Some or None depending on figurehead behavior
-        let _result = render_mermaid(source, 20);
     }
 
     #[test]
@@ -821,17 +1741,16 @@ mod tests {
         assert!(parse_arrow_flow("").is_none());
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_basic() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
-        let result = render_arrow_flow(source, 80);
+        let result = render_arrow_flow(source, 80, &test_styles());
         assert!(result.is_some());
         let lines = result.unwrap();
         assert!(lines[0].plain_text().contains("flow"));
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains('\u{250c}'));
@@ -842,42 +1761,39 @@ mod tests {
         assert!(all_text.contains("step3"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_not_detected() {
         let source = "just some\nplain text\nno arrows here";
-        assert!(render_arrow_flow(source, 80).is_none());
+        assert!(render_arrow_flow(source, 80, &test_styles()).is_none());
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_width_respected() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
         let width = 40;
-        let result = render_arrow_flow(source, width);
-        if let Some(lines) = result {
+        let lines = render_arrow_flow(source, width, &test_styles()).expect("fits in 40 columns");
+        {
             for line in &lines {
                 assert!(
-                    line.display_width <= width,
+                    line.width() <= width,
                     "line '{}' display_width {} exceeds {}",
                     line.plain_text(),
-                    line.display_width,
+                    line.width(),
                     width
                 );
             }
         }
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_last_box_no_connector() {
         let source = "Title\n-> step1\n-> step2\n-> last";
-        let result = render_arrow_flow(source, 80);
+        let result = render_arrow_flow(source, 80, &test_styles());
         assert!(result.is_some());
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         let connector_count = all_text.chars().filter(|&c| c == '\u{252c}').count();
@@ -887,16 +1803,15 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_arrow_flow_firebase_example() {
         let source = "Firebase Auth (signIn/signUp)\n    \u{2192} getIdToken()\n    \u{2192} Bearer token in prepareHeaders\n    \u{2192} API calls to app-api.example.com\n    \u{2192} baseQueryWithReauth handles token refresh";
-        let result = render_arrow_flow(source, 80);
+        let result = render_arrow_flow(source, 80, &test_styles());
         assert!(result.is_some());
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("Firebase Auth"));
@@ -904,169 +1819,47 @@ mod tests {
         assert!(all_text.contains("baseQueryWithReauth"));
     }
 
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_strip_br_from_messages() {
-        let source = "sequenceDiagram\n    A->>B: hello<br/>world\n    B-->>A: foo<br>bar<BR/>baz";
-        let (cleaned, notes) = preprocess_mermaid(source);
-        assert!(cleaned.contains("hello world"));
-        assert!(cleaned.contains("foo bar baz"));
-        assert!(notes.is_empty());
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_extract_note_over() {
-        let source =
-            "sequenceDiagram\n    A->>B: msg1\n    Note over A: note text\n    B-->>A: msg2";
-        let (cleaned, notes) = preprocess_mermaid(source);
-        assert!(!cleaned.contains("Note over"));
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].participant, "A");
-        assert_eq!(notes[0].lines, vec!["note text"]);
-        assert_eq!(notes[0].after_message_index, 0);
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_extract_note_with_br() {
-        let source = "sequenceDiagram\n    A->>B: msg\n    Note over B: line1<br/>line2<br/>line3";
-        let (_, notes) = preprocess_mermaid(source);
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].lines, vec!["line1", "line2", "line3"]);
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_note_left_right_stripped_not_injected() {
-        let source = "sequenceDiagram\n    A->>B: msg\n    Note left of A: ignored\n    Note right of B: also ignored";
-        let (cleaned, notes) = preprocess_mermaid(source);
-        assert!(!cleaned.contains("Note left"));
-        assert!(!cleaned.contains("Note right"));
-        assert!(notes.is_empty());
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_note_over_multi_participant_stripped() {
-        let source = "sequenceDiagram\n    A->>B: msg\n    Note over A,B: spanning note";
-        let (cleaned, notes) = preprocess_mermaid(source);
-        assert!(!cleaned.contains("Note over"));
-        assert!(notes.is_empty());
-    }
-
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_non_sequence_passthrough() {
-        let source = "graph TD;\n    A-->B;";
-        let (cleaned, notes) = preprocess_mermaid(source);
-        assert_eq!(cleaned, source);
-        assert!(notes.is_empty());
+        let source = "stateDiagram-v2\n    A --> B";
+        let prepared = preprocess_mermaid(source);
+        assert_eq!(prepared.source, source);
+        assert!(prepared.sequence.is_none());
     }
 
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_message_count_after_preprocess() {
-        let source =
-            "sequenceDiagram\n    A->>B: m1\n    Note over A: note\n    B-->>A: m2\n    A->>B: m3";
-        let (cleaned, _) = preprocess_mermaid(source);
-        let msg_count = cleaned
-            .lines()
-            .filter(|l| l.contains("->>") || l.contains("-->>"))
-            .count();
-        assert_eq!(msg_count, 3);
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_inject_notes_basic() {
-        let rendered = "┌──────┐    ┌─────┐\n│ Alice │    │ Bob │\n└──────┘    └─────┘\n    │───Hello───▶\n    │           │\n    ◀╌╌╌╌Hi╌╌╌╌╌│\n    │           │";
-        let notes = vec![NoteInfo {
-            participant: "Alice".to_owned(),
-            lines: vec!["thinking".to_owned()],
-            after_message_index: 0,
-        }];
-        let result = inject_notes(rendered, &notes, 2);
-        assert!(result.is_some());
-        let output = result.unwrap();
-        assert!(output.contains("thinking"), "note text should be injected");
-        assert!(output.contains('┌'), "note should have box border");
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_inject_notes_skipped_on_count_mismatch() {
-        let rendered = "┌──────┐\n│ Alice │\n└──────┘\n    │───Hello───▶";
-        let notes = vec![NoteInfo {
-            participant: "Alice".to_owned(),
-            lines: vec!["note".to_owned()],
-            after_message_index: 0,
-        }];
-        let result = inject_notes(rendered, &notes, 3);
-        assert!(result.is_none(), "should skip injection on count mismatch");
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_inject_notes_empty_notes() {
-        let rendered = "some output";
-        let result = inject_notes(rendered, &[], 0);
-        assert!(result.is_none());
-    }
-
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_mermaid_with_notes_and_br() {
         let source = "sequenceDiagram\n    participant A\n    participant B\n    A->>B: hello<br/>world\n    Note over A: thinking<br/>hard\n    B-->>A: reply";
-        let result = render_mermaid(source, 120);
+        let result = render_mermaid(source, 120, &test_styles());
         assert!(result.is_some(), "sequence with notes should render");
         let all_text: String = result
             .unwrap()
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains('A'));
         assert!(all_text.contains('B'));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_mermaid_br_stripped_from_messages() {
         let source = "sequenceDiagram\n    A->>B: first<br/>second\n    B-->>A: third<br/>fourth\n    A->>B: fifth";
-        let result = render_mermaid(source, 120);
+        let result = render_mermaid(source, 120, &test_styles());
         assert!(result.is_some());
         let all_text: String = result
             .unwrap()
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!all_text.contains("<br/>"));
         assert!(!all_text.contains("<br>"));
     }
 
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_inject_notes_multiline_note() {
-        let rendered = "┌──────┐    ┌─────┐\n│ Alice │    │ Bob │\n└──────┘    └─────┘\n    │───Hello───▶\n    │           │";
-        let notes = vec![NoteInfo {
-            participant: "Alice".to_owned(),
-            lines: vec!["line1".to_owned(), "line2".to_owned(), "line3".to_owned()],
-            after_message_index: 0,
-        }];
-        let result = inject_notes(rendered, &notes, 1);
-        assert!(result.is_some());
-        let output = result.unwrap();
-        assert!(output.contains("line1"));
-        assert!(output.contains("line2"));
-        assert!(output.contains("line3"));
-    }
-
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_sepa_sequence_diagram() {
-        let source = r#"sequenceDiagram
+        let source = r"sequenceDiagram
     participant User
     participant Webapp
     participant SDK
@@ -1077,14 +1870,14 @@ mod tests {
     SDK->>API: POST /v1/payment_methods
     API-->>SDK: status processing
     SDK-->>Webapp: PaymentIntent result
-    Webapp-->>User: Handle result"#;
-        let result = render_mermaid(source, 120);
+    Webapp-->>User: Handle result";
+        let result = render_mermaid(source, 120, &test_styles());
         assert!(result.is_some(), "SEPA sequence should render");
         let lines = result.unwrap();
         assert!(lines.len() > 5, "should produce multiple lines");
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("mermaid"));
@@ -1092,16 +1885,15 @@ mod tests {
         assert!(all_text.contains("Webapp"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_firebase_arrow_flow() {
         let source = "Firebase Auth (signIn/signUp)\n    → getIdToken()\n    → Bearer token in prepareHeaders\n    → API calls to app-api.example.com\n    → baseQueryWithReauth handles token refresh";
-        let result = render_arrow_flow(source, 80);
+        let result = render_arrow_flow(source, 80, &test_styles());
         assert!(result.is_some(), "Firebase flow should render");
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("flow"));
@@ -1113,58 +1905,9 @@ mod tests {
     }
 
     #[test]
-    fn test_arrow_flow_to_mermaid_basic() {
-        let steps = vec![
-            "SEPA Payment Flow".to_string(),
-            "Validate IBAN".to_string(),
-            "Check Balance".to_string(),
-            "Submit Transfer".to_string(),
-        ];
-        let result = arrow_flow_to_mermaid(&steps);
-        assert!(result.contains("flowchart TD"));
-        assert!(result.contains("N0[\"SEPA Payment Flow\"]"));
-        assert!(result.contains("N1[\"Validate IBAN\"]"));
-        assert!(result.contains("N0 --> N1"));
-        assert!(result.contains("N2 --> N3"));
-    }
-
-    #[test]
-    fn test_arrow_flow_to_mermaid_escapes_quotes() {
-        let steps = vec![
-            "Title".to_string(),
-            "Step with \"quotes\"".to_string(),
-            "Another step".to_string(),
-            "Final".to_string(),
-        ];
-        let result = arrow_flow_to_mermaid(&steps);
-        assert!(
-            !result.contains("\"quotes\""),
-            "double quotes inside labels must be escaped"
-        );
-        assert!(result.contains("#quot;"));
-    }
-
-    #[test]
-    fn test_arrow_flow_to_mermaid_empty() {
-        let steps: Vec<String> = vec![];
-        let result = arrow_flow_to_mermaid(&steps);
-        assert!(result.contains("flowchart TD"));
-        assert!(!result.contains("-->"));
-    }
-
-    #[test]
-    fn test_arrow_flow_to_mermaid_single() {
-        let steps = vec!["Only Title".to_string()];
-        let result = arrow_flow_to_mermaid(&steps);
-        assert!(result.contains("N0[\"Only Title\"]"));
-        assert!(!result.contains("-->"));
-    }
-
-    #[cfg(feature = "ascii")]
-    #[test]
     fn test_render_class_diagram() {
         let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish\n    Animal : +int age\n    Animal : +String gender\n    Duck : +String beakColor\n    Duck : +swim()";
-        let result = render_mermaid(source, 80);
+        let result = render_mermaid(source, 80, &test_styles());
         assert!(
             result.is_some(),
             "classDiagram with shorthand should render successfully"
@@ -1173,7 +1916,7 @@ mod tests {
         assert!(lines[0].plain_text().contains("mermaid"));
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         // Should contain class names rendered by figurehead
@@ -1181,7 +1924,6 @@ mod tests {
         assert!(all_text.contains("Duck"), "should contain Duck class");
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_shorthand() {
         let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish\n    Animal : +int age\n    Animal : +String gender\n    Duck : +String beakColor\n    Duck : +swim()";
@@ -1200,21 +1942,18 @@ mod tests {
         assert!(result.contains("+swim()"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_ignores_non_class() {
         let source = "sequenceDiagram\n    A->>B: hello";
         assert_eq!(preprocess_class_diagram(source), source);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_no_shorthand() {
         let source = "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish";
         assert_eq!(preprocess_class_diagram(source), source);
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_mixed_with_body() {
         let source =
@@ -1230,7 +1969,6 @@ mod tests {
         assert!(!result.contains("Duck : +swim()"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_class_diagram_shorthand_only_class() {
         let source = "classDiagram\n    Foo : +bar()\n    Foo : +baz: string";
@@ -1240,30 +1978,27 @@ mod tests {
         assert!(result.contains("+baz: string"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_strips_quotes() {
         let source = "flowchart TD\n    A[\"Stripe API response\"] --> B[\"lpms.json processing\"]";
-        let result = preprocess_flowchart(source);
+        let result = preprocess_flowchart(source).source;
         assert!(result.contains("A[Stripe API response]"));
         assert!(result.contains("B[lpms.json processing]"));
         assert!(!result.contains('"'));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_replaces_newline_literal() {
         let source = "flowchart TD\n    A[\"line1\\nline2\\nline3\"]";
-        let result = preprocess_flowchart(source);
+        let result = preprocess_flowchart(source).source;
         assert!(result.contains("A[line1 line2 line3]"));
         assert!(!result.contains("\\n"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_strips_style_directives() {
         let source = "flowchart TD\n    A[Start] --> B[End]\n    style A fill:#ff9900,color:#000\n    classDef highlight fill:#cc3300\n    linkStyle 0 stroke:#ff3\n    class B highlight";
-        let result = preprocess_flowchart(source);
+        let result = preprocess_flowchart(source).source;
         assert!(result.contains("A[Start] --> B[End]"));
         assert!(!result.contains("style A"));
         assert!(!result.contains("classDef"));
@@ -1271,32 +2006,17 @@ mod tests {
         assert!(!result.contains("class B"));
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_passthrough_no_quotes() {
         let source = "flowchart TD\n    A[Start] --> B[End]";
-        let result = preprocess_flowchart(source);
+        let result = preprocess_flowchart(source).source;
         assert_eq!(result, source);
     }
 
-    #[cfg(feature = "ascii")]
-    #[test]
-    fn test_preprocess_self_message_to_note() {
-        let source = "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>User: Select SEPA\n    User->>Webapp: confirmPayment";
-        let (cleaned, notes) = preprocess_mermaid(source);
-        // Self-message should be converted to Note over
-        assert!(!cleaned.contains("User->>User"));
-        // The real message should remain
-        assert!(cleaned.contains("User->>Webapp: confirmPayment"));
-        // Should have extracted a note from the converted self-message
-        assert!(!notes.is_empty());
-    }
-
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_flowchart_with_quoted_labels() {
         let source = "flowchart TD\n    A[\"Start here\"] --> B[\"End here\"]";
-        let result = render_mermaid(source, 80);
+        let result = render_mermaid(source, 80, &test_styles());
         assert!(
             result.is_some(),
             "flowchart with quoted labels should render"
@@ -1304,7 +2024,7 @@ mod tests {
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
@@ -1317,11 +2037,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_render_sequence_with_self_messages() {
         let source = "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>User: Select SEPA\n    User->>Webapp: confirmPayment\n    Webapp-->>User: result";
-        let result = render_mermaid(source, 120);
+        let result = render_mermaid(source, 120, &test_styles());
         assert!(
             result.is_some(),
             "sequence with self-messages should render (not panic)"
@@ -1329,7 +2048,7 @@ mod tests {
         let lines = result.unwrap();
         let all_text: String = lines
             .iter()
-            .map(|l| l.plain_text())
+            .map(super::super::style::StyledLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("User"), "should contain User participant");
@@ -1339,13 +2058,1082 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ascii")]
     #[test]
     fn test_preprocess_flowchart_dispatches() {
         let source = "flowchart TD\n    A[\"label\"] --> B[\"other\"]";
-        let (cleaned, notes) = preprocess_mermaid(source);
-        assert!(notes.is_empty());
+        let cleaned = preprocess_mermaid(source).source;
         assert!(cleaned.contains("A[label]"));
         assert!(!cleaned.contains('"'));
+    }
+}
+
+/// Tests for the flowchart preprocessing helpers (T5.6, review F6–F9).
+#[cfg(test)]
+mod flowchart_tests {
+    use super::*;
+
+    fn render_text(source: &str, width: usize) -> Option<String> {
+        render_mermaid(source, width, &test_styles()).map(|lines| {
+            lines
+                .iter()
+                .map(StyledLine::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    // ----- strip_br_tags -------------------------------------------------
+
+    #[test]
+    fn br_variants_become_spaces() {
+        assert_eq!(strip_br_tags("a<br>b"), "a b");
+        assert_eq!(strip_br_tags("a<br/>b"), "a b");
+        assert_eq!(strip_br_tags("a<br />b"), "a b");
+        assert_eq!(strip_br_tags("a<BR  />b"), "a b");
+        assert_eq!(strip_br_tags("a<br\t/>b"), "a b");
+    }
+
+    #[test]
+    fn br_leaves_other_tags_and_utf8() {
+        assert_eq!(strip_br_tags("<bra> ü<br>日本🎉"), "<bra> ü 日本🎉");
+        assert_eq!(strip_br_tags("<<<"), "<<<");
+        assert_eq!(strip_br_tags(""), "");
+    }
+
+    // ----- strip_html_tags / is_simple_html_tag --------------------------
+
+    #[test]
+    fn simple_tags_are_recognised() {
+        for t in ["i", "b", "/b", "EM", "strong ", "/sup", "small"] {
+            assert!(is_simple_html_tag(t), "{t}");
+        }
+        for t in ["", " b", "br", "script", "a href=x", "div", "日本"] {
+            assert!(!is_simple_html_tag(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn html_tags_are_stripped_others_kept() {
+        assert_eq!(strip_html_tags("<b>Bold</b> <i>it</i>"), "Bold it");
+        assert_eq!(strip_html_tags("a < b > c"), "a < b > c");
+        assert_eq!(strip_html_tags("x<script>y"), "x<script>y");
+        assert_eq!(strip_html_tags("unclosed <b"), "unclosed <b");
+        assert_eq!(strip_html_tags("<b>Grüße 日本 🎉</b><"), "Grüße 日本 🎉<");
+    }
+
+    #[test]
+    fn html_strip_does_not_cut_inside_multibyte_chars() {
+        // `<` followed by multi-byte chars within the 8-byte look-ahead
+        assert_eq!(strip_html_tags("<日本>"), "<日本>");
+        assert_eq!(strip_html_tags("<ü>"), "<ü>");
+        assert_eq!(strip_html_tags("<🎉🎉>"), "<🎉🎉>");
+    }
+
+    // ----- convert_edge_labels / find_edge_arrow --------------------------
+
+    #[test]
+    fn dash_label_is_converted() {
+        assert_eq!(convert_edge_labels("A -- yes --> B"), vec!["A -->|yes| B"]);
+        assert_eq!(
+            convert_edge_labels("A -- \"go on\" --- B"),
+            vec!["A ---|go on| B"]
+        );
+    }
+
+    #[test]
+    fn f6_double_dash_inside_brackets_is_label_text() {
+        assert_eq!(
+            convert_edge_labels("A[foo -- bar] --> B[baz]"),
+            vec!["A[foo -- bar] --> B[baz]"]
+        );
+        assert_eq!(
+            convert_edge_labels("A[\"x -- y\"] -- lbl --> B"),
+            vec!["A[\"x -- y\"] -->|lbl| B"]
+        );
+        assert_eq!(convert_edge_labels("A{a -- b}"), vec!["A{a -- b}"]);
+    }
+
+    #[test]
+    fn f7_chains_split_one_edge_per_line() {
+        assert_eq!(
+            convert_edge_labels("A -- yes --> B -- no --> C"),
+            vec!["A -->|yes| B", "B -->|no| C"]
+        );
+        assert_eq!(
+            convert_edge_labels("A[a] --> B[b] -->|x| C"),
+            vec!["A[a] --> B[b]", "B[b] -->|x| C"]
+        );
+    }
+
+    #[test]
+    fn f8_dotted_thick_and_spaceless_labels() {
+        assert_eq!(
+            convert_edge_labels("A -. maybe .-> B"),
+            vec!["A -.->|maybe| B"]
+        );
+        assert_eq!(
+            convert_edge_labels("A -. dotted .- B"),
+            vec!["A -.-|dotted| B"]
+        );
+        assert_eq!(
+            convert_edge_labels("A == sure ==> B"),
+            vec!["A ==>|sure| B"]
+        );
+        assert_eq!(
+            convert_edge_labels("A == thick === B"),
+            vec!["A ===|thick| B"]
+        );
+        assert_eq!(convert_edge_labels("A--yes-->B"), vec!["A -->|yes| B"]);
+        assert_eq!(convert_edge_labels("A-.no.->B"), vec!["A -.->|no| B"]);
+    }
+
+    #[test]
+    fn dots_inside_dotted_label() {
+        assert_eq!(
+            convert_edge_labels("A -. wait... .-> B"),
+            vec!["A -.->|wait...| B"]
+        );
+    }
+
+    #[test]
+    fn leftmost_arrow_wins() {
+        // review F8: `A -- x ==> B --> C` must not pick ` -->` as the closer
+        assert_eq!(
+            convert_edge_labels("A -- x --> B ==> C"),
+            vec!["A -->|x| B", "B ==> C"]
+        );
+    }
+
+    #[test]
+    fn ampersand_groups_expand() {
+        assert_eq!(
+            convert_edge_labels("A & B --> C"),
+            vec!["A --> C", "B --> C"]
+        );
+    }
+
+    #[test]
+    fn connectors_are_normalized() {
+        assert_eq!(convert_edge_labels("A ----> B"), vec!["A --> B"]);
+        assert_eq!(convert_edge_labels("A-..->B"), vec!["A -.-> B"]);
+        assert_eq!(convert_edge_labels("A --o B"), vec!["A --o B"]);
+        assert_eq!(convert_edge_labels("A --x B"), vec!["A --x B"]);
+        assert_eq!(convert_edge_labels("A ~~~ B"), vec!["A ~~~ B"]);
+        assert_eq!(convert_edge_labels("A -->|x| B"), vec!["A -->|x| B"]);
+    }
+
+    #[test]
+    fn unparsable_statements_pass_through() {
+        for s in [
+            "A <--> B",
+            "A -- dangling",
+            "A -->",
+            "-- x",
+            "A -- a -- b --> C",
+        ] {
+            assert_eq!(convert_edge_labels(s), vec![s.to_owned()], "{s}");
+        }
+    }
+
+    #[test]
+    fn utf8_labels_do_not_panic_or_missplice() {
+        assert_eq!(
+            convert_edge_labels("Ä[Größe] -- ja, 日本 🎉 --> Ö(Ende)"),
+            vec!["Ä[Größe] -->|ja, 日本 🎉| Ö(Ende)"]
+        );
+        assert_eq!(
+            convert_edge_labels("日本 -- 🎉 --> 中国"),
+            vec!["日本 -->|🎉| 中国"]
+        );
+        // every prefix of a multi-byte line must be handled without panicking
+        let line = "Ä[ü -- ö] -- 日本🎉 --> B -. ß .-> C";
+        for (i, _) in line.char_indices() {
+            let _ = convert_edge_labels(&line[..i]);
+            let _ = convert_edge_labels(&line[i..]);
+        }
+    }
+
+    #[test]
+    fn edge_label_rejected_chars_removed() {
+        assert_eq!(
+            convert_edge_labels("A -- call f(x) --> B"),
+            vec!["A -->|call fx| B"]
+        );
+    }
+
+    #[test]
+    fn find_edge_arrow_reports_end_index() {
+        let s = "A -- yes --> B";
+        let (edge, end) = find_edge_arrow(s, 2).unwrap();
+        assert_eq!(edge.connector, "-->");
+        assert_eq!(edge.label.as_deref(), Some("yes"));
+        assert_eq!(&s[end..], " B");
+        assert!(find_edge_arrow("A B", 1).is_none());
+    }
+
+    // ----- preprocess_flowchart / dispatch ---------------------------------
+
+    #[test]
+    fn preprocess_strips_subgraphs_directives_and_comments() {
+        let src = "flowchart LR\n  %% comment\n  subgraph one [First]\n    direction TB\n    A --> B\n  end\n  click A call\n  B --> C";
+        let out = preprocess_flowchart(src).source;
+        assert_eq!(out, "flowchart LR\n    A --> B\n    B --> C");
+    }
+
+    #[test]
+    fn preprocess_splits_semicolons_outside_labels() {
+        let out = preprocess_flowchart("graph TD; A[a;b]-->B; B-->C;").source;
+        assert_eq!(out, "graph TD\n    A[a;b] --> B\n    B --> C");
+    }
+
+    #[test]
+    fn dispatch_handles_bare_header_front_matter_and_init() {
+        let out = preprocess_mermaid("---\ntitle: x\n---\nflowchart\n  A[\"q\"] --> B").source;
+        assert_eq!(out, "flowchart\n    A[q] --> B");
+        let out = preprocess_mermaid("%%{init: {}}%%\ngraph LR\n  A[\"q\"] --> B").source;
+        assert_eq!(out, "graph LR\n    A[q] --> B");
+    }
+
+    // ----- end-to-end through figurehead -----------------------------------
+
+    #[test]
+    fn f6_render_label_with_double_dash() {
+        let text = render_text("flowchart LR\n    A[foo -- bar] --> B[baz]", 100)
+            .expect("must render, not fall back");
+        assert!(text.contains("foo -- bar"), "{text}");
+        assert!(text.contains("baz"), "{text}");
+    }
+
+    #[test]
+    fn f7_render_chain_keeps_last_node() {
+        let text = render_text("flowchart LR\n    A -- yes --> B -- no --> C", 100).unwrap();
+        for n in ["A", "B", "C", "yes", "no"] {
+            assert!(text.contains(n), "missing {n}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn f8_render_dotted_and_thick_labels() {
+        let text = render_text(
+            "flowchart LR\n    A -. maybe .-> B\n    B == ok ==> C\n    C--yes-->D",
+            120,
+        )
+        .unwrap();
+        for n in ["A", "B", "C", "D", "ok", "yes"] {
+            assert!(text.contains(n), "missing {n}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn render_subgraph_html_sample() {
+        let src = "flowchart LR\n    subgraph one [First]\n        A[Start] -- yes --> B[Mid<br/>line]\n    end\n    subgraph two\n        C[<b>Bold</b> end]\n    end\n    B -- \"go on\" --> C\n    B -. dotted .-> A\n    C == thick ==> A";
+        let text = render_text(src, 120).unwrap();
+        for n in ["Start", "Mid line", "Bold end"] {
+            assert!(text.contains(n), "missing {n}:\n{text}");
+        }
+        assert!(!text.contains("<b>") && !text.contains("<br"), "{text}");
+    }
+}
+
+/// Tests for panic containment around figurehead (T5.1, review F1/S5).
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Known figurehead panic: a self-message that preprocessing does not
+    /// rewrite (typo'd header, so no sequence preprocessing happens).
+    const PANICS: &str = "sequenceDiaram\n    A->>A: self";
+
+    #[test]
+    fn input_really_panics_figurehead() {
+        let r = catch_silently(|| figurehead::render(PANICS));
+        assert!(r.is_none(), "fixture must make figurehead panic");
+    }
+
+    #[test]
+    fn panic_falls_back_to_none() {
+        assert!(render_mermaid(PANICS, 80, &test_styles()).is_none());
+    }
+
+    #[test]
+    fn silent_hook_is_used_and_previous_hook_restored() {
+        let _guard = HOOK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let r: Option<()> = catch_silently_unlocked(|| panic!("boom"));
+        assert!(r.is_none());
+        let during = calls.load(Ordering::SeqCst);
+
+        // the counting hook must be back in place afterwards
+        let _ = std::panic::catch_unwind(|| panic!("after"));
+        let after = calls.load(Ordering::SeqCst);
+
+        std::panic::set_hook(original);
+        assert_eq!(during, 0, "the installed hook must not see a caught panic");
+        assert_eq!(after, 1, "the previous hook must be restored");
+    }
+
+    #[test]
+    fn non_panicking_closure_returns_value() {
+        assert_eq!(catch_silently(|| 7), Some(7));
+    }
+}
+
+/// Tests for sequence diagrams: self-messages (T5.2, review F4) and notes
+/// (T5.3, review F2/F3).
+#[cfg(test)]
+mod sequence_tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    fn render_lines(source: &str, width: usize) -> Vec<String> {
+        render_mermaid(source, width, &test_styles())
+            .expect("diagram should render")
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect()
+    }
+
+    /// Display column where `needle` starts in `line`.
+    fn col_of(line: &str, needle: &str) -> Option<usize> {
+        line.find(needle)
+            .map(|byte| unicode_display_width(&line[..byte]))
+    }
+
+    /// Lifeline columns from the rendered lines (line 0 is the label).
+    fn lifelines(lines: &[String]) -> Vec<usize> {
+        lifeline_columns(&lines[1])
+    }
+
+    // ----- parse_seq_message ----------------------------------------------
+
+    #[test]
+    fn parses_all_arrow_forms() {
+        for arrow in SEQ_ARROWS {
+            let line = format!("  Alice{arrow}Bob: hi there");
+            let m = parse_seq_message(&line).unwrap_or_else(|| panic!("{arrow}"));
+            assert_eq!(
+                (m.from, m.arrow, m.to, m.text),
+                ("Alice", arrow, "Bob", "hi there")
+            );
+        }
+    }
+
+    #[test]
+    fn parses_hyphenated_names_and_activation() {
+        let m = parse_seq_message("API-GW->>API-GW: x").unwrap();
+        assert_eq!((m.from, m.to), ("API-GW", "API-GW"));
+        let m = parse_seq_message("Max-xin->>B: y").unwrap();
+        assert_eq!((m.from, m.arrow, m.to), ("Max-xin", "->>", "B"));
+        let m = parse_seq_message("A->>+B: go").unwrap();
+        assert_eq!(m.to, "B");
+        let m = parse_seq_message("B-->>-A: back").unwrap();
+        assert_eq!((m.arrow, m.to), ("-->>", "A"));
+        let m = parse_seq_message("A->>B: time: 5 -> 6").unwrap();
+        assert_eq!(m.text, "time: 5 -> 6");
+    }
+
+    #[test]
+    fn rejects_non_messages() {
+        for l in [
+            "loop every -> minute",
+            "alt ok: A->B",
+            "Note over A: x->y",
+            "participant A",
+            "A->>B",
+            "->>B: x",
+            "",
+        ] {
+            assert!(parse_seq_message(l).is_none(), "{l}");
+        }
+    }
+
+    #[test]
+    fn utf8_participants_and_text() {
+        let m = parse_seq_message("Ä->>日本: grüße 🎉").unwrap();
+        assert_eq!((m.from, m.to, m.text), ("Ä", "日本", "grüße 🎉"));
+    }
+
+    // ----- self-messages (T5.2) -------------------------------------------
+
+    #[test]
+    fn every_self_message_form_renders_without_figurehead_panic() {
+        for arrow in SEQ_ARROWS {
+            let src = format!("sequenceDiagram\n    A->>B: hi\n    A{arrow}A: self talk");
+            let prepared = preprocess_mermaid(&src);
+            assert!(
+                !prepared.source.contains("A: self"),
+                "{arrow}: self-message must not reach figurehead"
+            );
+            // figurehead must not panic on the rewritten source
+            let direct = catch_silently(|| figurehead::render(&prepared.source));
+            assert!(direct.is_some(), "{arrow}: figurehead panicked");
+            let text = render_lines(&src, 100).join("\n");
+            assert!(text.contains("self talk"), "{arrow}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn hyphenated_and_aliased_self_messages() {
+        let text = render_lines(
+            "sequenceDiagram\n    participant GW as Gateway\n    API-GW->>API-GW: retry\n    GW->>GW: check\n    GW->>API-GW: call",
+            100,
+        )
+        .join("\n");
+        for s in ["retry", "check", "Gateway", "API-GW", "call"] {
+            assert!(text.contains(s), "missing {s}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn self_message_is_drawn_at_its_lifeline() {
+        let lines = render_lines(
+            "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>Webapp: go\n    Webapp->>Webapp: think",
+            100,
+        );
+        let x = lifelines(&lines)[1];
+        let row = lines.iter().position(|l| l.contains("think")).unwrap();
+        assert_eq!(col_of(&lines[row - 1], "──┐"), Some(x + 1));
+        assert_eq!(col_of(&lines[row + 1], "◀─┘"), Some(x + 1));
+    }
+
+    #[test]
+    fn self_message_only_participant_gets_a_lifeline() {
+        let lines = render_lines("sequenceDiagram\n    A->>B: x\n    C->>C: alone", 100);
+        assert_eq!(lifelines(&lines).len(), 3, "{}", lines.join("\n"));
+    }
+
+    // ----- notes (T5.3) ---------------------------------------------------
+
+    #[test]
+    fn f2_notes_render_with_long_message_labels() {
+        let src = "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>User: Select SEPA\n    User->>Webapp: confirmPayment(clientSecret)\n    Note over Webapp: buildPaymentData()<br/>Extract IBAN\n    Webapp-->>User: a rather long result label here";
+        let text = render_lines(src, 120).join("\n");
+        for s in ["Select SEPA", "buildPaymentData()", "Extract IBAN"] {
+            assert!(text.contains(s), "missing {s}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn f2_three_hundred_notes_all_render() {
+        let mut src = String::from("sequenceDiagram\n");
+        for i in 0..300 {
+            writeln!(src, "    A->>B: confirmPayment number {i}").unwrap();
+            writeln!(src, "    Note over B: note{i}x").unwrap();
+        }
+        let text = render_lines(&src, 200).join("\n");
+        for i in 0..300 {
+            assert!(text.contains(&format!("note{i}x")), "note {i} missing");
+        }
+    }
+
+    #[test]
+    fn f3_note_is_centred_on_its_participant() {
+        let lines = render_lines(
+            "sequenceDiagram\n    participant User\n    participant Webapp\n    User->>Webapp: hello\n    Note over Webapp: thinking",
+            100,
+        );
+        let xs = lifelines(&lines);
+        let row = lines.iter().position(|l| l.contains("thinking")).unwrap();
+        let left = col_of(&lines[row], "│ thinking").unwrap();
+        let right = left + unicode_display_width("│ thinking │") - 1;
+        assert!(left < xs[1] && xs[1] < right, "{}", lines.join("\n"));
+        // the other lifeline is kept on note rows
+        assert_eq!(col_of(&lines[row], "│"), Some(xs[0]));
+    }
+
+    #[test]
+    fn note_placements_left_right_and_span() {
+        let lines = render_lines(
+            "sequenceDiagram\n    participant Alice\n    participant Bob\n    Alice->>Bob: hi\n    Note left of Bob: L\n    Note right of Alice: R\n    Note over Alice,Bob: both",
+            100,
+        );
+        let xs = lifelines(&lines);
+        let find = |s: &str| {
+            let row = lines.iter().find(|l| l.contains(s)).unwrap();
+            col_of(row, s).unwrap()
+        };
+        assert!(find("L") < xs[1], "left of Bob");
+        assert!(find("R") > xs[0], "right of Alice");
+        let both_row = lines.iter().position(|l| l.contains("both")).unwrap();
+        let top = &lines[both_row - 1];
+        let l = col_of(top, "┌").unwrap();
+        let r = col_of(top, "┐").unwrap();
+        assert!(l < xs[0] && xs[1] < r, "span covers both lifelines");
+    }
+
+    #[test]
+    fn note_before_first_message_follows_header() {
+        let lines = render_lines(
+            "sequenceDiagram\n    Note over A: first\n    A->>B: msg",
+            100,
+        );
+        let note = lines.iter().position(|l| l.contains("first")).unwrap();
+        let msg = lines.iter().position(|l| l.contains("msg")).unwrap();
+        assert!(note < msg, "{}", lines.join("\n"));
+    }
+
+    #[test]
+    fn note_on_undeclared_participant_gets_lifeline() {
+        let lines = render_lines(
+            "sequenceDiagram\n    A->>B: m\n    Note over C: c-note",
+            100,
+        );
+        assert_eq!(lifelines(&lines).len(), 3);
+        assert!(lines.iter().any(|l| l.contains("c-note")));
+    }
+
+    #[test]
+    fn wide_chars_in_notes_keep_box_aligned() {
+        let lines = render_lines(
+            "sequenceDiagram\n    A->>B: m\n    Note over B: 日本語<br/>🎉 ok<br/>plain",
+            100,
+        );
+        let top = lines.iter().position(|l| l.contains("日本語")).unwrap() - 1;
+        let right = |l: &str| {
+            let b = l.rfind(['┐', '│', '┘']).unwrap();
+            unicode_display_width(&l[..b])
+        };
+        // top border, three text rows and the bottom border end in one column
+        let edge = right(&lines[top]);
+        for l in &lines[top..top + 5] {
+            assert_eq!(right(l), edge, "{}", lines.join("\n"));
+        }
+    }
+
+    #[test]
+    fn note_uses_note_roles() {
+        let ds = test_styles();
+        let styled = render_mermaid(
+            "sequenceDiagram\n    A->>B: m\n    Note over A: n",
+            80,
+            &test_styles(),
+        )
+        .unwrap();
+        let row = styled
+            .iter()
+            .find(|l| l.plain_text().contains("│ n"))
+            .unwrap();
+        assert!(
+            row.spans
+                .iter()
+                .any(|s| s.text.contains('│') && s.style == ds.note_border)
+        );
+        assert!(
+            row.spans
+                .iter()
+                .any(|s| s.text.contains('n') && s.style == ds.note_text)
+        );
+    }
+
+    #[test]
+    fn parse_note_forms() {
+        let n = parse_note("note over A: x<br>y", 2).unwrap();
+        assert_eq!(n.kind, OverlayKind::Over("A".into()));
+        assert_eq!(n.lines, vec!["x", "y"]);
+        assert_eq!(n.after_messages, 2);
+        assert_eq!(
+            parse_note("Note over A, B: s", 0).unwrap().kind,
+            OverlayKind::Span("A".into(), "B".into())
+        );
+        assert_eq!(
+            parse_note("Note left of A: s", 0).unwrap().kind,
+            OverlayKind::LeftOf("A".into())
+        );
+        assert_eq!(
+            parse_note("Note right of Ä: s", 0).unwrap().kind,
+            OverlayKind::RightOf("Ä".into())
+        );
+        assert!(parse_note("Note: x", 0).is_none());
+        assert!(parse_note("Noteß", 0).is_none());
+    }
+
+    // ----- validation -------------------------------------------------------
+
+    #[test]
+    fn mismatched_output_is_rejected() {
+        let rendered = "┌───┐    ┌───┐\n│ A │    │ B │\n└───┘    └───┘\n  │───m───▶\n  │      │";
+        let ok = SequenceInfo {
+            participants: vec!["A".into(), "B".into()],
+            messages: 1,
+            overlays: Vec::new(),
+        };
+        assert!(overlay_sequence(rendered, &ok).is_some());
+        let lost_message = SequenceInfo { messages: 2, ..ok };
+        assert!(overlay_sequence(rendered, &lost_message).is_none());
+        let lost_participant = SequenceInfo {
+            participants: vec!["A".into(), "B".into(), "C".into()],
+            messages: 1,
+            overlays: Vec::new(),
+        };
+        assert!(overlay_sequence(rendered, &lost_participant).is_none());
+    }
+
+    #[test]
+    fn lifeline_columns_use_display_width() {
+        assert_eq!(lifeline_columns("┌──────┐   ┌─────┐"), vec![4, 14]);
+        assert_eq!(lifeline_columns(""), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn put_handles_wide_chars_and_overlap() {
+        let mut row = Vec::new();
+        put(&mut row, 2, "日本", Role::Node);
+        put(&mut row, 3, "x", Role::Line); // lands on the right half of 日
+        let text: String = cells_to_row(row).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(text, "   x本");
+    }
+
+    #[test]
+    fn br_in_messages_becomes_space() {
+        let prepared = preprocess_mermaid(
+            "sequenceDiagram\n    A->>B: hello<br/>world\n    B-->>A: foo<BR>bar",
+        );
+        assert!(prepared.source.contains("hello world"));
+        assert!(prepared.source.contains("foo bar"));
+        assert_eq!(prepared.sequence.unwrap().messages, 2);
+    }
+}
+
+/// Tests for classDiagram shorthand (T5.4, review F14).
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+
+    fn render_text(source: &str) -> String {
+        render_mermaid(source, 200, &test_styles())
+            .expect("class diagram should render")
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn f14_shorthand_members_do_not_duplicate_classes() {
+        let text = render_text(
+            "classDiagram\n    Animal <|-- Duck\n    Animal : +int age\n    Duck : +swim()",
+        );
+        assert_eq!(text.matches("Animal").count(), 1, "{text}");
+        assert_eq!(text.matches("Duck").count(), 1, "{text}");
+        assert!(
+            text.contains("+int age") && text.contains("+swim()"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn generated_blocks_follow_the_header() {
+        let out = preprocess_class_diagram("classDiagram\n    A <|-- B\n    A : +x");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "classDiagram");
+        assert_eq!(lines[1].trim(), "class A {");
+        assert!(out.find("class A {").unwrap() < out.find("A <|-- B").unwrap());
+    }
+}
+
+/// Tests for width handling (T5.5, review F12/F13).
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+
+    const WIDE: &str =
+        "flowchart LR\n    A[Alpha] --> B[Bravo] --> C[Charlie] --> D[Delta] --> E[Echo]";
+
+    #[test]
+    fn diagram_wider_than_width_falls_back() {
+        assert!(
+            render_mermaid(WIDE, 30, &test_styles()).is_none(),
+            "must not clip silently"
+        );
+        let lines = render_mermaid(WIDE, 200, &test_styles()).unwrap();
+        let text: String = lines.iter().map(StyledLine::plain_text).collect();
+        assert!(text.contains("Echo"));
+    }
+
+    #[test]
+    fn rendered_lines_never_exceed_width() {
+        for width in [0, 1, 5, 12, 20, 40, 60, 80, 120] {
+            for src in [
+                WIDE,
+                "sequenceDiagram\n    A->>B: hello\n    Note over B: a long note text",
+            ] {
+                if let Some(lines) = render_mermaid(src, width, &test_styles()) {
+                    for l in &lines[1..] {
+                        assert!(l.width() <= width, "{width}: {}", l.plain_text());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arrow_flow_wraps_labels_inside_boxes() {
+        let src = "Deploy pipeline\n-> build the release binary with all features\n-> run the complete integration test suite\n-> publish";
+        let lines = render_arrow_flow(src, 20, &test_styles()).expect("should wrap, not give up");
+        let mut words = String::new();
+        for l in &lines {
+            assert!(l.width() <= 20, "{}", l.plain_text());
+            words.push_str(&l.plain_text());
+            words.push(' ');
+        }
+        for w in [
+            "build",
+            "release",
+            "features",
+            "integration",
+            "suite",
+            "publish",
+        ] {
+            assert!(words.contains(w), "missing {w}");
+        }
+        // every box row has the same width (borders line up)
+        let box_rows: Vec<usize> = lines[1..]
+            .iter()
+            .filter(|l| l.plain_text().starts_with(['┌', '│', '└']))
+            .map(StyledLine::width)
+            .collect();
+        assert!(box_rows.windows(2).all(|w| w[0] == w[1]), "{box_rows:?}");
+    }
+
+    #[test]
+    fn arrow_flow_wide_chars_keep_borders_aligned() {
+        let src = "標題\n-> 日本語のステップ\n-> 🎉 party time\n-> done";
+        for width in [80, 14] {
+            let lines = render_arrow_flow(src, width, &test_styles()).unwrap();
+            let widths: Vec<usize> = lines[1..]
+                .iter()
+                .filter(|l| l.plain_text().starts_with(['┌', '│', '└']))
+                .map(StyledLine::width)
+                .collect();
+            assert!(
+                widths.windows(2).all(|w| w[0] == w[1]),
+                "{width}: {widths:?}"
+            );
+            assert!(widths.iter().all(|&w| w <= width));
+        }
+    }
+
+    #[test]
+    fn arrow_flow_too_narrow_falls_back() {
+        assert!(render_arrow_flow("T\n-> a\n-> b\n-> c", 4, &test_styles()).is_none());
+    }
+
+    fn doc_text(lines: &[StyledLine]) -> Vec<String> {
+        lines.iter().map(StyledLine::plain_text).collect()
+    }
+
+    #[test]
+    fn diagram_in_blockquote_fits_after_prefix() {
+        let md = "> ```mermaid\n> graph LR\n>     A[Alpha] --> B[Bravo]\n> ```\n";
+        let r = crate::ascii_render::AsciiRenderer;
+        let wide = crate::parser::render(md, 80, &r);
+        let text = doc_text(&wide).join("\n");
+        assert!(text.contains("Bravo") && text.contains('┌'), "{text}");
+        // too narrow for the diagram: raw source, not a clipped diagram
+        let narrow = crate::parser::render(md, 22, &r);
+        let text = doc_text(&narrow).join("\n");
+        assert!(text.contains("graph LR"), "{text}");
+        assert!(!text.contains('┌'), "{text}");
+    }
+}
+
+/// Tests for input budgets and linear-time preprocessing (T5.7, review S6/S7).
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use std::fmt::Write as _;
+    use std::time::{Duration, Instant};
+
+    /// Generous bound for debug builds; release is far faster.
+    const BUDGET: Duration = Duration::from_secs(3);
+
+    fn timed<R>(f: impl FnOnce() -> R) -> (R, Duration) {
+        let start = Instant::now();
+        let r = f();
+        (r, start.elapsed())
+    }
+
+    #[test]
+    fn oversized_diagram_falls_back_quickly() {
+        let mut src = String::from("graph TD\n");
+        for i in 0..5000 {
+            writeln!(src, "    N{i} --> N{}", i + 1).unwrap();
+        }
+        let (r, t) = timed(|| render_mermaid(&src, 200, &test_styles()));
+        assert!(r.is_none(), "over the line budget: raw code");
+        assert!(t < Duration::from_millis(100), "{t:?}");
+
+        let big_line = format!("graph LR\n    A[{}]", "x".repeat(MAX_SOURCE_BYTES));
+        assert!(
+            render_mermaid(&big_line, 200, &test_styles()).is_none(),
+            "over the byte budget"
+        );
+    }
+
+    #[test]
+    fn diagram_within_budget_still_renders() {
+        let mut src = String::from("graph TD\n");
+        for i in 0..200 {
+            writeln!(src, "    N{i} --> N{}", i + 1).unwrap();
+        }
+        let (r, t) = timed(|| render_mermaid(&src, 200, &test_styles()));
+        assert!(r.is_some());
+        assert!(t < BUDGET, "{t:?}");
+    }
+
+    #[test]
+    #[allow(clippy::integer_division)]
+    fn preprocessing_is_linear_on_adversarial_lines() {
+        let n = MAX_SOURCE_BYTES - 100;
+        let cases = [
+            format!("graph LR\nA{}", "<".repeat(n)),
+            format!("graph LR\nA{}", " -- x".repeat(n / 5)),
+            format!("graph LR\nA{}", "<b".repeat(n / 2)),
+            format!("graph LR\nA[{}", "[".repeat(n)),
+            format!("sequenceDiagram\nA{}", "-".repeat(n)),
+            format!("sequenceDiagram\nA{}B: x", "-x".repeat(n / 2)),
+            format!("sequenceDiagram\nNote over A: {}", "<br>".repeat(n / 4)),
+            format!("classDiagram\n{}", "A : +x\n".repeat(n / 7)),
+        ];
+        for src in &cases {
+            let (_, t) = timed(|| preprocess_mermaid(src));
+            assert!(t < BUDGET, "{:?}… took {t:?}", &src[..20]);
+        }
+    }
+}
+
+/// Tests for detecting content figurehead silently drops (review F5).
+#[cfg(test)]
+mod completeness_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_statement_falls_back() {
+        // figurehead drops `B <--> C` without an error
+        assert!(
+            render_mermaid(
+                "flowchart LR\n    A --> B\n    B <--> C",
+                100,
+                &test_styles()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn node_figurehead_drops_falls_back() {
+        // figurehead's identifiers cannot contain `-`, so this edge vanishes
+        assert!(
+            render_mermaid(
+                "flowchart LR\n    A --> B\n    API-GW --> C",
+                100,
+                &test_styles()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn complete_diagrams_still_render() {
+        for src in [
+            "flowchart TD\n    A{Decision?} -->|yes| B((circle))\n    A -->|no| C>flag]\n    C --> D[(db)]\n    B --> E{{hex}}",
+            "flowchart LR\n    A[This is a very long label that goes on and on] --> B[short]",
+            "graph TD\n    A[\"Stripe API response: status = processing\"] --> B --> C",
+            "flowchart TD\n    A:::warn --> B\n    classDef warn fill:#f00\n    click A callback",
+        ] {
+            assert!(render_mermaid(src, 120, &test_styles()).is_some(), "{src}");
+        }
+    }
+
+    #[test]
+    fn expected_texts_come_from_labels_or_ids() {
+        let p = preprocess_mermaid("flowchart LR\n    A[Start here] --> B\n    C");
+        assert_eq!(p.expected, vec!["Start here", "B", "C"]);
+        assert!(!p.unreadable);
+    }
+}
+
+/// Colour roles of rendered diagrams (diagram-colours spec).
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use crate::style::SpanStyle;
+    use crate::theme::Theme;
+    use crossterm::style::Color;
+
+    fn all_roles(ds: &DiagramStyles) -> [SpanStyle; 9] {
+        [
+            ds.border,
+            ds.line,
+            ds.arrow,
+            ds.node,
+            ds.title,
+            ds.label,
+            ds.note_border,
+            ds.note_text,
+            ds.caption,
+        ]
+    }
+
+    /// The style of the span containing the first `needle` on a line that
+    /// contains `needle`.
+    fn style_of(lines: &[StyledLine], needle: &str) -> SpanStyle {
+        lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .find(|s| s.text.contains(needle))
+            .unwrap_or_else(|| panic!("no span with {needle:?}"))
+            .style
+    }
+
+    fn mermaid_blocks() -> Vec<&'static str> {
+        include_str!("../samples/mermaid.md")
+            .split("```mermaid\n")
+            .skip(1)
+            .filter_map(|b| b.split("```").next())
+            .collect()
+    }
+
+    #[test]
+    fn every_sample_cell_gets_a_theme_role() {
+        let ds = test_styles();
+        let roles = all_roles(&ds);
+        let mut rendered = 0;
+        for src in mermaid_blocks() {
+            let Some(lines) = render_mermaid(src, 200, &ds) else {
+                continue;
+            };
+            rendered += 1;
+            for span in lines.iter().flat_map(|l| &l.spans) {
+                assert!(roles.contains(&span.style), "{src}: {span:?}");
+                assert!(
+                    !matches!(span.style.fg, Some(Color::Cyan | Color::DarkGrey)),
+                    "{src}: leftover sentinel colour in {span:?}"
+                );
+            }
+        }
+        assert!(rendered >= 10, "only {rendered} samples rendered");
+    }
+
+    #[test]
+    fn named_colours_only_where_the_theme_wants_them() {
+        for theme in [Theme::dark(), Theme::light(), Theme::mono()] {
+            for src in mermaid_blocks() {
+                for line in render_mermaid(src, 200, &theme.diagram).unwrap_or_default() {
+                    for span in &line.spans {
+                        assert!(
+                            !matches!(span.style.fg, Some(Color::Cyan | Color::DarkGrey)),
+                            "{}: {span:?}",
+                            theme.name
+                        );
+                    }
+                }
+            }
+        }
+        let classic = Theme::classic().diagram;
+        let lines = render_mermaid("graph TD;\n    A[Alpha] --> B[Beta]", 80, &classic).unwrap();
+        assert_eq!(style_of(&lines, "Alpha").fg, Some(Color::Cyan));
+    }
+
+    #[test]
+    fn flowchart_roles() {
+        let ds = test_styles();
+        let lines = render_mermaid("graph TD;\n    A[Start] -->|go| B[End];", 80, &ds).unwrap();
+        assert_eq!(lines[0].spans[0].style, ds.caption);
+        assert_eq!(style_of(&lines, "Start"), ds.node);
+        assert_eq!(style_of(&lines, "go"), ds.label);
+        assert_eq!(style_of(&lines, "┌"), ds.border);
+        assert_eq!(style_of(&lines, "▼"), ds.arrow);
+        // the connector between the boxes
+        let connector = lines
+            .iter()
+            .find(|l| l.plain_text().trim() == "│")
+            .expect("a connector row");
+        assert_eq!(connector.spans[0].style, ds.line);
+    }
+
+    #[test]
+    fn sequence_roles_including_overlays() {
+        let ds = test_styles();
+        let lines = render_mermaid(
+            "sequenceDiagram\n    Alice->>Bob: hello\n    Bob->>Bob: think\n    Note over Alice: memo\n    Bob-->>Alice: reply",
+            120,
+            &ds,
+        )
+        .unwrap();
+        assert_eq!(style_of(&lines, "Alice"), ds.title);
+        assert_eq!(style_of(&lines, "Bob"), ds.title);
+        assert_eq!(style_of(&lines, "hello"), ds.label);
+        assert_eq!(style_of(&lines, "reply"), ds.label);
+        assert_eq!(style_of(&lines, "▶"), ds.arrow);
+        assert_eq!(style_of(&lines, "╌"), ds.line);
+        // self-message overlay
+        assert_eq!(style_of(&lines, "think"), ds.label);
+        let loop_top = lines
+            .iter()
+            .find(|l| l.plain_text().contains("│──┐"))
+            .unwrap();
+        assert!(loop_top.spans.iter().all(|s| s.style == ds.line));
+        let loop_end = lines
+            .iter()
+            .find(|l| l.plain_text().contains("◀─┘"))
+            .unwrap();
+        let head = loop_end.spans.iter().find(|s| s.text == "◀").unwrap();
+        assert_eq!(head.style, ds.arrow);
+        // note overlay
+        assert_eq!(style_of(&lines, "memo"), ds.note_text);
+        let note_top = lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .find(|s| s.text.contains("┌─") && s.style != ds.border)
+            .unwrap();
+        assert_eq!(note_top.style, ds.note_border);
+    }
+
+    #[test]
+    fn arrow_flow_roles() {
+        let ds = test_styles();
+        let lines =
+            render_arrow_flow("Payment\n-> Validate\n-> Process\n-> Done", 80, &ds).unwrap();
+        assert_eq!(lines[0].spans[0].style, ds.caption);
+        assert_eq!(style_of(&lines, "Payment"), ds.title);
+        assert_eq!(style_of(&lines, "Validate"), ds.node);
+        assert_eq!(style_of(&lines, "Done"), ds.node);
+        assert_eq!(style_of(&lines, "┌"), ds.border);
+        assert_eq!(style_of(&lines, "┬"), ds.border);
+        assert_eq!(style_of(&lines, "│ "), ds.border);
+        assert_eq!(style_of(&lines, "▼"), ds.arrow);
+        let connector = lines.iter().find(|l| l.plain_text().trim() == "│").unwrap();
+        assert_eq!(connector.spans[0].style, ds.line);
+        let roles = all_roles(&ds);
+        for span in lines.iter().flat_map(|l| &l.spans) {
+            assert!(roles.contains(&span.style), "{span:?}");
+        }
+    }
+
+    #[test]
+    fn class_roles() {
+        let ds = test_styles();
+        let lines = render_mermaid(
+            "classDiagram\n    Animal <|-- Duck\n    Animal : +int age\n    Duck : +swim()",
+            120,
+            &ds,
+        )
+        .unwrap();
+        assert_eq!(style_of(&lines, "Animal"), ds.title);
+        assert_eq!(style_of(&lines, "Duck"), ds.title);
+        assert_eq!(style_of(&lines, "+int age"), ds.node);
+        assert_eq!(style_of(&lines, "+swim()"), ds.node);
+        assert_eq!(style_of(&lines, "├"), ds.border);
     }
 }

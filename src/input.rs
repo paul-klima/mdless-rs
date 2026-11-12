@@ -1,24 +1,47 @@
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+//! Keyboard/terminal event → [`Action`] mapping.
+//!
+//! The mapping is pure (no I/O) so it can be unit-tested. Count prefixes
+//! (`50g`, `5j`) are reported as [`Action::Digit`] and accumulated by the
+//! pager.
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    /// Scroll down by `n` lines (multiplied by a count prefix).
     ScrollDown(usize),
+    /// Scroll up by `n` lines (multiplied by a count prefix).
     ScrollUp(usize),
     HalfPageDown,
     HalfPageUp,
     PageDown,
     PageUp,
+    /// Go to the top, or to line N with a count prefix.
     GoTop,
+    /// Go to the bottom, or to line N with a count prefix.
     GoBottom,
     StartSearch,
     NextMatch,
     PrevMatch,
+    NextHeading,
+    PrevHeading,
+    /// Open help (normal mode) or close it (help mode).
     ToggleHelp,
+    /// Esc in normal mode: clear search highlight, count and message.
+    Escape,
+    /// Ctrl-L: full redraw.
+    Redraw,
+    /// Ctrl-Z: suspend to the shell.
+    Suspend,
+    /// A digit of a count prefix.
+    Digit(u8),
     Quit,
     Resize(u16, u16),
     // Search mode actions
     SearchInput(char),
     SearchBackspace,
+    SearchClearLine,
+    SearchDeleteWord,
     SearchConfirm,
     SearchCancel,
     None,
@@ -28,128 +51,244 @@ pub enum Action {
 pub enum InputMode {
     Normal,
     Search,
+    Help,
 }
 
-pub const fn map_event(event: &Event, mode: InputMode) -> Action {
-    match mode {
-        InputMode::Normal => map_normal(event),
-        InputMode::Search => map_search(event),
+/// A normalised key: a plain character (Shift folded in), a Ctrl-chord, or
+/// a special key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Char(char),
+    Ctrl(char),
+    Other(KeyCode),
+}
+
+/// Normalise a key event. Returns `None` for releases (Windows / kitty
+/// protocol report both press and release) and for Alt-chords.
+fn normalize(ev: &KeyEvent) -> Option<Key> {
+    if ev.kind == KeyEventKind::Release {
+        return None;
+    }
+    let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = ev.modifiers.contains(KeyModifiers::ALT);
+    match ev.code {
+        KeyCode::Char(_) if alt => None,
+        KeyCode::Char(c) if ctrl => Some(Key::Ctrl(c.to_ascii_lowercase())),
+        KeyCode::Char(c) => Some(Key::Char(c)),
+        code => Some(Key::Other(code)),
     }
 }
 
-const fn map_normal(event: &Event) -> Action {
-    match *event {
-        Event::Key(KeyEvent {
-            code, modifiers, ..
-        }) => match (code, modifiers) {
-            (KeyCode::Char('q'), KeyModifiers::NONE)
-            | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::Quit,
-            (KeyCode::Char('j') | KeyCode::Enter, KeyModifiers::NONE) | (KeyCode::Down, _) => {
-                Action::ScrollDown(1)
-            }
-            (KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::Up, _) => Action::ScrollUp(1),
-            (KeyCode::Char('d'), KeyModifiers::NONE | KeyModifiers::CONTROL) => {
-                Action::HalfPageDown
-            }
-            (KeyCode::Char('u'), KeyModifiers::NONE | KeyModifiers::CONTROL) => Action::HalfPageUp,
-            (KeyCode::Char('f' | ' '), KeyModifiers::NONE) | (KeyCode::PageDown, _) => {
-                Action::PageDown
-            }
-            (KeyCode::Char('b'), KeyModifiers::NONE) | (KeyCode::PageUp, _) => Action::PageUp,
-            (KeyCode::Char('g'), KeyModifiers::NONE) | (KeyCode::Home, _) => Action::GoTop,
-            (KeyCode::Char('G'), KeyModifiers::SHIFT) | (KeyCode::End, _) => Action::GoBottom,
-            (KeyCode::Char('/'), KeyModifiers::NONE) => Action::StartSearch,
-            (KeyCode::Char('n'), KeyModifiers::NONE) => Action::NextMatch,
-            (KeyCode::Char('N'), KeyModifiers::SHIFT) => Action::PrevMatch,
-            (KeyCode::Char('h'), KeyModifiers::NONE) => Action::ToggleHelp,
-            _ => Action::None,
-        },
-        Event::Resize(w, h) => Action::Resize(w, h),
+pub fn map_event(event: &Event, mode: InputMode) -> Action {
+    match event {
+        Event::Resize(w, h) => Action::Resize(*w, *h),
+        Event::Key(ev) => normalize(ev).map_or(Action::None, |key| match mode {
+            InputMode::Normal => map_normal(key),
+            InputMode::Search => map_search(key),
+            InputMode::Help => map_help(key),
+        }),
         _ => Action::None,
     }
 }
 
-const fn map_search(event: &Event) -> Action {
-    match *event {
-        Event::Key(KeyEvent {
-            code, modifiers, ..
-        }) => match (code, modifiers) {
-            (KeyCode::Enter, _) => Action::SearchConfirm,
-            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::SearchCancel,
-            (KeyCode::Backspace, _) => Action::SearchBackspace,
-            (KeyCode::Char(c), _) => Action::SearchInput(c),
-            _ => Action::None,
-        },
-        Event::Resize(w, h) => Action::Resize(w, h),
+/// Keys shared between normal mode and help mode (scrolling, quitting).
+const fn map_motion(key: Key) -> Action {
+    match key {
+        Key::Ctrl('c') => Action::Quit,
+        Key::Char('j') | Key::Ctrl('e' | 'n') | Key::Other(KeyCode::Down | KeyCode::Enter) => {
+            Action::ScrollDown(1)
+        }
+        Key::Char('k') | Key::Ctrl('y' | 'p') | Key::Other(KeyCode::Up) => Action::ScrollUp(1),
+        Key::Char('d') | Key::Ctrl('d') => Action::HalfPageDown,
+        Key::Char('u') | Key::Ctrl('u') => Action::HalfPageUp,
+        Key::Char('f' | ' ') | Key::Ctrl('f') | Key::Other(KeyCode::PageDown) => Action::PageDown,
+        Key::Char('b') | Key::Ctrl('b') | Key::Other(KeyCode::PageUp) => Action::PageUp,
+        Key::Char('g') | Key::Other(KeyCode::Home) => Action::GoTop,
+        Key::Char('G') | Key::Other(KeyCode::End) => Action::GoBottom,
+        Key::Ctrl('l') => Action::Redraw,
+        Key::Ctrl('z') => Action::Suspend,
+        _ => Action::None,
+    }
+}
+
+const fn map_normal(key: Key) -> Action {
+    match key {
+        Key::Char('q') => Action::Quit,
+        Key::Char(c @ '0'..='9') => Action::Digit(c as u8 - b'0'),
+        Key::Char('/') => Action::StartSearch,
+        Key::Char('n') => Action::NextMatch,
+        Key::Char('N') => Action::PrevMatch,
+        Key::Char(']') => Action::NextHeading,
+        Key::Char('[') => Action::PrevHeading,
+        Key::Char('h' | 'H' | '?') => Action::ToggleHelp,
+        Key::Other(KeyCode::Esc) => Action::Escape,
+        other => map_motion(other),
+    }
+}
+
+const fn map_help(key: Key) -> Action {
+    match key {
+        Key::Char('q' | 'h' | 'H' | '?') | Key::Other(KeyCode::Esc) => Action::ToggleHelp,
+        other => map_motion(other),
+    }
+}
+
+const fn map_search(key: Key) -> Action {
+    match key {
+        Key::Other(KeyCode::Enter) => Action::SearchConfirm,
+        Key::Other(KeyCode::Esc) | Key::Ctrl('c' | 'g') => Action::SearchCancel,
+        Key::Other(KeyCode::Backspace) | Key::Ctrl('h') => Action::SearchBackspace,
+        Key::Ctrl('u') => Action::SearchClearLine,
+        Key::Ctrl('w') => Action::SearchDeleteWord,
+        Key::Char(c) => Action::SearchInput(c),
         _ => Action::None,
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyEventKind;
+    use crossterm::event::KeyEventState;
 
-    fn key(code: KeyCode) -> Event {
+    fn ev(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Event {
         Event::Key(KeyEvent {
             code,
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Press,
-            state: crossterm::event::KeyEventState::NONE,
+            modifiers,
+            kind,
+            state: KeyEventState::NONE,
         })
     }
 
-    fn key_shift(code: KeyCode) -> Event {
-        Event::Key(KeyEvent {
-            code,
-            modifiers: KeyModifiers::SHIFT,
-            kind: KeyEventKind::Press,
-            state: crossterm::event::KeyEventState::NONE,
-        })
+    fn key(code: KeyCode) -> Event {
+        ev(code, KeyModifiers::NONE, KeyEventKind::Press)
+    }
+
+    fn ch(c: char) -> Event {
+        key(KeyCode::Char(c))
+    }
+
+    fn key_shift(c: char) -> Event {
+        ev(KeyCode::Char(c), KeyModifiers::SHIFT, KeyEventKind::Press)
+    }
+
+    fn ctrl(c: char) -> Event {
+        ev(KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press)
+    }
+
+    fn normal(e: &Event) -> Action {
+        map_event(e, InputMode::Normal)
     }
 
     #[test]
     fn test_normal_quit() {
-        assert_eq!(
-            map_event(&key(KeyCode::Char('q')), InputMode::Normal),
-            Action::Quit
-        );
+        assert_eq!(normal(&ch('q')), Action::Quit);
+        assert_eq!(normal(&ctrl('c')), Action::Quit);
     }
 
     #[test]
     fn test_normal_scroll() {
-        assert_eq!(
-            map_event(&key(KeyCode::Char('j')), InputMode::Normal),
-            Action::ScrollDown(1)
-        );
-        assert_eq!(
-            map_event(&key(KeyCode::Char('k')), InputMode::Normal),
-            Action::ScrollUp(1)
-        );
+        assert_eq!(normal(&ch('j')), Action::ScrollDown(1));
+        assert_eq!(normal(&ch('k')), Action::ScrollUp(1));
+        assert_eq!(normal(&key(KeyCode::Enter)), Action::ScrollDown(1));
+        assert_eq!(normal(&ctrl('e')), Action::ScrollDown(1));
+        assert_eq!(normal(&ctrl('y')), Action::ScrollUp(1));
+        assert_eq!(normal(&ctrl('n')), Action::ScrollDown(1));
+        assert_eq!(normal(&ctrl('p')), Action::ScrollUp(1));
+    }
+
+    #[test]
+    fn test_paging_keys() {
+        assert_eq!(normal(&ctrl('f')), Action::PageDown);
+        assert_eq!(normal(&ctrl('b')), Action::PageUp);
+        assert_eq!(normal(&ch(' ')), Action::PageDown);
+        assert_eq!(normal(&ch('f')), Action::PageDown);
+        assert_eq!(normal(&ch('b')), Action::PageUp);
+        assert_eq!(normal(&ctrl('d')), Action::HalfPageDown);
+        assert_eq!(normal(&ctrl('u')), Action::HalfPageUp);
     }
 
     #[test]
     fn test_normal_search() {
-        assert_eq!(
-            map_event(&key(KeyCode::Char('/')), InputMode::Normal),
-            Action::StartSearch
-        );
+        assert_eq!(normal(&ch('/')), Action::StartSearch);
+        assert_eq!(normal(&ch('n')), Action::NextMatch);
+        assert_eq!(normal(&key_shift('N')), Action::PrevMatch);
+        // Without the SHIFT modifier flag (some terminals) N still works.
+        assert_eq!(normal(&ch('N')), Action::PrevMatch);
     }
 
     #[test]
     fn test_normal_go_bottom() {
-        assert_eq!(
-            map_event(&key_shift(KeyCode::Char('G')), InputMode::Normal),
-            Action::GoBottom
+        assert_eq!(normal(&key_shift('G')), Action::GoBottom);
+        assert_eq!(normal(&ch('G')), Action::GoBottom);
+        assert_eq!(normal(&key(KeyCode::End)), Action::GoBottom);
+    }
+
+    #[test]
+    fn test_help_keys() {
+        assert_eq!(normal(&ch('h')), Action::ToggleHelp);
+        assert_eq!(normal(&key_shift('H')), Action::ToggleHelp);
+        assert_eq!(normal(&key_shift('?')), Action::ToggleHelp);
+        assert_eq!(normal(&ch('?')), Action::ToggleHelp);
+    }
+
+    #[test]
+    fn test_misc_normal_keys() {
+        assert_eq!(normal(&key(KeyCode::Esc)), Action::Escape);
+        assert_eq!(normal(&ctrl('l')), Action::Redraw);
+        assert_eq!(normal(&ctrl('z')), Action::Suspend);
+        assert_eq!(normal(&ch(']')), Action::NextHeading);
+        assert_eq!(normal(&ch('[')), Action::PrevHeading);
+        assert_eq!(normal(&ch('5')), Action::Digit(5));
+        assert_eq!(normal(&ch('0')), Action::Digit(0));
+    }
+
+    #[test]
+    fn test_alt_chords_ignored() {
+        let e = ev(KeyCode::Char('j'), KeyModifiers::ALT, KeyEventKind::Press);
+        assert_eq!(normal(&e), Action::None);
+    }
+
+    #[test]
+    fn test_release_events_ignored() {
+        let e = ev(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
         );
+        assert_eq!(normal(&e), Action::None);
+        let e = ev(KeyCode::Char('j'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(normal(&e), Action::ScrollDown(1));
     }
 
     #[test]
     fn test_search_input() {
         assert_eq!(
-            map_event(&key(KeyCode::Char('a')), InputMode::Search),
+            map_event(&ch('a'), InputMode::Search),
             Action::SearchInput('a')
         );
+        assert_eq!(
+            map_event(&key_shift('A'), InputMode::Search),
+            Action::SearchInput('A')
+        );
+    }
+
+    #[test]
+    fn test_search_editing() {
+        assert_eq!(
+            map_event(&ctrl('u'), InputMode::Search),
+            Action::SearchClearLine
+        );
+        assert_eq!(
+            map_event(&ctrl('w'), InputMode::Search),
+            Action::SearchDeleteWord
+        );
+        assert_eq!(
+            map_event(&key(KeyCode::Backspace), InputMode::Search),
+            Action::SearchBackspace
+        );
+        // Other ctrl chords are not inserted as text.
+        assert_eq!(map_event(&ctrl('x'), InputMode::Search), Action::None);
     }
 
     #[test]
@@ -162,38 +301,31 @@ mod tests {
             map_event(&key(KeyCode::Esc), InputMode::Search),
             Action::SearchCancel
         );
-    }
-
-    fn key_ctrl(code: KeyCode) -> Event {
-        Event::Key(KeyEvent {
-            code,
-            modifiers: KeyModifiers::CONTROL,
-            kind: KeyEventKind::Press,
-            state: crossterm::event::KeyEventState::NONE,
-        })
-    }
-
-    #[test]
-    fn test_ctrl_c_quits_normal() {
         assert_eq!(
-            map_event(&key_ctrl(KeyCode::Char('c')), InputMode::Normal),
-            Action::Quit
+            map_event(&ctrl('c'), InputMode::Search),
+            Action::SearchCancel
         );
     }
 
     #[test]
-    fn test_space_page_down() {
-        assert_eq!(
-            map_event(&key(KeyCode::Char(' ')), InputMode::Normal),
-            Action::PageDown
-        );
+    fn test_help_mode_swallows_keys() {
+        let help = |e: &Event| map_event(e, InputMode::Help);
+        assert_eq!(help(&ch('/')), Action::None);
+        assert_eq!(help(&ch('n')), Action::None);
+        assert_eq!(help(&ch('5')), Action::None);
+        assert_eq!(help(&ch('q')), Action::ToggleHelp);
+        assert_eq!(help(&key(KeyCode::Esc)), Action::ToggleHelp);
+        assert_eq!(help(&ch('?')), Action::ToggleHelp);
+        assert_eq!(help(&ch('j')), Action::ScrollDown(1));
+        assert_eq!(help(&ctrl('c')), Action::Quit);
     }
 
     #[test]
     fn test_resize_event() {
+        assert_eq!(normal(&Event::Resize(120, 40)), Action::Resize(120, 40));
         assert_eq!(
-            map_event(&Event::Resize(120, 40), InputMode::Normal),
-            Action::Resize(120, 40)
+            map_event(&Event::Resize(1, 2), InputMode::Help),
+            Action::Resize(1, 2)
         );
     }
 }

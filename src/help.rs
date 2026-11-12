@@ -1,28 +1,48 @@
-use crate::style::{SpanStyle, StyledLine, StyledSpan};
-use crossterm::style::Color;
+//! Help overlay content.
 
-pub fn help_lines() -> Vec<StyledLine> {
-    let title_style = SpanStyle {
-        fg: Some(Color::Rgb {
-            r: 126,
-            g: 178,
-            b: 148,
-        }),
-        bold: true,
-        ..Default::default()
-    };
-    let key_style = SpanStyle {
-        fg: Some(Color::Rgb {
-            r: 210,
-            g: 168,
-            b: 120,
-        }),
-        bold: true,
-        ..Default::default()
-    };
-    let desc_style = SpanStyle::default();
+use crate::style::{StyledLine, StyledSpan};
+use crate::theme::Theme;
+use unicode_width::UnicodeWidthStr;
 
-    let mut lines = Vec::new();
+/// Width of the key column (display cells), so descriptions line up.
+const KEY_COLUMN: usize = 30;
+
+/// `(keys, description)`; an empty description marks a section title, an
+/// empty key a blank line.
+const ENTRIES: &[(&str, &str)] = &[
+    ("Navigation", ""),
+    ("j / Down / Enter / C-e / C-n", "Scroll down one line"),
+    ("k / Up / C-y / C-p", "Scroll up one line"),
+    ("d / C-d", "Half page down"),
+    ("u / C-u", "Half page up"),
+    ("f / Space / PgDn / C-f", "Page down"),
+    ("b / PgUp / C-b", "Page up"),
+    ("g / Home", "Go to top (Ng: go to line N)"),
+    ("G / End", "Go to bottom (NG: go to line N)"),
+    ("] / [", "Next / previous heading"),
+    ("N<key>", "Repeat N times, e.g. 5j, 3n"),
+    ("", ""),
+    ("Search", ""),
+    ("/", "Search (literal, smart-case)"),
+    ("n / N", "Next / previous match"),
+    ("Esc", "Clear search highlight"),
+    ("In prompt: Enter", "Search (empty: repeat last)"),
+    ("In prompt: Esc / C-c", "Cancel"),
+    ("In prompt: C-u / C-w", "Clear line / delete word"),
+    ("", ""),
+    ("Other", ""),
+    ("h / H / ?", "Toggle this help"),
+    ("C-l", "Redraw the screen"),
+    ("C-z", "Suspend (resume with fg)"),
+    ("q / C-c", "Quit"),
+];
+
+pub fn help_lines(theme: &Theme) -> Vec<StyledLine> {
+    let title_style = theme.help_title;
+    let key_style = theme.help_key;
+    let desc_style = theme.help_text;
+
+    let mut lines = Vec::with_capacity(ENTRIES.len() + 4);
 
     lines.push(StyledLine::new(vec![StyledSpan::new(
         "  mdless-rs — Help",
@@ -30,80 +50,86 @@ pub fn help_lines() -> Vec<StyledLine> {
     )]));
     lines.push(StyledLine::empty());
 
-    let entries = [
-        ("  Navigation", ""),
-        ("    j / Down / Enter", "  Scroll down one line"),
-        ("    k / Up", "  Scroll up one line"),
-        ("    d / Ctrl+D", "  Half page down"),
-        ("    u / Ctrl+U", "  Half page up"),
-        ("    f / Space / PgDn", "  Page down"),
-        ("    b / PgUp", "  Page up"),
-        ("    g / Home", "  Go to top"),
-        ("    G / End", "  Go to bottom"),
-        ("", ""),
-        ("  Search", ""),
-        ("    /", "  Start search"),
-        ("    n", "  Next match"),
-        ("    N", "  Previous match"),
-        ("    Esc", "  Cancel search"),
-        ("", ""),
-        ("  Other", ""),
-        ("    h", "  Toggle this help"),
-        ("    q", "  Quit"),
-    ];
-
-    for (key, desc) in entries {
+    for &(key, desc) in ENTRIES {
         if key.is_empty() {
             lines.push(StyledLine::empty());
         } else if desc.is_empty() {
-            lines.push(StyledLine::new(vec![StyledSpan::new(key, title_style)]));
+            lines.push(StyledLine::new(vec![StyledSpan::new(
+                format!("  {key}"),
+                title_style,
+            )]));
         } else {
+            let pad = KEY_COLUMN.saturating_sub(key.width()).max(2);
             lines.push(StyledLine::new(vec![
-                StyledSpan::new(key, key_style),
-                StyledSpan::new(desc, desc_style),
+                StyledSpan::new(format!("    {key}"), key_style),
+                StyledSpan::new(format!("{}{desc}", " ".repeat(pad)), desc_style),
             ]));
         }
     }
 
     lines.push(StyledLine::empty());
     lines.push(StyledLine::new(vec![StyledSpan::new(
-        "  Press h or q to close",
-        SpanStyle {
-            dim: true,
-            ..Default::default()
-        },
+        "  Press Esc, q, h or ? to close",
+        theme.muted,
     )]));
 
     lines
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
+    fn all_text() -> String {
+        help_lines(&Theme::dark())
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn test_help_non_empty() {
-        let lines = help_lines();
-        assert!(!lines.is_empty());
+        assert!(!help_lines(&Theme::dark()).is_empty());
     }
 
     #[test]
     fn test_help_contains_sections() {
-        let lines = help_lines();
-        let text: String = lines
-            .iter()
-            .map(|l| l.plain_text())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = all_text();
         assert!(text.contains("Navigation"));
         assert!(text.contains("Search"));
-        assert!(text.contains("Quit") || text.contains("quit"));
+        assert!(text.contains("Quit"));
+    }
+
+    #[test]
+    fn test_help_lists_new_keys() {
+        let text = all_text();
+        for k in [
+            "C-f", "C-b", "C-e", "C-y", "] / [", "C-l", "C-z", "Esc", "?",
+        ] {
+            assert!(text.contains(k), "missing {k}");
+        }
+    }
+
+    #[test]
+    fn test_help_descriptions_aligned() {
+        // Every key/description line starts its description at the same column.
+        let cols: Vec<usize> = help_lines(&Theme::dark())
+            .iter()
+            .filter(|l| l.spans.len() == 2)
+            .map(|l| {
+                l.spans[0].display_width() + l.spans[1].text.len()
+                    - l.spans[1].text.trim_start().len()
+            })
+            .collect();
+        assert!(!cols.is_empty());
+        assert!(cols.iter().all(|&c| c == cols[0]));
     }
 
     #[test]
     fn test_help_title() {
-        let lines = help_lines();
-        let first = lines[0].plain_text();
-        assert!(first.contains("mdless-rs"));
+        let lines = help_lines(&Theme::dark());
+        assert!(lines[0].plain_text().contains("mdless-rs"));
     }
 }

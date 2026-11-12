@@ -1,6 +1,26 @@
 # mdless-rs
 
-A terminal markdown pager with syntax highlighting, written in Rust.
+A terminal markdown pager with syntax highlighting, written in Rust — and it
+**draws your Mermaid diagrams as text, right in the terminal**.
+
+````markdown
+```mermaid
+graph LR
+    A[Write] --> B[Render] --> C[Read]
+```
+````
+
+renders as
+
+```text
+┌───────┐    ┌────────┐    ┌──────┐
+│ Write │───▶│ Render │───▶│ Read │
+└───────┘    └────────┘    └──────┘
+```
+
+No browser, no image protocol, no external process: diagrams are rendered in
+pure Rust (via [figurehead](https://crates.io/crates/figurehead)) as Unicode
+box-drawing text that works in any terminal, over SSH, and in `tmux`.
 
 ## AI Disclosure
 
@@ -8,97 +28,269 @@ A terminal markdown pager with syntax highlighting, written in Rust.
 
 ## Features
 
-- Syntax-highlighted code blocks (via syntect)
-- Search with match highlighting
+- **Diagrams as text** (with the `ascii` feature, see below): Mermaid
+  flowcharts, sequence, class, state and git-graph diagrams, plus "arrow-flow"
+  step lists
+- **Calm, adaptive themes**: colour is used for meaning (one accent, code,
+  alerts, search), everything else is typography. The default `auto` theme
+  asks the terminal for its colours and fits dark and light backgrounds
+  (see [Themes](#themes))
+- Code blocks drawn as panels with a language label, syntax-highlighted via
+  syntect with colours muted toward the text colour
+- Search with match highlighting (literal, smart-case), heading navigation with `[` / `]`
 - Word wrap with proper Unicode support
 - Tables with box-drawing borders
-- Blockquote rendering with gutters
+- Blockquotes and GitHub alerts (`> [!NOTE]`, …) with a thin gutter
 - Footnote support
-- Task list checkboxes
-- Link URLs displayed inline
-- `NO_COLOR` environment variable support
-- Diagram rendering (ASCII art and inline images, via optional features)
+- Task list checkboxes (☐ / ☑)
+- Clickable links (OSC 8) in terminals that support them; elsewhere the URL
+  is shown after the link text
+- Truecolor, 256- and 16-colour terminals; `NO_COLOR` support
 
-## Feature Flags
+## Diagrams
 
-mdless-rs supports two optional feature flags for extended rendering capabilities:
+Diagram rendering is behind the optional **`ascii`** Cargo feature. It adds no
+system dependencies. Without it, diagram blocks are shown as ordinary code
+blocks.
 
-- **`ascii`** — Enables rendering of diagrams (e.g. Mermaid) as ASCII art using a text-based backend. Works in any terminal. No additional system dependencies required.
-- **`graphics`** — Enables inline image rendering for both diagrams and Markdown image references (`![alt](path)`). Requires a terminal that supports the Kitty graphics protocol or iTerm2 inline image protocol. Supported image formats: PNG, JPEG, GIF (first frame only), BMP, WebP. Only local file paths are supported; network URLs are not fetched.
+```sh
+cargo install --git https://github.com/axtesys-GmbH/mdless-rs --features ascii   # with diagram rendering (recommended)
+cargo install --git https://github.com/axtesys-GmbH/mdless-rs                    # minimal, no diagram rendering
+```
 
-The two features are independent and can be combined. When both are enabled, `graphics` takes precedence for terminals that support it and `ascii` is used as a fallback.
+Run `mdless-rs --info` to check whether your binary was built with `ascii`.
 
-## Terminal Compatibility
+### Mermaid
 
-| Terminal | Protocol | Image Support |
-|----------|----------|---------------|
-| Kitty | Kitty graphics | Full inline images |
-| iTerm2 | iTerm2 inline | Full inline images |
-| WezTerm | Kitty/iTerm2 | Full inline images |
-| Any terminal | Text | Diagrams as ASCII art |
+Fenced code blocks tagged `mermaid` are rendered as diagrams. Supported types:
+
+| Diagram | Header |
+|---------|--------|
+| Flowchart | `graph TD` / `graph LR` / `flowchart ...` |
+| Sequence diagram | `sequenceDiagram` |
+| Class diagram | `classDiagram` (including `Class : member` shorthand) |
+| State diagram | `stateDiagram` / `stateDiagram-v2` |
+| Git graph | `gitGraph` |
+
+Diagrams are coloured like a technical drawing: box outlines and connector
+lines are quiet greys, node text is in the normal text colour (participant and
+class names bold), only arrowheads use the accent colour, edge and message
+labels are muted italic, and sequence notes use a warm tone. Every theme
+defines these roles (see [Themes](#themes)).
+
+Other diagram types (e.g. `pie`, `gantt`) and anything that fails to parse
+fall back to a normal code block, so nothing is lost.
+
+### Mermaid support: supported syntax and known limitations
+
+Diagrams are drawn by the [`figurehead`](https://crates.io/crates/figurehead)
+crate. mdless-rs rewrites the source into the subset figurehead handles and
+checks the result. **When a diagram can't be drawn faithfully, the raw
+source is shown as a code block** rather than a broken or incomplete diagram.
+
+Supported beyond plain figurehead:
+
+- **All types:** a YAML front-matter block, `%%` comments and
+  `%%{init}%%` directives are ignored. A bare `flowchart` header is accepted.
+- **Flowcharts:**
+  - Edge labels in all forms: `-->|text|`, `-- text -->`, `-. text .->`,
+    `== text ==>` and `A--text-->B`.
+  - Chains (`A --> B --> C`), `&` groups (`A & B --> C`) and any connector
+    length.
+  - `"quoted"` labels, `<br>` and simple HTML tags (`<b>`, `<i>`, …).
+  - `subgraph … end` is flattened (nodes are kept, the grouping box is not
+    drawn).
+  - `style`/`classDef`/`class`/`linkStyle`/`click`/`direction` lines are
+    ignored.
+- **Sequence diagrams:**
+  - All arrow forms (`->>`, `-->>`, `->`, `-->`, `-)`, `--)`, `-x`, `--x`).
+    The cross head is drawn as a normal arrow.
+  - Hyphenated participant names and `participant`/`actor … as` aliases.
+  - Activation markers (`->>+B`) are accepted.
+  - Self-messages (`A->>A`) are drawn as a loop on the lifeline.
+  - Notes: `Note over A`, `Note over A,B`, `Note left of A` and
+    `Note right of A`, with `<br>` line breaks.
+- **Class diagrams:** the `Class : member` shorthand.
+
+Falls back to the raw source:
+
+- the diagram is wider than the space available (after any quote or list
+  indent);
+- the source is larger than 64 KiB or 2000 lines;
+- figurehead fails or panics. The panic is contained silently and the
+  terminal is not affected;
+- a flowchart statement can't be read, or a node is missing from the output
+  (for example `A <--> B`, or ids figurehead rejects such as `API-GW` in
+  flowcharts);
+- a sequence diagram loses a participant or a message.
+
+Known limitations:
+
+- Labels containing CJK or emoji make figurehead's flowchart, class and
+  participant boxes a little too wide or misaligned. Notes, self-messages and
+  arrow-flow boxes are drawn by mdless-rs and stay aligned.
+- figurehead may shorten edge labels in `LR` flowcharts, overlap labels on
+  edges that converge on one node, and route back-edges awkwardly.
+- Sequence `loop`/`alt`/`opt`/`par`/`rect` blocks, `activate` and
+  `autonumber` are ignored (their messages are still drawn).
+- Class and state diagrams and git graphs are not checked for content that
+  figurehead silently drops.
+- Labels with nested brackets inside quotes (`A["f(x)"]`) are not supported.
+- Rendering is synchronous and repeats on every resize.
+
+### Arrow-flow
+
+An **untagged** fenced code block that looks like a step list is drawn as a
+vertical chain of boxes. It needs a title line followed by at least three
+lines that start with an arrow (`→`, `->`, `=>`, `==>` or `-->`), and the
+arrow lines must not contain `{`, `}` or `;` (so ordinary code is left alone):
+
+````markdown
+```
+Login flow
+    → getIdToken()
+    → Bearer token in headers
+    → API call
+```
+````
+
+```text
+┌─────────────────────────┐
+│ Login flow              │
+└────────────┬────────────┘
+             │
+             ▼
+┌─────────────────────────┐
+│ getIdToken()            │
+└────────────┬────────────┘
+             ...
+```
+
+See [`samples/mermaid.md`](samples/mermaid.md) for more examples.
 
 ## Installation
 
-Build from source with full features (recommended):
+mdless-rs is not published on crates.io. Install it from the repository
+with diagram support (recommended):
 
-```bash
-# Full features (recommended)
-cargo install mdless-rs --features ascii,graphics
-
-# Lightweight (text-only diagrams)
-cargo install mdless-rs --features ascii
-
-# Minimal (no diagram support)
-cargo install mdless-rs
+```sh
+cargo install --git https://github.com/axtesys-GmbH/mdless-rs --tag v2.0.0 --features ascii
 ```
 
 Or build locally:
 
 ```sh
-cargo build --release
+make build          # release build with --features ascii, copied to dist/mdless-rs
+# or
+cargo build --release --features ascii
 cp target/release/mdless-rs /usr/local/bin/
 ```
 
-Or using Docker (outputs to `dist/mdless-rs`):
-
-```sh
-make build
-```
+Requires Rust 1.88 or newer.
 
 ## Usage
 
 ```sh
 mdless-rs <file.md>
 cat file.md | mdless-rs
+mdless-rs --theme light notes.md
+mdless-rs --list-themes # list the themes (with a sample in each theme's colours)
+mdless-rs --info        # show detected terminal info, theme and compiled features, then exit
 ```
+
+When stdout is not a terminal (e.g. `mdless-rs file.md | head`), the document
+is rendered once and printed without the pager.
+
+## Themes
+
+| Theme | Description |
+|-------|-------------|
+| `auto` (default) | Asks the terminal for its background and foreground (OSC 11/10, about 100 ms timeout, only when stdin and stdout are terminals) and derives the palette from them. If the terminal does not answer: `COLORFGBG`, then dark. On a 16-colour terminal: `ansi`. |
+| `dark` | Calm palette for dark backgrounds |
+| `light` | Calm palette for light backgrounds |
+| `ansi` | Only the 16 ANSI colours, so it follows your terminal's own colour scheme |
+| `mono` | No colours: bold, italic, dim, underline, reverse. Used when `NO_COLOR` is set |
+| `classic` | The colourful palette of mdless-rs 1.x |
+
+Choose with `--theme <name>` or `MDLESS_THEME=<name>` (the flag wins).
+`mdless-rs --list-themes` shows a sample of each.
+
+The `dark` and `light` palettes (and `auto`) share one design: headings H1/H2
+in a blue accent, H3 bold, H4–H6 progressively quieter; body text in the
+terminal's own colour; bullets, rules, quote bars and table borders in a faint
+grey; inline code and code panels on a slightly tinted background. Every
+coloured role has at least 4.5:1 contrast against the background.
+
+Diagrams use their own calm roles in every theme: quiet borders and lines,
+node text in the text colour, the accent only on arrowheads, muted labels and
+warm notes. `ansi` uses grey, blue and yellow from the terminal's palette,
+`mono` uses bold, italic and dim, and `classic` keeps the cyan diagrams of
+1.x.
+
+Terminal features are detected conservatively from the environment:
+
+- **Colour depth**: truecolor if `COLORTERM` is `truecolor`/`24bit` or the
+  terminal is a known modern one, 256 colours if `TERM` contains `256color`
+  (colours are mapped to the nearest xterm-256 entry), else 16 (`ansi` theme).
+- **Hyperlinks (OSC 8) and dotted, coloured link underlines**: only in
+  kitty, Ghostty, WezTerm, iTerm2, foot, Alacritty, VTE ≥ 0.50 (GNOME
+  Terminal, …) and Windows Terminal, and never inside tmux or screen (they
+  drop these sequences by default).
+- Every frame is drawn inside synchronized output (`CSI ? 2026`), which
+  avoids tearing and is ignored by terminals that don't know it.
+
+`mdless-rs --info` shows what was detected.
 
 ## Key Bindings
 
+<!-- KEYS-TABLE -->
+Most motion keys accept a count prefix, like `less`/vi: `5j`, `3n`, `2]`, and `50g` jumps to line 50.
+
 | Key | Action |
 |-----|--------|
-| j / Down / Enter | Scroll down one line |
-| k / Up | Scroll up one line |
+| j / Down / Enter / Ctrl+E / Ctrl+N | Scroll down one line |
+| k / Up / Ctrl+Y / Ctrl+P | Scroll up one line |
 | d / Ctrl+D | Half page down |
 | u / Ctrl+U | Half page up |
-| f / Space / PgDn | Page down |
-| b / PgUp | Page up |
-| g / Home | Go to top |
-| G / End | Go to bottom |
-| / | Start search |
-| n | Next match |
-| N | Previous match |
-| Esc | Cancel search |
-| h | Toggle help |
-| q | Quit |
+| f / Space / PgDn / Ctrl+F | Page down |
+| b / PgUp / Ctrl+B | Page up |
+| g / Home | Go to top (`Ng`: go to line N) |
+| G / End | Go to bottom (`NG`: go to line N) |
+| ] / [ | Next / previous heading |
+| / | Start search (empty Enter repeats the last search) |
+| n / N | Next / previous match, starting from the visible screen |
+| Esc | Clear search highlighting / close help |
+| h / ? / H | Toggle help (j/k scroll it; Esc or q closes it) |
+| Ctrl+L | Redraw the screen |
+| Ctrl+Z | Suspend (resume with `fg`) |
+| q / Ctrl+C | Quit |
+
+In the search prompt: Ctrl+U clears the query, Ctrl+W deletes a word, and Backspace on an empty prompt or Esc/Ctrl+C cancels.
+Search is **literal** (not a regex) and **smart-case**: it ignores case unless the query contains an uppercase letter.
 
 ## Environment Variables
 
-- `NO_COLOR` - When set, disables all color output.
-- `COLUMNS` - Used as terminal width when output is piped.
+- `MDLESS_THEME` - Theme to use when `--theme` is not given (`auto`, `dark`, `light`, `ansi`, `mono`, `classic`). An unknown value prints a warning and `auto` is used.
+- `NO_COLOR` - When set to a non-empty value, disables colors (the `mono` theme). The status bar and search matches then use reverse video.
+- `COLORFGBG` - Used by `auto` as a light/dark hint when the terminal does not report its colours.
+- `COLUMNS` - Overrides the output width when output is piped (clamped to 20–1000). Piped output is plain text without escape codes.
+
+## Development
+
+```sh
+make ci        # the quality gate: fmt check, clippy --all-targets and tests for both feature sets
+make test      # cargo test, with and without --features ascii
+make lint      # clippy --all-targets -D warnings, with and without --features ascii
+make release   # make ci, then make build
+```
+
+`make build` alone is a fast release build and runs no checks; `make ci` (also
+run by GitHub Actions) is the gate. All cargo commands in the Makefile run
+under `nice -n 10`; use `make NICE= <target>` to run at normal priority.
 
 ## Security
 
-See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for a full security audit report.
+The current security, robustness and performance review is [docs/review/05-security-robustness-performance.md](docs/review/05-security-robustness-performance.md). The original v0.1 audit is kept in [docs/security/](docs/security/2026-03-14-security-audit-v0.1.md).
 
 ## License
 
