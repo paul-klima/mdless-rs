@@ -5,14 +5,14 @@ use crate::theme::Theme;
 use unicode_width::UnicodeWidthStr;
 
 /// Width of the key column (display cells), so descriptions line up.
-const KEY_COLUMN: usize = 26;
+const KEY_COLUMN: usize = 30;
 
 /// `(keys, description)`; an empty description marks a section title, an
 /// empty key a blank line.
 const ENTRIES: &[(&str, &str)] = &[
     ("Navigation", ""),
-    ("j / Down / Enter / C-e", "Scroll down one line"),
-    ("k / Up / C-y", "Scroll up one line"),
+    ("j / Down / Enter / C-e / C-n", "Scroll down one line"),
+    ("k / Up / C-y / C-p", "Scroll up one line"),
     ("d / C-d", "Half page down"),
     ("u / C-u", "Half page up"),
     ("f / Space / PgDn / C-f", "Page down"),
