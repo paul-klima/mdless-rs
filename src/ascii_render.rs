@@ -1,7 +1,7 @@
 //! ASCII art renderer — wraps figurehead for mermaid and custom box-drawing for arrow-flow.
 
 use crate::renderer::DiagramRenderer;
-use crate::style::DocumentLine;
+use crate::style::StyledLine;
 use crate::theme::DiagramStyles;
 
 /// Renderer that produces Unicode art text output via figurehead.
@@ -13,9 +13,9 @@ impl DiagramRenderer for AsciiRenderer {
         source: &str,
         width: usize,
         styles: &DiagramStyles,
-    ) -> Option<Vec<DocumentLine>> {
+    ) -> Option<Vec<StyledLine>> {
         let lines = crate::mermaid::render_mermaid(source, width, styles)?;
-        Some(lines.into_iter().map(DocumentLine::Text).collect())
+        Some(lines)
     }
 
     fn render_arrow_flow(
@@ -23,9 +23,9 @@ impl DiagramRenderer for AsciiRenderer {
         source: &str,
         width: usize,
         styles: &DiagramStyles,
-    ) -> Option<Vec<DocumentLine>> {
+    ) -> Option<Vec<StyledLine>> {
         let lines = crate::mermaid::render_arrow_flow(source, width, styles)?;
-        Some(lines.into_iter().map(DocumentLine::Text).collect())
+        Some(lines)
     }
 }
 
@@ -54,10 +54,7 @@ mod tests {
                 &crate::mermaid::test_styles(),
             )
             .expect("sequence diagram should render");
-        let text: Vec<String> = lines
-            .iter()
-            .map(|DocumentLine::Text(l)| l.plain_text())
-            .collect();
+        let text: Vec<String> = lines.iter().map(StyledLine::plain_text).collect();
         assert!(text.iter().any(|l| l.contains("hello")), "{text:?}");
     }
 }

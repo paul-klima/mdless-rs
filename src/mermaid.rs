@@ -1590,9 +1590,9 @@ mod tests {
         if let Some(lines) = result {
             for line in &lines {
                 assert!(
-                    line.display_width <= width,
+                    line.width() <= width,
                     "line display_width {} exceeds max {}",
-                    line.display_width,
+                    line.width(),
                     width
                 );
             }
@@ -1775,10 +1775,10 @@ mod tests {
         {
             for line in &lines {
                 assert!(
-                    line.display_width <= width,
+                    line.width() <= width,
                     "line '{}' display_width {} exceeds {}",
                     line.plain_text(),
-                    line.display_width,
+                    line.width(),
                     width
                 );
             }
@@ -2745,7 +2745,6 @@ mod class_tests {
 #[cfg(test)]
 mod width_tests {
     use super::*;
-    use crate::style::DocumentLine;
 
     const WIDE: &str =
         "flowchart LR\n    A[Alpha] --> B[Bravo] --> C[Charlie] --> D[Delta] --> E[Echo]";
@@ -2770,7 +2769,7 @@ mod width_tests {
             ] {
                 if let Some(lines) = render_mermaid(src, width, &test_styles()) {
                     for l in &lines[1..] {
-                        assert!(l.display_width <= width, "{width}: {}", l.plain_text());
+                        assert!(l.width() <= width, "{width}: {}", l.plain_text());
                     }
                 }
             }
@@ -2783,7 +2782,7 @@ mod width_tests {
         let lines = render_arrow_flow(src, 20, &test_styles()).expect("should wrap, not give up");
         let mut words = String::new();
         for l in &lines {
-            assert!(l.display_width <= 20, "{}", l.plain_text());
+            assert!(l.width() <= 20, "{}", l.plain_text());
             words.push_str(&l.plain_text());
             words.push(' ');
         }
@@ -2801,7 +2800,7 @@ mod width_tests {
         let box_rows: Vec<usize> = lines[1..]
             .iter()
             .filter(|l| l.plain_text().starts_with(['┌', '│', '└']))
-            .map(|l| l.display_width)
+            .map(StyledLine::width)
             .collect();
         assert!(box_rows.windows(2).all(|w| w[0] == w[1]), "{box_rows:?}");
     }
@@ -2814,7 +2813,7 @@ mod width_tests {
             let widths: Vec<usize> = lines[1..]
                 .iter()
                 .filter(|l| l.plain_text().starts_with(['┌', '│', '└']))
-                .map(|l| l.display_width)
+                .map(StyledLine::width)
                 .collect();
             assert!(
                 widths.windows(2).all(|w| w[0] == w[1]),
@@ -2829,11 +2828,8 @@ mod width_tests {
         assert!(render_arrow_flow("T\n-> a\n-> b\n-> c", 4, &test_styles()).is_none());
     }
 
-    fn doc_text(lines: &[DocumentLine]) -> Vec<String> {
-        lines
-            .iter()
-            .map(|DocumentLine::Text(l)| l.plain_text())
-            .collect()
+    fn doc_text(lines: &[StyledLine]) -> Vec<String> {
+        lines.iter().map(StyledLine::plain_text).collect()
     }
 
     #[test]
