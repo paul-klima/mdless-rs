@@ -1,5 +1,5 @@
 use crate::renderer::DiagramRenderer;
-use crate::style::{DocumentLine, SpanStyle, StyledLine, StyledSpan, hyperlink_target};
+use crate::style::{SpanStyle, StyledLine, StyledSpan, hyperlink_target};
 use crate::table::{Alignment, TableState};
 #[cfg(test)]
 use crate::theme;
@@ -54,7 +54,7 @@ pub struct RenderOptions<'t> {
 ///
 /// Uses the process-wide theme and no hyperlinks (tests).
 #[cfg(test)]
-pub fn render(markdown: &str, width: usize, renderer: &dyn DiagramRenderer) -> Vec<DocumentLine> {
+pub fn render(markdown: &str, width: usize, renderer: &dyn DiagramRenderer) -> Vec<StyledLine> {
     let options = RenderOptions {
         theme: theme::current(),
         hyperlinks: false,
@@ -68,7 +68,7 @@ pub fn render_with(
     width: usize,
     renderer: &dyn DiagramRenderer,
     options: RenderOptions<'_>,
-) -> Vec<DocumentLine> {
+) -> Vec<StyledLine> {
     let mut r = Renderer::new(width, renderer, options);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -82,7 +82,7 @@ pub fn render_with(
         r.process_event(event);
     }
 
-    r.finish().into_iter().map(DocumentLine::Text).collect()
+    r.finish()
 }
 
 /// A block container that may contribute to the line prefix.
@@ -897,8 +897,7 @@ impl<'a> Renderer<'a> {
         };
 
         if let Some(doc_lines) = diagram_lines {
-            for dl in doc_lines {
-                let DocumentLine::Text(line) = dl;
+            for line in doc_lines {
                 self.emit_line(line.spans);
             }
         } else if let Some(bg) = self.theme.code_bg {
@@ -1446,26 +1445,20 @@ mod tests {
     use crate::theme::DiagramStyles;
     use std::time::{Duration, Instant};
 
-    /// Helper: extract plain text from `Vec<DocumentLine>`.
-    fn doc_plain_text(doc_lines: &[DocumentLine]) -> String {
+    /// Helper: extract plain text from `Vec<StyledLine>`.
+    fn doc_plain_text(doc_lines: &[StyledLine]) -> String {
         plain_lines(doc_lines).join("\n")
     }
 
-    fn plain_lines(doc_lines: &[DocumentLine]) -> Vec<String> {
-        doc_lines
-            .iter()
-            .map(|dl| {
-                let DocumentLine::Text(line) = dl;
-                line.plain_text()
-            })
-            .collect()
+    fn plain_lines(doc_lines: &[StyledLine]) -> Vec<String> {
+        doc_lines.iter().map(StyledLine::plain_text).collect()
     }
 
     fn render_plain(md: &str, width: usize) -> Vec<String> {
         plain_lines(&render(md, width, &NoopRenderer))
     }
 
-    fn render_theme(md: &str, width: usize, theme: &Theme, hyperlinks: bool) -> Vec<DocumentLine> {
+    fn render_theme(md: &str, width: usize, theme: &Theme, hyperlinks: bool) -> Vec<StyledLine> {
         render_with(
             md,
             width,
@@ -1480,11 +1473,8 @@ mod tests {
     }
 
     /// Helper: check if any text line satisfies a predicate.
-    fn any_text_line(doc_lines: &[DocumentLine], f: impl Fn(&StyledLine) -> bool) -> bool {
-        doc_lines.iter().any(|dl| {
-            let DocumentLine::Text(line) = dl;
-            f(line)
-        })
+    fn any_text_line(doc_lines: &[StyledLine], f: impl Fn(&StyledLine) -> bool) -> bool {
+        doc_lines.iter().any(f)
     }
 
     fn line_with<'a>(lines: &'a [String], needle: &str) -> &'a str {
@@ -1717,17 +1707,15 @@ mod tests {
             _source: &str,
             _width: usize,
             _styles: &DiagramStyles,
-        ) -> Option<Vec<DocumentLine>> {
-            Some(vec![DocumentLine::Text(StyledLine::new(vec![
-                StyledSpan::plain("DIAGRAM"),
-            ]))])
+        ) -> Option<Vec<StyledLine>> {
+            Some(vec![StyledLine::new(vec![StyledSpan::plain("DIAGRAM")])])
         }
         fn render_arrow_flow(
             &self,
             _source: &str,
             _width: usize,
             _styles: &DiagramStyles,
-        ) -> Option<Vec<DocumentLine>> {
+        ) -> Option<Vec<StyledLine>> {
             None
         }
     }
@@ -1746,7 +1734,7 @@ mod tests {
         for info in ["rust", "rust ignore", "Rust,ignore"] {
             let md = format!("```{info}\nfn main() {{}}\n```");
             let lines = render(&md, 80, &NoopRenderer);
-            let DocumentLine::Text(line) = &lines[0];
+            let line = &lines[0];
             // gutter + several differently coloured tokens
             assert!(line.spans.len() > 3, "{info}: not highlighted");
         }
@@ -1937,7 +1925,7 @@ mod tests {
     fn test_prefix_is_capped() {
         let md = format!("{} deep", ">".repeat(50));
         let lines = render(&md, 80, &NoopRenderer);
-        let DocumentLine::Text(line) = &lines[0];
+        let line = &lines[0];
         assert!(
             line.spans.len() <= 3,
             "prefix not merged: {}",
@@ -1998,7 +1986,7 @@ mod tests {
     #[test]
     fn test_kbd_is_styled() {
         let lines = render("press <kbd>Esc</kbd> now", 80, &NoopRenderer);
-        let DocumentLine::Text(line) = &lines[0];
+        let line = &lines[0];
         let esc = line.spans.iter().find(|s| s.text.contains("Esc"));
         assert!(esc.is_some_and(|s| s.style.bold), "{line:?}");
         let now = line.spans.iter().find(|s| s.text.contains("now"));
@@ -2108,22 +2096,13 @@ mod tests {
 
     // ----- themes ---------------------------------------------------------------------
 
-    fn text_lines(doc: &[DocumentLine]) -> Vec<&StyledLine> {
-        doc.iter()
-            .map(|dl| {
-                let DocumentLine::Text(l) = dl;
-                l
-            })
-            .collect()
-    }
-
     #[test]
     fn test_code_panel_fills_width_with_label() {
         let theme = Theme::dark();
         let bg = theme.code_bg.unwrap();
         let md = "```rust\nfn main() {}\n\nlet x = 1;\n```\n";
         let doc = render_theme(md, 40, &theme, false);
-        let lines = text_lines(&doc);
+        let lines = &doc;
         let panel: Vec<_> = lines.iter().take(3).collect();
         for l in &panel {
             assert_eq!(l.plain_text().width(), 40, "{:?}", l.plain_text());
@@ -2140,7 +2119,7 @@ mod tests {
         let theme = Theme::dark();
         let md = format!("```python\n{}\n```\n", "x".repeat(50));
         let doc = render_theme(&md, 30, &theme, false);
-        let lines: Vec<String> = text_lines(&doc).iter().map(|l| l.plain_text()).collect();
+        let lines: Vec<String> = doc.iter().map(StyledLine::plain_text).collect();
         assert!(lines[0].starts_with(" xxx"), "{lines:?}");
         assert!(lines[1].starts_with("↪xxx"), "{lines:?}");
         for l in lines.iter().take(2) {
@@ -2168,7 +2147,7 @@ mod tests {
             text.contains("local (notes.md)"),
             "relative links keep the URL: {text}"
         );
-        let line = text_lines(&on)[0];
+        let line = &on[0];
         let linked: String = line
             .spans
             .iter()
@@ -2179,13 +2158,13 @@ mod tests {
 
         let off = render_theme(md, 80, &theme, false);
         assert!(plain_lines(&off)[0].contains("the docs (https://example.com/docs)"));
-        assert!(text_lines(&off)[0].spans.iter().all(|s| s.link.is_none()));
+        assert!(off[0].spans.iter().all(|s| s.link.is_none()));
     }
 
     #[test]
     fn test_email_autolink_gets_mailto() {
         let doc = render_theme("<a@b.org>", 80, &Theme::dark(), true);
-        let line = text_lines(&doc)[0];
+        let line = &doc[0];
         assert!(
             line.spans
                 .iter()
@@ -2197,7 +2176,7 @@ mod tests {
     fn test_done_task_is_muted() {
         let theme = Theme::dark();
         let doc = render_theme("- [x] done\n- [ ] open", 80, &theme, false);
-        let lines = text_lines(&doc);
+        let lines = &doc;
         let style_of = |l: &StyledLine, word: &str| {
             l.spans
                 .iter()
@@ -2205,9 +2184,9 @@ mod tests {
                 .unwrap()
                 .style
         };
-        assert_eq!(style_of(lines[0], "done").fg, theme.task_done.fg);
-        assert_eq!(style_of(lines[0], "☑").fg, theme.task_done_marker.fg);
-        assert_eq!(style_of(lines[1], "open").fg, None);
+        assert_eq!(style_of(&lines[0], "done").fg, theme.task_done.fg);
+        assert_eq!(style_of(&lines[0], "☑").fg, theme.task_done_marker.fg);
+        assert_eq!(style_of(&lines[1], "open").fg, None);
     }
 
     #[test]
@@ -2219,7 +2198,7 @@ mod tests {
             &theme,
             false,
         );
-        let lines = text_lines(&doc);
+        let lines = &doc;
         let find = |word: &str| {
             lines
                 .iter()
@@ -2243,22 +2222,23 @@ mod tests {
             _source: &str,
             _width: usize,
             styles: &DiagramStyles,
-        ) -> Option<Vec<DocumentLine>> {
-            Some(vec![DocumentLine::Text(StyledLine::new(vec![
+        ) -> Option<Vec<StyledLine>> {
+            Some(vec![StyledLine::new(vec![
                 StyledSpan::new("──", styles.line),
                 StyledSpan::new("A", styles.node),
                 StyledSpan::new("x", SpanStyle::fg(Color::Red)),
-            ]))])
+            ])])
         }
         fn render_arrow_flow(
             &self,
             _source: &str,
             _width: usize,
             styles: &DiagramStyles,
-        ) -> Option<Vec<DocumentLine>> {
-            Some(vec![DocumentLine::Text(StyledLine::new(vec![
-                StyledSpan::new("flow", styles.caption),
-            ]))])
+        ) -> Option<Vec<StyledLine>> {
+            Some(vec![StyledLine::new(vec![StyledSpan::new(
+                "flow",
+                styles.caption,
+            )])])
         }
     }
 
@@ -2270,7 +2250,7 @@ mod tests {
             hyperlinks: false,
         };
         let doc = render_with("```mermaid\nx\n```", 40, &StyleEcho, options);
-        let spans = &text_lines(&doc)[0].spans;
+        let spans = &doc[0].spans;
         assert_eq!(spans[0].style, theme.diagram.line);
         assert_eq!(spans[1].style, theme.diagram.node);
         assert_eq!(
@@ -2279,7 +2259,7 @@ mod tests {
             "spans are not remapped"
         );
         let doc = render_with("```\nx\n```", 40, &StyleEcho, options);
-        assert_eq!(text_lines(&doc)[0].spans[0].style, theme.diagram.caption);
+        assert_eq!(doc[0].spans[0].style, theme.diagram.caption);
     }
 
     // ----- diagrams -----------------------------------------------------------------

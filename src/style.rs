@@ -11,9 +11,6 @@ pub enum UnderlineStyle {
     #[default]
     Plain,
     Dotted,
-    /// Supported by the writer; no role uses it yet.
-    #[allow(dead_code)]
-    Curly,
 }
 
 /// How styles are written: the colour depth and whether styled underlines
@@ -129,7 +126,6 @@ impl SpanStyle {
         if self.underline {
             let attr = match (out.styled_underline, self.underline_style) {
                 (true, UnderlineStyle::Dotted) => Attribute::Underdotted,
-                (true, UnderlineStyle::Curly) => Attribute::Undercurled,
                 _ => Attribute::Underlined,
             };
             s.attributes.set(attr);
@@ -205,6 +201,7 @@ impl StyledSpan {
         Self::new(text, SpanStyle::default())
     }
 
+    #[cfg(test)]
     pub fn display_width(&self) -> usize {
         use unicode_width::UnicodeWidthStr;
         UnicodeWidthStr::width(self.text.as_str())
@@ -242,26 +239,21 @@ pub fn hyperlink_target(url: &str) -> Option<Arc<str>> {
 #[derive(Debug, Clone)]
 pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
-    /// Total display width of all spans. Read by `mermaid.rs` tests; kept
-    /// for the pager to clip lines.
-    #[allow(dead_code)]
-    pub display_width: usize,
 }
 
 impl StyledLine {
-    pub fn new(spans: Vec<StyledSpan>) -> Self {
-        let display_width = spans.iter().map(StyledSpan::display_width).sum();
-        Self {
-            spans,
-            display_width,
-        }
+    pub const fn new(spans: Vec<StyledSpan>) -> Self {
+        Self { spans }
     }
 
     pub const fn empty() -> Self {
-        Self {
-            spans: vec![],
-            display_width: 0,
-        }
+        Self { spans: vec![] }
+    }
+
+    /// Total display width of all spans.
+    #[cfg(test)]
+    pub fn width(&self) -> usize {
+        self.spans.iter().map(StyledSpan::display_width).sum()
     }
 
     pub fn plain_text(&self) -> String {
@@ -269,27 +261,14 @@ impl StyledLine {
     }
 }
 
-/// A line in a rendered document.
-#[derive(Debug, Clone)]
-pub enum DocumentLine {
-    /// A normal styled text line.
-    Text(StyledLine),
-}
-
 pub struct Document {
     /// All document content — one entry per terminal row.
-    pub doc_lines: Vec<DocumentLine>,
+    pub lines: Vec<StyledLine>,
 }
 
 impl Document {
-    pub const fn from_document_lines(doc_lines: Vec<DocumentLine>) -> Self {
-        Self { doc_lines }
-    }
-
-    /// Build a document from text-only lines (used by tests).
-    #[cfg(test)]
-    pub fn from_lines(lines: Vec<StyledLine>) -> Self {
-        Self::from_document_lines(lines.into_iter().map(DocumentLine::Text).collect())
+    pub const fn new(lines: Vec<StyledLine>) -> Self {
+        Self { lines }
     }
 }
 
@@ -426,22 +405,16 @@ mod tests {
     #[test]
     fn test_empty_styled_line_width() {
         let line = StyledLine::empty();
-        assert_eq!(line.display_width, 0);
+        assert_eq!(line.width(), 0);
     }
 
     #[test]
-    fn test_document_line_text_variant() {
-        let line = DocumentLine::Text(StyledLine::new(vec![StyledSpan::plain("hello")]));
-        assert!(matches!(line, DocumentLine::Text(_)));
-    }
-
-    #[test]
-    fn test_document_from_lines_backward_compat() {
+    fn test_document_new() {
         let lines = vec![
             StyledLine::new(vec![StyledSpan::plain("abc")]),
             StyledLine::new(vec![StyledSpan::plain("de")]),
         ];
-        let doc = Document::from_lines(lines);
-        assert_eq!(doc.doc_lines.len(), 2);
+        let doc = Document::new(lines);
+        assert_eq!(doc.lines.len(), 2);
     }
 }

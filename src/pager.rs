@@ -27,7 +27,7 @@ use crate::help;
 use crate::input::{self, Action, InputMode};
 use crate::renderer::DiagramRenderer;
 use crate::search::{Jump, SearchState};
-use crate::style::{Document, DocumentLine, Output, SpanStyle, StyledLine};
+use crate::style::{Document, Output, SpanStyle, StyledLine};
 use crate::termcaps::Caps;
 use crate::theme::{ColorDepth, Theme};
 
@@ -434,11 +434,6 @@ fn heading_snippets(markdown: &str) -> Vec<String> {
     snippets
 }
 
-const fn text_line(doc_line: &DocumentLine) -> &StyledLine {
-    let DocumentLine::Text(line) = doc_line;
-    line
-}
-
 /// Whether the span covering byte `pos` of the line's plain text is bold.
 fn bold_at(line: &StyledLine, pos: usize) -> bool {
     let mut start = 0;
@@ -466,11 +461,7 @@ fn heading_lines(markdown: &str, document: &Document) -> Vec<usize> {
     if snippets.is_empty() {
         return Vec::new();
     }
-    let plain: Vec<String> = document
-        .doc_lines
-        .iter()
-        .map(|l| text_line(l).plain_text())
-        .collect();
+    let plain: Vec<String> = document.lines.iter().map(StyledLine::plain_text).collect();
     let mut found = Vec::with_capacity(snippets.len());
     let mut cursor = 0;
     for snippet in &snippets {
@@ -479,12 +470,8 @@ fn heading_lines(markdown: &str, document: &Document) -> Vec<usize> {
             .enumerate()
             .skip(cursor)
             .find(|(i, text)| {
-                text.find(snippet.as_str()).is_some_and(|pos| {
-                    document
-                        .doc_lines
-                        .get(*i)
-                        .is_some_and(|l| bold_at(text_line(l), pos))
-                })
+                text.find(snippet.as_str())
+                    .is_some_and(|pos| document.lines.get(*i).is_some_and(|l| bold_at(l, pos)))
             })
             .map(|(i, _)| i);
         if let Some(i) = hit {
@@ -741,7 +728,7 @@ impl Pager {
             display_name,
             look: Look::new(crate::theme::current(), caps),
             renderer,
-            document: Document::from_document_lines(Vec::new()),
+            document: Document::new(Vec::new()),
             headings: Vec::new(),
             term_width: usize::from(width),
             term_height: usize::from(height),
@@ -790,7 +777,7 @@ impl Pager {
         };
         let lines =
             crate::parser::render_with(&self.markdown, width, self.renderer.as_ref(), options);
-        self.document = Document::from_document_lines(lines);
+        self.document = Document::new(lines);
         self.headings = heading_lines(&self.markdown, &self.document);
     }
 
@@ -995,7 +982,7 @@ impl Pager {
 
     const fn max_scroll(&self) -> usize {
         self.document
-            .doc_lines
+            .lines
             .len()
             .saturating_sub(self.viewport_height)
     }
@@ -1152,7 +1139,7 @@ impl Pager {
         if width == self.term_width && height == self.term_height {
             return;
         }
-        let old_total = self.document.doc_lines.len().max(1);
+        let old_total = self.document.lines.len().max(1);
         let old_offset = self.scroll_offset;
         let current_visible = self.search_state.as_ref().is_some_and(|s| {
             s.current_match().is_some_and(|m| {
@@ -1166,7 +1153,7 @@ impl Pager {
         self.rebuild();
 
         // Restore the proportional scroll position.
-        let new_total = self.document.doc_lines.len().max(1);
+        let new_total = self.document.lines.len().max(1);
         self.scroll_offset = old_offset
             .saturating_mul(new_total)
             .checked_div(old_total)
@@ -1205,14 +1192,14 @@ impl Pager {
                         .map_or(Ok(0), |line| self.draw_line(&mut buf, line, &[]))?
                 } else {
                     let idx = self.scroll_offset + row;
-                    match self.document.doc_lines.get(idx) {
+                    match self.document.lines.get(idx) {
                         Some(doc_line) => {
                             let matches = self
                                 .search_state
                                 .as_ref()
                                 .map(|s| s.matches_on_line(idx))
                                 .unwrap_or_default();
-                            self.draw_line(&mut buf, text_line(doc_line), &matches)?
+                            self.draw_line(&mut buf, doc_line, &matches)?
                         }
                         None => 0,
                     }
@@ -1278,7 +1265,7 @@ impl Pager {
         let position = position_text(
             self.scroll_offset,
             self.viewport_height,
-            self.document.doc_lines.len(),
+            self.document.lines.len(),
         );
         let search = self.search_state.as_ref().map(|s| {
             let q = truncate_right(&sanitize_for_display(&s.query), MAX_STATUS_QUERY_CELLS);
@@ -1621,7 +1608,7 @@ mod tests {
         let p = pager(md, 60, 20);
         assert_eq!(p.headings.len(), 3);
         for (&idx, word) in p.headings.iter().zip(["Title", "Second", "Third"]) {
-            let text = text_line(&p.document.doc_lines[idx]).plain_text();
+            let text = &p.document.lines[idx].plain_text();
             assert!(text.contains(word), "{text:?}");
         }
     }

@@ -1,4 +1,4 @@
-use crate::style::DocumentLine;
+use crate::style::StyledLine;
 use crate::theme::DiagramStyles;
 
 /// Trait for rendering diagrams into document lines.
@@ -10,7 +10,7 @@ pub trait DiagramRenderer {
         source: &str,
         width: usize,
         styles: &DiagramStyles,
-    ) -> Option<Vec<DocumentLine>>;
+    ) -> Option<Vec<StyledLine>>;
     /// Render an arrow-flow diagram source into document lines, coloured
     /// with `styles`.
     fn render_arrow_flow(
@@ -18,7 +18,7 @@ pub trait DiagramRenderer {
         source: &str,
         width: usize,
         styles: &DiagramStyles,
-    ) -> Option<Vec<DocumentLine>>;
+    ) -> Option<Vec<StyledLine>>;
 }
 
 /// Fallback renderer that produces nothing (the default build's renderer;
@@ -32,7 +32,7 @@ impl DiagramRenderer for NoopRenderer {
         _source: &str,
         _width: usize,
         _styles: &DiagramStyles,
-    ) -> Option<Vec<DocumentLine>> {
+    ) -> Option<Vec<StyledLine>> {
         None
     }
 
@@ -41,7 +41,7 @@ impl DiagramRenderer for NoopRenderer {
         _source: &str,
         _width: usize,
         _styles: &DiagramStyles,
-    ) -> Option<Vec<DocumentLine>> {
+    ) -> Option<Vec<StyledLine>> {
         None
     }
 }

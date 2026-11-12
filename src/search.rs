@@ -6,7 +6,7 @@
 //! rendered (wrapped) line is searched separately, so a match cannot span a
 //! line break.
 
-use crate::style::{Document, DocumentLine};
+use crate::style::Document;
 use regex::RegexBuilder;
 
 /// Upper bound on the compiled pattern size; a literal query can only exceed
@@ -166,8 +166,8 @@ impl SearchState {
 fn find_matches(regex: &regex::Regex, document: &Document) -> Vec<SearchMatch> {
     let mut matches = Vec::new();
 
-    for (line_idx, doc_line) in document.doc_lines.iter().enumerate() {
-        let DocumentLine::Text(line) = doc_line;
+    for (line_idx, doc_line) in document.lines.iter().enumerate() {
+        let line = doc_line;
         let plain = line.plain_text();
         for mat in regex.find_iter(&plain) {
             matches.push(SearchMatch {
@@ -192,7 +192,7 @@ mod tests {
             .iter()
             .map(|t| StyledLine::new(vec![StyledSpan::plain(*t)]))
             .collect();
-        Document::from_lines(lines)
+        Document::new(lines)
     }
 
     #[test]

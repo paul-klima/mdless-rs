@@ -239,10 +239,10 @@ fn piped_width(columns: Option<&str>, terminal_width: impl FnOnce() -> Option<us
 }
 
 /// Write the document as plain text (no escape sequences).
-fn write_plain(lines: &[style::DocumentLine]) -> io::Result<()> {
+fn write_plain(lines: &[style::StyledLine]) -> io::Result<()> {
     let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     for dl in lines {
-        let style::DocumentLine::Text(line) = dl;
+        let line = dl;
         for span in &line.spans {
             out.write_all(span.text.as_bytes())?;
         }
