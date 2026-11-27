@@ -9,6 +9,7 @@
 //! wrapped in OSC 8 hyperlinks when the terminal supports them.
 
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -25,6 +26,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::help;
 use crate::input::{self, Action, InputMode};
+use crate::links::{self, Resolved};
+use crate::parser::FrontmatterView;
 use crate::renderer::DiagramRenderer;
 use crate::search::{Jump, SearchState};
 use crate::style::{Document, Output, SpanStyle, StyledLine};
@@ -43,6 +46,8 @@ const MAX_QUERY_CHARS: usize = 1024;
 const MIN_NAME_CELLS: usize = 12;
 /// Maximum cells the search query may take in the status bar.
 const MAX_STATUS_QUERY_CELLS: usize = 24;
+/// Documents kept on the back stack.
+const MAX_HISTORY: usize = 100;
 
 /// Set by the panic hook after it restored the terminal. A panic that is
 /// later caught (e.g. by `catch_unwind` around a diagram renderer) leaves the
@@ -329,17 +334,34 @@ fn highlight_style(base: SpanStyle, current: bool, look: Look) -> ContentStyle {
     }
 }
 
+/// Style for the selected link: the theme's role, reverse video without colours.
+fn selected_link_style(base: SpanStyle, look: Look) -> ContentStyle {
+    if look.mono() {
+        with_attr(base.to_content_style(look.out), Attribute::Reverse)
+    } else {
+        look.theme
+            .link_selected
+            .merge_over(&base)
+            .to_content_style(look.out)
+    }
+}
+
 /// Split a line's spans into styled segments, overlaying search matches
 /// (`(start, end, is_current)` byte ranges into the line's plain text).
 fn line_segments<'a>(
     line: &'a StyledLine,
     matches: &[(usize, usize, bool)],
+    selected: Option<u32>,
     look: Look,
 ) -> Vec<Segment<'a>> {
     let mut out = Vec::with_capacity(line.spans.len() + matches.len() * 2);
     let mut span_start = 0;
     for span in &line.spans {
-        let base = span.style.to_content_style(look.out);
+        let base = if span.nav.is_some() && span.nav == selected {
+            selected_link_style(span.style, look)
+        } else {
+            span.style.to_content_style(look.out)
+        };
         let target = span.link.as_deref();
         let span_end = span_start + span.text.len();
         let slice = |a: usize, b: usize| span.text.get(a - span_start..b - span_start);
@@ -392,8 +414,8 @@ fn clip_segments<'a>(segments: &[Segment<'a>], width: usize) -> (Vec<Segment<'a>
 // Heading detection
 // ---------------------------------------------------------------------------
 
-/// First characters of each heading's text, in document order.
-fn heading_snippets(markdown: &str) -> Vec<String> {
+/// The text of each heading, in document order.
+fn heading_texts(markdown: &str) -> Vec<String> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -406,16 +428,7 @@ fn heading_snippets(markdown: &str) -> Vec<String> {
             MdEvent::Start(Tag::Heading { .. }) => current = Some(String::new()),
             MdEvent::End(TagEnd::Heading(_)) => {
                 if let Some(text) = current.take() {
-                    let word: String = text
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(12)
-                        .collect();
-                    if !word.is_empty() {
-                        snippets.push(word);
-                    }
+                    snippets.push(text);
                 }
             }
             MdEvent::Text(t) | MdEvent::Code(t) => {
@@ -456,15 +469,27 @@ fn bold_at(line: &StyledLine, pos: usize) -> bool {
 /// heading levels bold). A heading that cannot be found is skipped without
 /// advancing. A proper `is_heading`/level field on `StyledLine` set by the
 /// parser would make this exact.
-fn heading_lines(markdown: &str, document: &Document) -> Vec<usize> {
-    let snippets = heading_snippets(markdown);
-    if snippets.is_empty() {
+///
+/// Returns each found heading's line and its full text.
+fn heading_lines(markdown: &str, document: &Document) -> Vec<(usize, String)> {
+    let texts = heading_texts(markdown);
+    if texts.is_empty() {
         return Vec::new();
     }
     let plain: Vec<String> = document.lines.iter().map(StyledLine::plain_text).collect();
-    let mut found = Vec::with_capacity(snippets.len());
+    let mut found = Vec::with_capacity(texts.len());
     let mut cursor = 0;
-    for snippet in &snippets {
+    for text in texts {
+        let snippet: String = text
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(12)
+            .collect();
+        if snippet.is_empty() {
+            continue;
+        }
         let hit = plain
             .iter()
             .enumerate()
@@ -475,11 +500,64 @@ fn heading_lines(markdown: &str, document: &Document) -> Vec<usize> {
             })
             .map(|(i, _)| i);
         if let Some(i) = hit {
-            found.push(i);
+            found.push((i, text));
             cursor = i + 1;
         }
     }
     found
+}
+
+/// GitHub-style anchors for headings: the slug, with `-1`, `-2`, … appended
+/// to repeated slugs.
+fn heading_anchors(headings: &[(usize, String)]) -> Vec<(String, usize)> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    headings
+        .iter()
+        .map(|(line, text)| {
+            let slug = links::slug(text);
+            let n = seen.entry(slug.clone()).or_insert(0);
+            let anchor = if *n == 0 { slug } else { format!("{slug}-{n}") };
+            *n += 1;
+            (anchor, *line)
+        })
+        .collect()
+}
+
+/// The first line of every link, in document order: `(line, link index)`.
+fn link_lines(document: &Document) -> Vec<(usize, u32)> {
+    let mut seen = vec![false; document.links.len()];
+    let mut out = Vec::new();
+    for (i, line) in document.lines.iter().enumerate() {
+        for nav in line.spans.iter().filter_map(|s| s.nav) {
+            if let Some(slot) = seen.get_mut(nav as usize)
+                && !*slot
+            {
+                *slot = true;
+                out.push((i, nav));
+            }
+        }
+    }
+    out
+}
+
+/// Status-bar name of a document: `bundle:/path` inside an OKF bundle.
+fn document_name(path: &Path, given: Option<&str>, root: Option<&Path>) -> String {
+    let in_bundle = root.and_then(|root| {
+        let rel = path
+            .canonicalize()
+            .ok()?
+            .strip_prefix(root)
+            .ok()?
+            .to_path_buf();
+        let name = root
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        Some(format!("{name}:/{}", rel.display()))
+    });
+    sanitize_for_display(
+        &in_bundle
+            .unwrap_or_else(|| given.map_or_else(|| path.display().to_string(), str::to_owned)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -691,14 +769,37 @@ enum Flow {
     Quit,
 }
 
+/// A document left by following a link (the back stack).
+struct Page {
+    markdown: String,
+    path: Option<PathBuf>,
+    display_name: String,
+    bundle_root: Option<PathBuf>,
+    frontmatter: FrontmatterView,
+    scroll_offset: usize,
+    selected: Option<u32>,
+}
+
 pub struct Pager {
     markdown: String,
+    /// The file shown (`None` for stdin): base for relative links.
+    path: Option<PathBuf>,
+    /// Root of the OKF bundle the file belongs to: links stay inside it.
+    bundle_root: Option<PathBuf>,
     /// Sanitised file name for the status bar.
     display_name: String,
+    frontmatter: FrontmatterView,
+    history: Vec<Page>,
     look: Look,
     renderer: Box<dyn DiagramRenderer>,
     document: Document,
     headings: Vec<usize>,
+    /// Heading anchors (`#slug`) and their lines.
+    anchors: Vec<(String, usize)>,
+    /// First line of every link, in document order.
+    links: Vec<(usize, u32)>,
+    /// The link selected with Tab (an index into `document.links`).
+    selected: Option<u32>,
     term_width: usize,
     term_height: usize,
     viewport_height: usize,
@@ -717,19 +818,31 @@ impl Pager {
     pub fn new(
         markdown: String,
         filename: Option<&str>,
+        path: Option<PathBuf>,
         caps: &Caps,
-        width: u16,
-        height: u16,
+        size: (u16, u16),
         renderer: Box<dyn DiagramRenderer>,
     ) -> Self {
-        let display_name = sanitize_for_display(filename.unwrap_or("[stdin]"));
+        let (width, height) = size;
+        let bundle_root = path.as_deref().and_then(crate::okf::find_bundle_root);
+        let display_name = path.as_deref().map_or_else(
+            || sanitize_for_display(filename.unwrap_or("[stdin]")),
+            |p| document_name(p, filename, bundle_root.as_deref()),
+        );
         let mut pager = Self {
             markdown,
+            path,
+            bundle_root,
             display_name,
+            frontmatter: FrontmatterView::Collapsed,
+            history: Vec::new(),
             look: Look::new(crate::theme::current(), caps),
             renderer,
             document: Document::new(Vec::new()),
             headings: Vec::new(),
+            anchors: Vec::new(),
+            links: Vec::new(),
+            selected: None,
             term_width: usize::from(width),
             term_height: usize::from(height),
             viewport_height: usize::from(height).saturating_sub(1),
@@ -774,11 +887,20 @@ impl Pager {
         let options = crate::parser::RenderOptions {
             theme: self.look.theme,
             hyperlinks: self.look.hyperlinks,
+            navigable: self.path.is_some(),
+            frontmatter: self.frontmatter,
+            now: crate::okf::now(),
         };
-        let lines =
-            crate::parser::render_with(&self.markdown, width, self.renderer.as_ref(), options);
-        self.document = Document::new(lines);
-        self.headings = heading_lines(&self.markdown, &self.document);
+        let rendered =
+            crate::parser::render_doc(&self.markdown, width, self.renderer.as_ref(), options);
+        self.document = Document {
+            lines: rendered.lines,
+            links: rendered.links,
+        };
+        let headings = heading_lines(&self.markdown, &self.document);
+        self.headings = headings.iter().map(|(line, _)| *line).collect();
+        self.anchors = heading_anchors(&headings);
+        self.links = link_lines(&self.document);
     }
 
     fn event_loop(
@@ -941,7 +1063,17 @@ impl Pager {
             Action::Escape => {
                 self.search_state = None;
                 self.message = None;
+                self.selected = None;
             }
+            Action::NextLink => self.step_link(true, n),
+            Action::PrevLink => self.step_link(false, n),
+            Action::FollowLink => {
+                if !self.follow_selected() {
+                    self.apply_motion(&Action::ScrollDown(1), count);
+                }
+            }
+            Action::Back => self.back(),
+            Action::ToggleFrontmatter => self.toggle_frontmatter(),
             Action::StartSearch => {
                 self.mode = InputMode::Search;
                 self.search_input.clear();
@@ -1133,6 +1265,188 @@ impl Pager {
         }
     }
 
+    // -- links and documents --------------------------------------------------
+
+    /// Tab / Shift-Tab: select the next or previous link, starting from the
+    /// selected link if it is on screen, else from the viewport; wraps.
+    fn step_link(&mut self, forward: bool, n: usize) {
+        if self.links.is_empty() {
+            self.set_message("No links");
+            return;
+        }
+        let len = self.links.len();
+        let top = self.scroll_offset;
+        let bottom = top + self.viewport_height;
+        let current = self
+            .selected
+            .and_then(|nav| self.links.iter().position(|&(_, l)| l == nav))
+            .filter(|&i| {
+                self.links
+                    .get(i)
+                    .is_some_and(|&(line, _)| line >= top && line < bottom)
+            });
+        let idx = match (current, forward) {
+            (Some(i), true) => (i + n % len) % len,
+            (Some(i), false) => (i + len - n % len) % len,
+            (None, true) => {
+                let first = self
+                    .links
+                    .iter()
+                    .position(|&(line, _)| line >= top)
+                    .unwrap_or(0);
+                (first + (n - 1) % len) % len
+            }
+            (None, false) => {
+                let last = self
+                    .links
+                    .iter()
+                    .rposition(|&(line, _)| line < bottom)
+                    .unwrap_or(len - 1);
+                (last + len - (n - 1) % len) % len
+            }
+        };
+        if let Some(&(line, nav)) = self.links.get(idx) {
+            self.selected = Some(nav);
+            self.reveal(line);
+            let label = self.link_label(nav);
+            self.set_message(format!("→ {label}  (Enter: follow)"));
+        }
+    }
+
+    fn link_label(&self, nav: u32) -> String {
+        self.document
+            .links
+            .get(nav as usize)
+            .map_or_else(String::new, |l| l.url.clone())
+    }
+
+    /// Follow the selected link if one of its lines is on screen.
+    fn follow_selected(&mut self) -> bool {
+        let Some(nav) = self.selected else {
+            return false;
+        };
+        let top = self.scroll_offset;
+        let visible = self
+            .document
+            .lines
+            .iter()
+            .skip(top)
+            .take(self.viewport_height)
+            .any(|line| line.spans.iter().any(|s| s.nav == Some(nav)));
+        if visible {
+            self.follow(nav);
+        }
+        visible
+    }
+
+    fn follow(&mut self, nav: u32) {
+        let Some(link) = self.document.links.get(nav as usize).cloned() else {
+            return;
+        };
+        let url = &link.url;
+        match links::resolve(self.path.as_deref(), &link, self.bundle_root.as_deref()) {
+            Resolved::Anchor(fragment) => self.jump_to_anchor(&fragment),
+            Resolved::Doc { path, fragment } => {
+                let same = self
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|p| p == path);
+                if same {
+                    if let Some(fragment) = fragment {
+                        self.jump_to_anchor(&fragment);
+                    }
+                } else {
+                    self.open(&path, fragment.as_deref());
+                }
+            }
+            Resolved::External(url) => self.set_message(format!("External link: {url}")),
+            Resolved::Outside => {
+                self.set_message(format!("Not followed (outside the bundle): {url}"));
+            }
+            Resolved::Missing => self.set_message(format!("Not found: {url}")),
+            Resolved::NotMarkdown => self.set_message(format!("Not a markdown file: {url}")),
+            Resolved::NoBase => self.set_message("Links cannot be followed from standard input"),
+        }
+    }
+
+    /// Open `path` as a new document; the current one goes on the back stack.
+    fn open(&mut self, path: &Path, fragment: Option<&str>) {
+        let source = match crate::source::read_file(path) {
+            Ok(source) => source,
+            Err(err) => {
+                self.set_message(format!("{err:#}"));
+                return;
+            }
+        };
+        if self.history.len() >= MAX_HISTORY {
+            self.history.remove(0);
+        }
+        let root = crate::okf::find_bundle_root(path);
+        let name = document_name(path, None, root.as_deref());
+        let page = Page {
+            markdown: std::mem::replace(&mut self.markdown, source.text),
+            path: self.path.replace(path.to_path_buf()),
+            display_name: std::mem::replace(&mut self.display_name, name),
+            bundle_root: std::mem::replace(&mut self.bundle_root, root),
+            frontmatter: std::mem::replace(&mut self.frontmatter, FrontmatterView::Collapsed),
+            scroll_offset: std::mem::take(&mut self.scroll_offset),
+            selected: self.selected.take(),
+        };
+        self.history.push(page);
+        self.search_state = None;
+        self.rebuild();
+        if source.truncated {
+            self.set_message("warning: input truncated at 100 MiB");
+        }
+        if let Some(fragment) = fragment {
+            self.jump_to_anchor(fragment);
+        }
+    }
+
+    /// Backspace: return to the previous document and its scroll position.
+    fn back(&mut self) {
+        let Some(page) = self.history.pop() else {
+            self.set_message("No previous document");
+            return;
+        };
+        self.markdown = page.markdown;
+        self.path = page.path;
+        self.display_name = page.display_name;
+        self.bundle_root = page.bundle_root;
+        self.frontmatter = page.frontmatter;
+        self.search_state = None;
+        self.rebuild();
+        self.scroll_offset = page.scroll_offset.min(self.max_scroll());
+        self.selected = page.selected;
+    }
+
+    fn jump_to_anchor(&mut self, fragment: &str) {
+        let wanted = fragment.to_lowercase();
+        match self.anchors.iter().find(|(a, _)| *a == wanted) {
+            Some(&(_, line)) => self.scroll_offset = line.min(self.max_scroll()),
+            None => self.set_message(format!("No heading #{fragment}")),
+        }
+    }
+
+    /// `m`: collapse or expand the frontmatter. It is at the top, so the
+    /// content below shifts by the change in line count.
+    fn toggle_frontmatter(&mut self) {
+        let current_visible = self.current_match_visible();
+        let old_total = self.document.lines.len();
+        self.frontmatter = self.frontmatter.toggled();
+        // Link indices change with the frontmatter links.
+        self.selected = None;
+        self.rebuild();
+        let new_total = self.document.lines.len();
+        if self.scroll_offset > 0 {
+            self.scroll_offset = (self.scroll_offset + new_total)
+                .saturating_sub(old_total)
+                .min(self.max_scroll());
+        }
+        self.refresh_search(current_visible);
+    }
+
     #[allow(clippy::integer_division)]
     fn resize(&mut self, width: u16, height: u16) {
         let (width, height) = (usize::from(width), usize::from(height));
@@ -1141,11 +1455,7 @@ impl Pager {
         }
         let old_total = self.document.lines.len().max(1);
         let old_offset = self.scroll_offset;
-        let current_visible = self.search_state.as_ref().is_some_and(|s| {
-            s.current_match().is_some_and(|m| {
-                m.line_idx >= old_offset && m.line_idx < old_offset + self.viewport_height
-            })
-        });
+        let current_visible = self.current_match_visible();
 
         self.term_width = width;
         self.term_height = height;
@@ -1160,8 +1470,20 @@ impl Pager {
             .unwrap_or(0)
             .min(self.max_scroll());
         self.help_scroll = self.help_scroll.min(self.help_max_scroll());
+        self.refresh_search(current_visible);
+    }
 
-        // Re-run the search on the new layout and keep the current match.
+    /// Whether the current search match is on screen.
+    fn current_match_visible(&self) -> bool {
+        let offset = self.scroll_offset;
+        self.search_state.as_ref().is_some_and(|s| {
+            s.current_match()
+                .is_some_and(|m| m.line_idx >= offset && m.line_idx < offset + self.viewport_height)
+        })
+    }
+
+    /// Re-run the search on a new layout and keep the current match.
+    fn refresh_search(&mut self, current_visible: bool) {
         if let Some(old) = self.search_state.take()
             && let Ok(mut state) = SearchState::new(old.query.clone(), &self.document)
         {
@@ -1189,7 +1511,7 @@ impl Pager {
                 let used = if self.mode == InputMode::Help {
                     self.help_lines
                         .get(self.help_scroll + row)
-                        .map_or(Ok(0), |line| self.draw_line(&mut buf, line, &[]))?
+                        .map_or(Ok(0), |line| self.draw_line(&mut buf, line, &[], None))?
                 } else {
                     let idx = self.scroll_offset + row;
                     match self.document.lines.get(idx) {
@@ -1199,7 +1521,7 @@ impl Pager {
                                 .as_ref()
                                 .map(|s| s.matches_on_line(idx))
                                 .unwrap_or_default();
-                            self.draw_line(&mut buf, doc_line, &matches)?
+                            self.draw_line(&mut buf, doc_line, &matches, self.selected)?
                         }
                         None => 0,
                     }
@@ -1220,8 +1542,9 @@ impl Pager {
         buf: &mut Vec<u8>,
         line: &StyledLine,
         matches: &[(usize, usize, bool)],
+        selected: Option<u32>,
     ) -> io::Result<usize> {
-        let segments = line_segments(line, matches, self.look);
+        let segments = line_segments(line, matches, selected, self.look);
         let (clipped, used) = clip_segments(&segments, self.term_width);
         // Hyperlinks are opened and closed around linked runs and always
         // closed before the end of the (clipped) line.
@@ -1281,7 +1604,11 @@ impl Pager {
                 pending = format!("{c}");
                 (pending.as_str(), true)
             }
-            (None, None) => (self.display_name.as_str(), false),
+            (None, None) if self.history.is_empty() => (self.display_name.as_str(), false),
+            (None, None) => {
+                pending = format!("‹{} {}", self.history.len(), self.display_name);
+                (pending.as_str(), false)
+            }
         };
         compose_status(left, is_message, search.as_deref(), &position, true, width)
     }
@@ -1350,9 +1677,9 @@ mod tests {
         Pager::new(
             md.to_owned(),
             Some("doc.md"),
+            None,
             &Caps::default(),
-            w,
-            h,
+            (w, h),
             Box::new(NoopRenderer),
         )
     }
@@ -1502,7 +1829,7 @@ mod tests {
         let start = "hel".len();
         let end = "hello wö".len();
         let look = Look::new(crate::theme::current(), &Caps::default());
-        let segs = line_segments(&line, &[(start, end, true)], look);
+        let segs = line_segments(&line, &[(start, end, true)], None, look);
         let texts: Vec<&str> = segs.iter().map(|(t, _, _)| *t).collect();
         assert_eq!(texts, vec!["hel", "lo ", "wö", "rld"]);
         let joined: String = texts.concat();
@@ -1551,7 +1878,14 @@ mod tests {
     }
 
     fn frame_of(md: &str, caps: &Caps) -> String {
-        let p = Pager::new(md.to_owned(), None, caps, 60, 6, Box::new(NoopRenderer));
+        let p = Pager::new(
+            md.to_owned(),
+            None,
+            None,
+            caps,
+            (60, 6),
+            Box::new(NoopRenderer),
+        );
         String::from_utf8(p.render_frame().unwrap()).unwrap()
     }
 
@@ -1585,7 +1919,7 @@ mod tests {
             hyperlinks: true,
             ..Caps::default()
         };
-        let p = Pager::new(md, None, &on, 20, 4, Box::new(NoopRenderer));
+        let p = Pager::new(md, None, None, &on, (20, 4), Box::new(NoopRenderer));
         let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
         let opens = frame.matches("\x1b]8;;https://e.org/x\x1b\\").count();
         let closes = frame.matches("\x1b]8;;\x1b\\").count();
@@ -1636,6 +1970,157 @@ mod tests {
         p.handle_action(&Action::Digit(2));
         p.handle_action(&Action::PrevHeading);
         assert_eq!(p.scroll_offset, 0);
+    }
+
+    // -- links and documents --
+
+    /// An OKF bundle in a scratch directory:
+    /// `bundle/{index.md, tables/{index.md, t.md}}` and `outside.md`.
+    fn bundle() -> PathBuf {
+        let dir = crate::source::test_dir("pager");
+        let b = dir.join("bundle");
+        std::fs::create_dir_all(b.join("tables")).unwrap();
+        let mut root = String::from("---\nokf_version: \"0.3\"\ntitle: Demo\n---\n\n# Demo\n\n");
+        root.push_str(&long_doc(30));
+        root.push_str("* [Tables](tables/) and [gone](gone.md)\n* [escape](../outside.md) [web](https://example.org)\n");
+        std::fs::write(b.join("index.md"), root).unwrap();
+        std::fs::write(b.join("tables/index.md"), "# Tables\n\n* [T](t.md#usage)\n").unwrap();
+        let mut t = String::from(
+            "---\ntype: Table\nstatus: deprecated\nsuperseded_by: /index.md\n---\n\n# T\n\n",
+        );
+        t.push_str(&long_doc(30));
+        t.push_str("## Usage\n\nend\n");
+        std::fs::write(b.join("tables/t.md"), t).unwrap();
+        std::fs::write(dir.join("outside.md"), "# Outside\n").unwrap();
+        b
+    }
+
+    fn open_pager(path: &Path, w: u16, h: u16) -> Pager {
+        let text = std::fs::read_to_string(path).unwrap();
+        Pager::new(
+            text,
+            Some("index.md"),
+            Some(path.to_path_buf()),
+            &Caps::default(),
+            (w, h),
+            Box::new(NoopRenderer),
+        )
+    }
+
+    fn select_link(p: &mut Pager, url: &str) {
+        for _ in 0..p.links.len() {
+            p.handle_action(&Action::NextLink);
+            if p.selected.is_some_and(|nav| p.link_label(nav) == url) {
+                return;
+            }
+        }
+        panic!("no link {url}");
+    }
+
+    #[test]
+    fn test_follow_link_and_back() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        assert_eq!(p.bundle_root.as_deref(), Some(b.as_path()));
+        assert_eq!(p.display_name, "bundle:/index.md");
+        p.handle_action(&Action::GoBottom);
+        let bottom = p.scroll_offset;
+        select_link(&mut p, "tables/");
+        assert!(p.message.as_deref().unwrap().contains("tables/"));
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.display_name, "bundle:/tables/index.md");
+        assert_eq!(p.history.len(), 1);
+        // (A key press clears the Tab message first.)
+        p.message = None;
+        assert!(p.status_line().text.contains("‹1 bundle:/tables/index.md"));
+
+        // Follow `t.md#usage`: opens scrolled to the heading.
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        let usage = p.anchors.iter().find(|(a, _)| a == "usage").unwrap().1;
+        assert_eq!(p.scroll_offset, usage.min(p.max_scroll()));
+        assert!(p.scroll_offset > 0);
+
+        p.handle_action(&Action::Back);
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/index.md");
+        assert_eq!(p.scroll_offset, bottom);
+        assert!(p.history.is_empty());
+        p.handle_action(&Action::Back);
+        assert_eq!(p.message.as_deref(), Some("No previous document"));
+    }
+
+    #[test]
+    fn test_unfollowable_links_give_messages() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        p.handle_action(&Action::GoBottom);
+        for (url, msg) in [
+            ("gone.md", "Not found: gone.md"),
+            (
+                "../outside.md",
+                "Not followed (outside the bundle): ../outside.md",
+            ),
+            ("https://example.org", "External link: https://example.org"),
+        ] {
+            select_link(&mut p, url);
+            p.handle_action(&Action::FollowLink);
+            assert_eq!(p.message.as_deref(), Some(msg));
+            assert!(p.history.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_frontmatter_link_and_toggle() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("tables/t.md"), 60, 10);
+        let collapsed = p.document.lines.len();
+        assert!(p.document.lines[0].plain_text().starts_with("▸ Table"));
+        // The replacement in the summary line is followable.
+        p.handle_action(&Action::NextLink);
+        assert_eq!(p.link_label(p.selected.unwrap()), "/index.md");
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.display_name, "bundle:/index.md");
+        p.handle_action(&Action::Back);
+
+        p.handle_action(&Action::ScrollDown(5));
+        p.handle_action(&Action::ToggleFrontmatter);
+        let expanded = p.document.lines.len();
+        assert!(expanded > collapsed);
+        assert!(p.document.lines[0].plain_text().starts_with("▾ Table"));
+        // The content stays where it was.
+        assert_eq!(p.scroll_offset, 5 + expanded - collapsed);
+        p.handle_action(&Action::ToggleFrontmatter);
+        assert_eq!(p.scroll_offset, 5);
+    }
+
+    #[test]
+    fn test_enter_scrolls_without_visible_selection() {
+        let mut p = pager(&long_doc(50), 60, 10);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.scroll_offset, 1);
+        p.handle_action(&Action::NextLink);
+        assert_eq!(p.message.as_deref(), Some("No links"));
+        // Stdin: local links cannot be followed.
+        let mut p = pager("[a](a.md)", 60, 10);
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("Links cannot be followed from standard input")
+        );
+    }
+
+    #[test]
+    fn test_selected_link_is_highlighted() {
+        let mut p = pager("[a](https://a.example) b", 40, 4);
+        let before = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        p.handle_action(&Action::NextLink);
+        let after = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert_ne!(before, after);
+        p.handle_action(&Action::Escape);
+        assert!(p.selected.is_none());
     }
 
     // -- state machine --
@@ -1761,9 +2246,9 @@ mod tests {
         let p = Pager::new(
             md,
             Some("/a/very/long/path/name/that/does/not/fit/in/the/status/bar/at/all.md"),
+            None,
             &Caps::default(),
-            30,
-            6,
+            (30, 6),
             Box::new(NoopRenderer),
         );
         assert!(p.status_line().width() <= 29);

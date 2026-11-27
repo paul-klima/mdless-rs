@@ -464,6 +464,8 @@ pub struct Theme {
 
     pub search_match: SpanStyle,
     pub search_current: SpanStyle,
+    /// The link selected with Tab (followed with Enter).
+    pub link_selected: SpanStyle,
     pub status_bar: SpanStyle,
     pub status_name: SpanStyle,
     pub status_dim: SpanStyle,
@@ -564,6 +566,7 @@ impl Theme {
             ],
             search_match: PLAIN.on(mix(bg, warm, 0.28).color()),
             search_current: fg(bg).on(warm.color()),
+            link_selected: fg(bg).on(accent.color()),
             status_bar: muted_s.on(status_bg.color()),
             status_name: PLAIN.on(status_bg.color()),
             status_dim: subtle_s.on(status_bg.color()),
@@ -663,6 +666,7 @@ impl Theme {
             ],
             search_match: SpanStyle::fg(Color::Black).on(Color::DarkYellow),
             search_current: SpanStyle::fg(Color::Black).on(Color::DarkCyan).bold(),
+            link_selected: SpanStyle::fg(Color::Black).on(Color::Blue),
             status_bar: muted,
             status_name: PLAIN.bold(),
             status_dim: subtle,
@@ -745,6 +749,7 @@ impl Theme {
             // video for `mono` (see `Theme::is_mono`).
             search_match: PLAIN,
             search_current: PLAIN.bold().underline(),
+            link_selected: PLAIN.bold().underline(),
             status_bar: PLAIN,
             status_name: PLAIN,
             status_dim: PLAIN,
@@ -834,6 +839,7 @@ impl Theme {
             alerts: [accent, green, purple, orange, rgb(220, 110, 110)],
             search_match: SpanStyle::fg(search_fg).on(Rgb::new(100, 80, 30).color()),
             search_current: SpanStyle::fg(search_fg).on(Rgb::new(180, 120, 30).color()),
+            link_selected: SpanStyle::fg(search_fg).on(Rgb::new(40, 90, 150).color()),
             status_bar: rgb(160, 160, 165).on(status_bg),
             status_name: rgb(160, 160, 165).on(status_bg),
             status_dim: rgb(160, 160, 165).on(status_bg).dim(),

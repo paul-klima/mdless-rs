@@ -121,7 +121,7 @@ struct LineBuilder {
 impl LineBuilder {
     fn push(&mut self, text: &str, width: usize, src: &StyledSpan) {
         match self.spans.last_mut() {
-            Some(last) if last.same_format(src.style, src.link.as_ref()) => {
+            Some(last) if last.same_format(src) => {
                 last.text.push_str(text);
             }
             _ => self.spans.push(src.with_text(text)),

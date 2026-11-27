@@ -1,3 +1,5 @@
+use crate::links::LinkTarget;
+use crate::okf::{Meta, Staleness, Status, Trust};
 use crate::renderer::DiagramRenderer;
 use crate::style::{SpanStyle, StyledLine, StyledSpan, hyperlink_target};
 use crate::table::{Alignment, TableState};
@@ -38,12 +40,59 @@ const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 
 const PLAIN: SpanStyle = SpanStyle::PLAIN;
 
+/// Frontmatter keys whose value is a path or URL that can be followed.
+const PATH_FIELDS: [&str; 3] = ["superseded_by", "resource", "computation"];
+
+/// How a frontmatter block is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontmatterView {
+    /// One summary line (type, title, status badges) plus the description.
+    Collapsed,
+    /// The summary line plus every `key: value` line.
+    Expanded,
+}
+
+impl FrontmatterView {
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Collapsed => Self::Expanded,
+            Self::Expanded => Self::Collapsed,
+        }
+    }
+}
+
 /// What the renderer needs to know besides the markdown and width.
 #[derive(Clone, Copy)]
 pub struct RenderOptions<'t> {
     pub theme: &'t Theme,
     /// Links become OSC 8 hyperlinks, so their `(url)` suffix is hidden.
     pub hyperlinks: bool,
+    /// Local links can be followed in the pager, so their `(path)` suffix
+    /// is hidden too (the status bar shows the target of a selected link).
+    pub navigable: bool,
+    pub frontmatter: FrontmatterView,
+    /// Current time in Unix seconds (for OKF `stale_after`).
+    pub now: i64,
+}
+
+impl<'t> RenderOptions<'t> {
+    /// Plain options: no hyperlinks, not navigable, frontmatter expanded.
+    pub fn plain(theme: &'t Theme) -> Self {
+        Self {
+            theme,
+            hyperlinks: false,
+            navigable: false,
+            frontmatter: FrontmatterView::Expanded,
+            now: crate::okf::now(),
+        }
+    }
+}
+
+/// Rendered lines plus the targets of the links in them.
+pub struct Rendered {
+    pub lines: Vec<StyledLine>,
+    /// Indexed by [`StyledSpan::nav`].
+    pub links: Vec<LinkTarget>,
 }
 
 /// Render markdown text into document lines for the given terminal width.
@@ -55,20 +104,31 @@ pub struct RenderOptions<'t> {
 /// Uses the process-wide theme and no hyperlinks (tests).
 #[cfg(test)]
 pub fn render(markdown: &str, width: usize, renderer: &dyn DiagramRenderer) -> Vec<StyledLine> {
-    let options = RenderOptions {
-        theme: theme::current(),
-        hyperlinks: false,
-    };
-    render_with(markdown, width, renderer, options)
+    render_with(
+        markdown,
+        width,
+        renderer,
+        RenderOptions::plain(theme::current()),
+    )
 }
 
-/// Render with an explicit theme and hyperlink setting.
+/// Render with explicit options; returns only the lines.
 pub fn render_with(
     markdown: &str,
     width: usize,
     renderer: &dyn DiagramRenderer,
     options: RenderOptions<'_>,
 ) -> Vec<StyledLine> {
+    render_doc(markdown, width, renderer, options).lines
+}
+
+/// Render with explicit options; returns the lines and the link targets.
+pub fn render_doc(
+    markdown: &str,
+    width: usize,
+    renderer: &dyn DiagramRenderer,
+    options: RenderOptions<'_>,
+) -> Rendered {
     let mut r = Renderer::new(width, renderer, options);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -157,6 +217,8 @@ struct LinkState {
     autolink: bool,
     /// OSC 8 target when hyperlinks are on and the URL is linkable.
     target: Option<Arc<str>>,
+    /// Index into `Renderer::links`.
+    nav: Option<u32>,
 }
 
 struct ImageState {
@@ -169,6 +231,11 @@ struct Renderer<'a> {
     width: usize,
     theme: &'a Theme,
     hyperlinks: bool,
+    navigable: bool,
+    frontmatter: FrontmatterView,
+    now: i64,
+    /// Targets of the links seen so far (see `StyledSpan::nav`).
+    links: Vec<LinkTarget>,
     diagram_renderer: &'a dyn DiagramRenderer,
     flow: Flow,
     /// Merged styles: each entry already includes all entries below it.
@@ -202,6 +269,10 @@ impl<'a> Renderer<'a> {
             width,
             theme: options.theme,
             hyperlinks: options.hyperlinks,
+            navigable: options.navigable,
+            frontmatter: options.frontmatter,
+            now: options.now,
+            links: Vec::new(),
             diagram_renderer,
             flow: Flow::default(),
             style_stack: Vec::new(),
@@ -364,6 +435,9 @@ impl<'a> Renderer<'a> {
             link.text.push_str(&span.text);
             if span.link.is_none() {
                 span.link.clone_from(&link.target);
+            }
+            if span.nav.is_none() {
+                span.nav = link.nav;
             }
         }
         if self.table.is_some() {
@@ -630,12 +704,18 @@ impl<'a> Renderer<'a> {
                 } else {
                     hyperlink_target(&url)
                 };
+                let nav = if link_type == LinkType::Email && !url.starts_with("mailto:") {
+                    self.add_link(&format!("mailto:{url}"), false)
+                } else {
+                    self.add_link(&url, false)
+                };
                 // CommonMark forbids nested links, so one slot is enough.
                 self.link = Some(LinkState {
                     url,
                     text: String::new(),
                     autolink,
                     target,
+                    nav,
                 });
             }
             Tag::Image { dest_url, .. } => {
@@ -812,7 +892,7 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::MetadataBlock(_) => {
                 if let Some(meta) = self.metadata.take() {
-                    self.render_metadata(&meta);
+                    self.render_frontmatter(&meta);
                 }
             }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
@@ -826,8 +906,10 @@ impl<'a> Renderer<'a> {
                         || link.url.is_empty()
                         || text == link.url
                         || link.url.strip_prefix("mailto:") == Some(text);
-                    // A clickable link (OSC 8) does not need its URL spelled out.
-                    if !redundant && link.target.is_none() {
+                    // A clickable link (OSC 8) does not need its URL spelled
+                    // out, nor does a local link the pager can follow.
+                    let followable = self.navigable && !crate::links::has_scheme(&link.url);
+                    if !redundant && link.target.is_none() && !followable {
                         let url = format!(" ({})", link.url);
                         self.push_span(StyledSpan::new(url, self.theme.link_url));
                     }
@@ -988,7 +1070,118 @@ impl<'a> Renderer<'a> {
         self.push_blank_line();
     }
 
+    /// Register a link target; returns its index for `StyledSpan::nav`.
+    fn add_link(&mut self, url: &str, field: bool) -> Option<u32> {
+        if url.trim().is_empty() {
+            return None;
+        }
+        let idx = u32::try_from(self.links.len()).ok()?;
+        self.links.push(LinkTarget {
+            url: url.to_owned(),
+            field,
+        });
+        Some(idx)
+    }
+
+    /// Render a frontmatter block: a summary line (with OKF status badges),
+    /// then either the description (collapsed) or every `key: value` line.
+    fn render_frontmatter(&mut self, raw: &str) {
+        let meta = Meta::parse(raw, self.now);
+        let collapsed = self.frontmatter == FrontmatterView::Collapsed;
+        let glyph = if collapsed { "▸ " } else { "▾ " };
+        let mut spans = vec![StyledSpan::new(glyph, self.theme.meta_bar)];
+        spans.extend(self.frontmatter_summary(&meta, raw));
+        self.emit_wrapped(&spans);
+        if collapsed {
+            if let Some(desc) = &meta.description {
+                let indent = StyledSpan::new("  ", PLAIN);
+                let text = StyledSpan::new(sanitize_inline(desc), self.theme.muted.italic());
+                self.emit_wrapped(&[indent, text]);
+            }
+            self.push_blank_line();
+        } else {
+            self.render_metadata(raw);
+        }
+    }
+
+    /// The summary of a frontmatter block: `type · title · OKF v0.3`,
+    /// followed by status, staleness and trust badges.
+    fn frontmatter_summary(&mut self, meta: &Meta, raw: &str) -> Vec<StyledSpan> {
+        let t = self.theme;
+        let sep = || StyledSpan::new(" · ", t.meta_bar);
+        let mut spans = Vec::new();
+        if !meta.parsed {
+            let lines = raw.lines().filter(|l| !l.trim().is_empty()).count();
+            spans.push(StyledSpan::new("Frontmatter", t.meta_key));
+            spans.push(sep());
+            spans.push(StyledSpan::new(
+                format!("unparsed YAML, {lines} lines"),
+                t.alerts[3],
+            ));
+            return spans;
+        }
+        let kind = if meta.okf {
+            meta.kind.as_deref().unwrap_or("OKF bundle")
+        } else {
+            "Frontmatter"
+        };
+        spans.push(StyledSpan::new(sanitize_inline(kind), t.meta_key.bold()));
+        if let Some(title) = &meta.title {
+            spans.push(sep());
+            spans.push(StyledSpan::new(sanitize_inline(title), t.meta_value.bold()));
+        }
+        if let Some(version) = &meta.okf_version {
+            spans.push(sep());
+            spans.push(StyledSpan::new(
+                format!("OKF v{}", sanitize_inline(version)),
+                t.muted,
+            ));
+        }
+        if !meta.okf {
+            let n = meta.key_count;
+            spans.push(sep());
+            spans.push(StyledSpan::new(
+                format!("{n} {}", if n == 1 { "key" } else { "keys" }),
+                t.muted,
+            ));
+        }
+        let badge = |text: String, style: SpanStyle| StyledSpan::new(format!("  [{text}]"), style);
+        match &meta.status {
+            Status::Stable => {}
+            Status::Draft => spans.push(badge("draft".into(), t.alerts[2])),
+            Status::Deprecated => {
+                spans.push(badge("deprecated".into(), t.alerts[4]));
+                if let Some(next) = &meta.superseded_by {
+                    spans.push(StyledSpan::new(" → ", t.alerts[4]));
+                    let mut link = StyledSpan::new(sanitize_inline(next), t.link);
+                    link.nav = self.add_link(next, true);
+                    spans.push(link);
+                }
+            }
+            Status::Other(s) => spans.push(badge(
+                format!("status: {}", sanitize_inline(s)),
+                t.alerts[3],
+            )),
+        }
+        match meta.stale {
+            Some(Staleness::Stale) => spans.push(badge("stale: check again".into(), t.alerts[3])),
+            Some(Staleness::Malformed) => {
+                spans.push(badge("stale_after malformed".into(), t.alerts[3]));
+            }
+            Some(Staleness::Fresh) | None => {}
+        }
+        if let Some(trust) = meta.trust {
+            let style = match trust {
+                Trust::HumanReviewed => t.alerts[1],
+                Trust::MachineConfirmed | Trust::Unverified => t.muted,
+            };
+            spans.push(badge(trust.label().into(), style));
+        }
+        spans
+    }
+
     /// Render YAML frontmatter as dimmed `key: value` lines behind a thin bar.
+    /// Values of path fields (`superseded_by`, `resource`, …) are links.
     fn render_metadata(&mut self, meta: &str) {
         let pushed = self.push_seg(
             SegKind::Gutter {
@@ -1002,15 +1195,27 @@ impl<'a> Renderer<'a> {
             if raw.trim().is_empty() {
                 continue;
             }
-            let line = raw.replace('\t', " ");
+            let line = sanitize_control_chars(&raw.replace('\t', " "));
             let spans = match line.split_once(':') {
                 Some((key, value))
-                    if !key.trim().is_empty() && !key.trim_start().starts_with(['-', '#']) =>
+                    if !key.trim().is_empty() && !key.trim_start().starts_with('#') =>
                 {
-                    vec![
-                        StyledSpan::new(format!("{key}:"), self.theme.meta_key),
-                        StyledSpan::new(value, self.theme.meta_value),
-                    ]
+                    let name = key.trim().trim_start_matches("- ").trim();
+                    let is_list_item = key.trim_start().starts_with('-');
+                    if is_list_item && !PATH_FIELDS.contains(&name) {
+                        vec![StyledSpan::new(line.clone(), self.theme.meta_value)]
+                    } else {
+                        let mut value_span = StyledSpan::new(value, self.theme.meta_value);
+                        let target = value.trim().trim_matches(['"', '\'']);
+                        if PATH_FIELDS.contains(&name) && !target.is_empty() {
+                            value_span.style = self.theme.link;
+                            value_span.nav = self.add_link(target, true);
+                        }
+                        vec![
+                            StyledSpan::new(format!("{key}:"), self.theme.meta_key),
+                            value_span,
+                        ]
+                    }
                 }
                 _ => vec![StyledSpan::new(line, self.theme.meta_value)],
             };
@@ -1022,7 +1227,7 @@ impl<'a> Renderer<'a> {
         self.push_blank_line();
     }
 
-    fn finish(mut self) -> Vec<StyledLine> {
+    fn finish(mut self) -> Rendered {
         self.flush_line();
 
         // Append footnotes at the end, ordered by number.
@@ -1048,7 +1253,10 @@ impl<'a> Renderer<'a> {
         if lines.is_empty() {
             lines.push(StyledLine::empty());
         }
-        lines
+        Rendered {
+            lines,
+            links: self.links,
+        }
     }
 }
 
@@ -1463,7 +1671,10 @@ mod tests {
             md,
             width,
             &NoopRenderer,
-            RenderOptions { theme, hyperlinks },
+            RenderOptions {
+                hyperlinks,
+                ..RenderOptions::plain(theme)
+            },
         )
     }
 
@@ -1949,6 +2160,107 @@ mod tests {
         assert_eq!(lines.iter().filter(|l| l.contains('━')).count(), 1);
     }
 
+    fn render_fm(md: &str, view: FrontmatterView) -> Rendered {
+        let theme = Theme::dark();
+        let options = RenderOptions {
+            frontmatter: view,
+            now: 1_790_000_000, // 2026-09-21
+            navigable: true,
+            ..RenderOptions::plain(&theme)
+        };
+        render_doc(md, 80, &NoopRenderer, options)
+    }
+
+    const OKF_DOC: &str = "---\ntype: BigQuery Table\ntitle: Customers\ndescription: One row per customer.\nstatus: deprecated\nsuperseded_by: /tables/customers_v2.md\nstale_after: 2026-01-01\ngenerated: { by: agent/1, at: 2026-06-01 }\nverified: { by: human:ann, at: 2026-06-02 }\nx-acme-owner: data\n---\n\n# Customers\n\nSee [orders](orders.md).\n";
+
+    #[test]
+    fn test_frontmatter_collapsed_summary() {
+        let r = render_fm(OKF_DOC, FrontmatterView::Collapsed);
+        let lines = plain_lines(&r.lines);
+        assert!(
+            lines[0].starts_with("▸ BigQuery Table · Customers"),
+            "{lines:?}"
+        );
+        // The summary wraps at 80 columns; the description follows it.
+        let summary = format!("{}{}", lines[0], lines[1]);
+        for badge in [
+            "[deprecated]",
+            "→ /tables/customers_v2.md",
+            "[stale: check again]",
+            "[human-reviewed]",
+        ] {
+            assert!(summary.contains(badge), "{badge}: {lines:?}");
+        }
+        assert_eq!(lines[2], "  One row per customer.");
+        assert!(!lines.join("\n").contains("x-acme-owner"));
+        // The replacement is a followable frontmatter-field link, then the body link.
+        assert_eq!(r.links.len(), 2);
+        assert_eq!(r.links[0].url, "/tables/customers_v2.md");
+        assert!(r.links[0].field);
+        assert_eq!(r.links[1].url, "orders.md");
+        assert!(!r.links[1].field);
+        // A navigable local link does not spell out its path.
+        assert_eq!(line_with(&lines, "See orders"), "See orders.");
+    }
+
+    #[test]
+    fn test_frontmatter_expanded_shows_all_keys() {
+        let r = render_fm(OKF_DOC, FrontmatterView::Expanded);
+        let lines = plain_lines(&r.lines);
+        assert!(lines[0].starts_with("▾ BigQuery Table"));
+        assert!(line_with(&lines, "x-acme-owner").contains("data"));
+        assert!(line_with(&lines, "description:").contains("One row"));
+        // superseded_by is linked in the summary and in its key line.
+        let field_links = r.links.iter().filter(|l| l.field).count();
+        assert_eq!(field_links, 2);
+        let line = r
+            .lines
+            .iter()
+            .find(|l| l.plain_text().contains("superseded_by:"))
+            .unwrap();
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.nav.is_some() && s.text.contains("customers_v2"))
+        );
+    }
+
+    #[test]
+    fn test_frontmatter_generic_and_unparsed() {
+        let r = render_fm(
+            "---\ntitle: Notes\nlayout: post\n---\n\nbody\n",
+            FrontmatterView::Collapsed,
+        );
+        assert_eq!(plain_lines(&r.lines)[0], "▸ Frontmatter · Notes · 2 keys");
+        let r = render_fm(
+            "---\ntitle: [oops\n---\n\nbody\n",
+            FrontmatterView::Collapsed,
+        );
+        assert_eq!(
+            plain_lines(&r.lines)[0],
+            "▸ Frontmatter · unparsed YAML, 1 lines"
+        );
+    }
+
+    #[test]
+    fn test_link_nav_survives_wrapping() {
+        let md = format!(
+            "{} [a long link text that wraps](x.md) and [b](https://e.org)",
+            "word ".repeat(12)
+        );
+        let theme = Theme::dark();
+        let r = render_doc(&md, 20, &NoopRenderer, RenderOptions::plain(&theme));
+        assert_eq!(r.links.len(), 2);
+        let lines_with_a = r
+            .lines
+            .iter()
+            .filter(|l| l.spans.iter().any(|s| s.nav == Some(0)))
+            .count();
+        assert!(lines_with_a >= 2, "{:?}", plain_lines(&r.lines));
+        // Not navigable (piped output): the path is spelled out.
+        assert!(plain_lines(&r.lines).join(" ").contains("(x.md)"));
+    }
+
     #[test]
     fn test_gfm_alert_title() {
         let lines = render_plain("> [!NOTE]\n> Be careful.", 80);
@@ -2245,10 +2557,7 @@ mod tests {
     #[test]
     fn test_diagram_gets_theme_styles_unchanged() {
         let theme = Theme::light();
-        let options = RenderOptions {
-            theme: &theme,
-            hyperlinks: false,
-        };
+        let options = RenderOptions::plain(&theme);
         let doc = render_with("```mermaid\nx\n```", 40, &StyleEcho, options);
         let spans = &doc[0].spans;
         assert_eq!(spans[0].style, theme.diagram.line);
