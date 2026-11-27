@@ -23,6 +23,7 @@ unicode-width = "0.2"
 anyhow = "1"
 signal-hook = "0.3"
 terminal-colorsaurus = "1.0"
+saphyr = { version = "0.4", default-features = false }
 figurehead = { version = "0.4", optional = true }
 
 [features]

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crossterm::style::{Attribute, Color, ContentStyle};
 
+use crate::links::LinkTarget;
 use crate::theme::{self, ColorDepth, Rgb};
 
 /// Shape of an underline. Non-plain shapes are only written when the
@@ -171,6 +172,9 @@ pub struct StyledSpan {
     pub style: SpanStyle,
     /// OSC 8 hyperlink target (already sanitized, see [`hyperlink_target`]).
     pub link: Option<Arc<str>>,
+    /// Index of the link this span belongs to in [`Document::links`], for
+    /// selecting and following links in the pager.
+    pub nav: Option<u32>,
 }
 
 impl StyledSpan {
@@ -179,6 +183,7 @@ impl StyledSpan {
             text: text.into(),
             style,
             link: None,
+            nav: None,
         }
     }
 
@@ -189,12 +194,13 @@ impl StyledSpan {
             text: text.into(),
             style: self.style,
             link: self.link.clone(),
+            nav: self.nav,
         }
     }
 
-    /// Whether `other` has the same style and link (so the two can merge).
-    pub fn same_format(&self, style: SpanStyle, link: Option<&Arc<str>>) -> bool {
-        self.style == style && self.link.as_ref() == link
+    /// Whether `other` has the same style and links (so the two can merge).
+    pub fn same_format(&self, other: &Self) -> bool {
+        self.style == other.style && self.link == other.link && self.nav == other.nav
     }
 
     pub fn plain(text: impl Into<String>) -> Self {
@@ -264,11 +270,16 @@ impl StyledLine {
 pub struct Document {
     /// All document content — one entry per terminal row.
     pub lines: Vec<StyledLine>,
+    /// Link targets, indexed by [`StyledSpan::nav`].
+    pub links: Vec<LinkTarget>,
 }
 
 impl Document {
     pub const fn new(lines: Vec<StyledLine>) -> Self {
-        Self { lines }
+        Self {
+            lines,
+            links: Vec::new(),
+        }
     }
 }
 

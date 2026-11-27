@@ -1,0 +1,541 @@
+//! Frontmatter model for OKF (Open Knowledge Format) documents.
+//!
+//! Reads the fields of OKF v0.1–v0.3 that a pager shows in its collapsed
+//! frontmatter header: identity (`type`, `title`, `okf_version`), lifecycle
+//! (`status`, `superseded_by`, `stale_after`) and trust (`generated`,
+//! `verified`). Every field is optional and parsing is tolerant: an
+//! unparseable block yields `Meta { parsed: false, .. }` and the raw text is
+//! shown instead. Also finds the root of the bundle a file belongs to.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use saphyr::{LoadableYamlNode, Scalar, Yaml};
+
+/// How much of an `index.md` is read to find its `okf_version`.
+const INDEX_PROBE_BYTES: u64 = 64 * 1024;
+
+/// A concept's `status` (absent means stable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Stable,
+    Draft,
+    Deprecated,
+    /// An unknown value, shown as is and never treated as stable.
+    Other(String),
+}
+
+/// Whether `stale_after` has passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Staleness {
+    Fresh,
+    Stale,
+    /// Not a timestamp; never treated as fresh.
+    Malformed,
+}
+
+/// Trust tier from the current verification events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    Unverified,
+    MachineConfirmed,
+    HumanReviewed,
+}
+
+impl Trust {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::MachineConfirmed => "machine-confirmed",
+            Self::HumanReviewed => "human-reviewed",
+        }
+    }
+}
+
+/// What the pager shows about a frontmatter block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Meta {
+    /// The block parsed as a YAML mapping.
+    pub parsed: bool,
+    /// It carries `type` or `okf_version` (an OKF concept or bundle root).
+    pub okf: bool,
+    /// The `type` value.
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub okf_version: Option<String>,
+    pub status: Status,
+    pub superseded_by: Option<String>,
+    pub stale: Option<Staleness>,
+    pub trust: Option<Trust>,
+    /// Number of top-level keys.
+    pub key_count: usize,
+}
+
+impl Meta {
+    /// Parse a frontmatter block (without the `---` fences). `now` is the
+    /// current time in Unix seconds, for `stale_after`.
+    pub fn parse(raw: &str, now: i64) -> Self {
+        let mut meta = Self {
+            parsed: false,
+            okf: false,
+            kind: None,
+            title: None,
+            description: None,
+            okf_version: None,
+            status: Status::Stable,
+            superseded_by: None,
+            stale: None,
+            trust: None,
+            key_count: 0,
+        };
+        let Some(root) = load_mapping(raw) else {
+            return meta;
+        };
+        let Yaml::Mapping(map) = &root else {
+            return meta;
+        };
+        let get = |key: &str| root.as_mapping_get(key).filter(|v| !is_empty(v));
+        let text = |key: &str| get(key).and_then(scalar_text);
+
+        meta.parsed = true;
+        meta.key_count = map.len();
+        meta.kind = text("type");
+        meta.title = text("title");
+        meta.description = text("description");
+        meta.okf_version = text("okf_version");
+        meta.okf = meta.kind.is_some() || meta.okf_version.is_some();
+        meta.status = match text("status").as_deref() {
+            None | Some("stable") => Status::Stable,
+            Some("draft") => Status::Draft,
+            Some("deprecated") => Status::Deprecated,
+            Some(other) => Status::Other(other.to_owned()),
+        };
+        meta.superseded_by = text("superseded_by");
+        meta.stale = get("stale_after").map(|v| match scalar_text(v).and_then(|s| timestamp(&s)) {
+            Some(t) if now >= t => Staleness::Stale,
+            Some(_) => Staleness::Fresh,
+            None => Staleness::Malformed,
+        });
+
+        // v0.2+: `generated.at`; v0.1: `timestamp`.
+        let generated = get("generated");
+        let generated_at = generated
+            .and_then(|g| g.as_mapping_get("at"))
+            .or_else(|| get("timestamp"))
+            .and_then(scalar_text);
+        let verified = get("verified");
+        if generated.is_some() || verified.is_some() {
+            meta.trust = Some(trust(generated_at.as_deref(), verified));
+        }
+        meta
+    }
+}
+
+/// The trust tier: only events at or after the last meaningful change count.
+/// Without a `generated.at` there is no change to be older than, so every
+/// event counts; an unreadable `generated.at` makes no event provably
+/// current.
+fn trust(generated_at: Option<&str>, verified: Option<&Yaml<'_>>) -> Trust {
+    let since = match generated_at {
+        None => None,
+        Some(s) => match timestamp(s) {
+            Some(t) => Some(t),
+            None => return Trust::Unverified,
+        },
+    };
+    let mut tier = Trust::Unverified;
+    for event in items(verified) {
+        let by = event.as_mapping_get("by").and_then(scalar_text);
+        let at = event
+            .as_mapping_get("at")
+            .and_then(scalar_text)
+            .and_then(|s| timestamp(&s));
+        let (Some(by), Some(at)) = (by, at) else {
+            continue;
+        };
+        if since.is_some_and(|since| at < since) {
+            continue;
+        }
+        if by.starts_with("human:") {
+            return Trust::HumanReviewed;
+        }
+        tier = Trust::MachineConfirmed;
+    }
+    tier
+}
+
+/// The items of a list field; a single value is a one-item list.
+fn items<'a, 'y>(value: Option<&'a Yaml<'y>>) -> Vec<&'a Yaml<'y>> {
+    match value.map(untag) {
+        None => Vec::new(),
+        Some(Yaml::Sequence(seq)) => seq.iter().map(untag).collect(),
+        Some(other) => vec![other],
+    }
+}
+
+/// Parse the first YAML document; `None` unless it is a mapping.
+fn load_mapping(raw: &str) -> Option<Yaml<'_>> {
+    let docs = Yaml::load_from_str(raw).ok()?;
+    let doc = docs.into_iter().next()?;
+    matches!(doc, Yaml::Mapping(_)).then_some(doc)
+}
+
+fn untag<'a, 'y>(value: &'a Yaml<'y>) -> &'a Yaml<'y> {
+    match value {
+        Yaml::Tagged(_, inner) => untag(inner),
+        other => other,
+    }
+}
+
+/// Null and empty values count as absent.
+fn is_empty(value: &Yaml<'_>) -> bool {
+    match untag(value) {
+        Yaml::Value(Scalar::Null) => true,
+        Yaml::Value(Scalar::String(s)) => s.trim().is_empty(),
+        Yaml::Sequence(seq) => seq.is_empty(),
+        Yaml::Mapping(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+/// A scalar as text (`0.3` → "0.3"); `None` for collections and null.
+fn scalar_text(value: &Yaml<'_>) -> Option<String> {
+    let text = match untag(value) {
+        Yaml::Value(Scalar::String(s)) | Yaml::Representation(s, ..) => s.to_string(),
+        Yaml::Value(Scalar::Integer(i)) => i.to_string(),
+        Yaml::Value(Scalar::FloatingPoint(f)) => f.to_string(),
+        Yaml::Value(Scalar::Boolean(b)) => b.to_string(),
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps
+// ---------------------------------------------------------------------------
+
+/// The current time in Unix seconds (0 if the clock is before 1970).
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Parse an RFC 3339 date-time or a date (`YYYY-MM-DD`, the start of that
+/// UTC day) into Unix seconds.
+pub fn timestamp(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let date = s.get(..10)?;
+    let rest = s.get(10..)?;
+    let days = date_days(date)?;
+    if rest.is_empty() {
+        return Some(days * 86_400);
+    }
+    let rest = rest.strip_prefix(['T', 't', ' '])?;
+    let hour = two_digits(rest.get(0..2)?)?;
+    let minute = two_digits(rest.get(3..5)?)?;
+    let second = two_digits(rest.get(6..8)?)?;
+    if rest.get(2..3)? != ":" || rest.get(5..6)? != ":" || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut zone = rest.get(8..)?;
+    if let Some(frac) = zone.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        zone = frac.get(digits..)?;
+    }
+    let offset = match zone {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = match zone.get(..1)? {
+                "+" => 1,
+                "-" => -1,
+                _ => return None,
+            };
+            if zone.len() != 6 || zone.get(3..4)? != ":" {
+                return None;
+            }
+            let (oh, om) = (two_digits(zone.get(1..3)?)?, two_digits(zone.get(4..6)?)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            sign * (oh * 3600 + om * 60)
+        }
+    };
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+fn two_digits(s: &str) -> Option<i64> {
+    if s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Days since 1970-01-01 for `YYYY-MM-DD` (proleptic Gregorian calendar).
+fn date_days(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year: i64 = s
+        .get(0..4)
+        .filter(|y| y.bytes().all(|c| c.is_ascii_digit()))?
+        .parse()
+        .ok()?;
+    let month = two_digits(s.get(5..7)?)?;
+    let day = two_digits(s.get(8..10)?)?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let month_len = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > month_len {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2).div_euclid(5) + day - 1;
+    let doe = yoe * 365 + yoe.div_euclid(4) - yoe.div_euclid(100) + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+// ---------------------------------------------------------------------------
+// Bundles
+// ---------------------------------------------------------------------------
+
+/// The frontmatter block of a markdown text (between a leading `---` line
+/// and the next `---` or `...` line), without the fences.
+pub fn frontmatter(text: &str) -> Option<&str> {
+    let body = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut pos = 0;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\n', '\r']).trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            return body.get(..pos);
+        }
+        pos += line.len();
+    }
+    None
+}
+
+/// The root of the OKF bundle containing `file`: the nearest ancestor
+/// directory whose `index.md` frontmatter declares `okf_version`.
+pub fn find_bundle_root(file: &Path) -> Option<PathBuf> {
+    let file = file.canonicalize().ok()?;
+    file.ancestors()
+        .skip(1)
+        .find(|dir| declares_okf_version(&dir.join("index.md")))
+        .map(Path::to_path_buf)
+}
+
+fn declares_okf_version(index: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(index) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(INDEX_PROBE_BYTES).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    frontmatter(&text)
+        .and_then(load_mapping)
+        .and_then(|root| root.as_mapping_get("okf_version").and_then(scalar_text))
+        .is_some()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_790_000_000; // 2026-09-21
+
+    fn parse(raw: &str) -> Meta {
+        Meta::parse(raw, NOW)
+    }
+
+    #[test]
+    fn test_timestamps() {
+        assert_eq!(timestamp("1970-01-01"), Some(0));
+        assert_eq!(timestamp("1970-01-02T00:00:00Z"), Some(86_400));
+        assert_eq!(timestamp("2000-03-01"), Some(951_868_800));
+        assert_eq!(
+            timestamp("2026-11-18T10:00:00+01:00"),
+            timestamp("2026-11-18T09:00:00Z")
+        );
+        assert_eq!(
+            timestamp("2026-11-18t09:00:00.123z"),
+            timestamp("2026-11-18T09:00:00Z")
+        );
+        assert_eq!(timestamp("2024-02-29"), Some(1_709_164_800));
+        for bad in [
+            "2023-02-29",
+            "2026-13-01",
+            "2026-1-01",
+            "soon",
+            "2026-11-18T25:00:00Z",
+            "2026-11-18T09:00:00",
+            "2026-11-18T09:00:00+0100",
+            "",
+        ] {
+            assert_eq!(timestamp(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_unparseable_and_non_okf() {
+        assert!(!parse("type: [unclosed").parsed);
+        assert!(!parse("- a list").parsed);
+        let m = parse("title: Notes\nlayout: post");
+        assert!(m.parsed && !m.okf);
+        assert_eq!(m.title.as_deref(), Some("Notes"));
+        assert_eq!(m.key_count, 2);
+        assert_eq!(m.trust, None);
+    }
+
+    #[test]
+    fn test_v01_concept() {
+        let m = parse(
+            "type: BigQuery Table\ntitle: Customers\ntimestamp: 2026-05-01T00:00:00Z\ntags: [a, b]",
+        );
+        assert!(m.okf);
+        assert_eq!(m.kind.as_deref(), Some("BigQuery Table"));
+        assert_eq!(m.status, Status::Stable);
+        // No generated/verified: no trust tier shown.
+        assert_eq!(m.trust, None);
+    }
+
+    #[test]
+    fn test_okf_version_number_or_string() {
+        assert_eq!(
+            parse("okf_version: 0.3").okf_version.as_deref(),
+            Some("0.3")
+        );
+        assert_eq!(
+            parse("okf_version: \"0.2\"").okf_version.as_deref(),
+            Some("0.2")
+        );
+        assert!(parse("okf_version: \"0.3\"").okf);
+    }
+
+    #[test]
+    fn test_status() {
+        assert_eq!(parse("type: X\nstatus: draft").status, Status::Draft);
+        assert_eq!(parse("type: X\nstatus:").status, Status::Stable);
+        assert_eq!(
+            parse("type: X\nstatus: retired").status,
+            Status::Other("retired".into())
+        );
+        let m = parse("type: X\nstatus: deprecated\nsuperseded_by: /tables/new.md");
+        assert_eq!(m.status, Status::Deprecated);
+        assert_eq!(m.superseded_by.as_deref(), Some("/tables/new.md"));
+    }
+
+    #[test]
+    fn test_stale_after() {
+        assert_eq!(
+            parse("type: X\nstale_after: 2020-01-01").stale,
+            Some(Staleness::Stale)
+        );
+        assert_eq!(
+            parse("type: X\nstale_after: 2999-01-01T00:00:00Z").stale,
+            Some(Staleness::Fresh)
+        );
+        assert_eq!(
+            parse("type: X\nstale_after: next year").stale,
+            Some(Staleness::Malformed)
+        );
+        assert_eq!(
+            parse("type: X\nstale_after: 42").stale,
+            Some(Staleness::Malformed)
+        );
+        assert_eq!(parse("type: X").stale, None);
+    }
+
+    #[test]
+    fn test_trust_tiers() {
+        let gen_ = "type: X\ngenerated: { by: agent/1.0, at: 2026-06-01T00:00:00Z }\n";
+        assert_eq!(parse(gen_).trust, Some(Trust::Unverified));
+        // A machine verification after the change counts.
+        let m = parse(&format!(
+            "{gen_}verified:\n  - {{ by: process:ci, at: 2026-06-02 }}"
+        ));
+        assert_eq!(m.trust, Some(Trust::MachineConfirmed));
+        // A human verification before the change does not.
+        let m = parse(&format!(
+            "{gen_}verified:\n  - {{ by: human:ann, at: 2026-05-01 }}\n  - {{ by: team:data, at: 2026-06-01T00:00:00Z }}"
+        ));
+        assert_eq!(m.trust, Some(Trust::MachineConfirmed));
+        // A single mapping is a one-item list.
+        let m = parse(&format!(
+            "{gen_}verified: {{ by: human:ann, at: 2026-07-01 }}"
+        ));
+        assert_eq!(m.trust, Some(Trust::HumanReviewed));
+        // Events without `by` or a readable `at` are ignored.
+        let m = parse(&format!(
+            "{gen_}verified: [{{ at: 2026-07-01 }}, {{ by: human:x, at: later }}]"
+        ));
+        assert_eq!(m.trust, Some(Trust::Unverified));
+        // No generated.at: every event counts.
+        let m = parse("type: X\nverified: { by: human:ann, at: 2001-01-01 }");
+        assert_eq!(m.trust, Some(Trust::HumanReviewed));
+        // v0.1 timestamp is the fallback for generated.at.
+        let m =
+            parse("type: X\ntimestamp: 2026-06-01\nverified: { by: human:ann, at: 2026-05-01 }");
+        assert_eq!(m.trust, Some(Trust::Unverified));
+    }
+
+    #[test]
+    fn test_unknown_keys_tolerated() {
+        let m =
+            parse("type: X\nx-acme-owner: data-team\nsources:\n  - resource: https://a.example\n");
+        assert!(m.parsed);
+        assert_eq!(m.key_count, 3);
+    }
+
+    #[test]
+    fn test_frontmatter_extraction() {
+        assert_eq!(frontmatter("---\na: 1\n---\n# x"), Some("a: 1\n"));
+        assert_eq!(frontmatter("---\r\na: 1\r\n...\r\n"), Some("a: 1\r\n"));
+        assert_eq!(frontmatter("# no\n---\na: 1\n---\n"), None);
+        assert_eq!(frontmatter("---\nunclosed\n"), None);
+    }
+
+    #[test]
+    fn test_find_bundle_root() {
+        let dir = crate::source::test_dir("okf-root");
+        std::fs::create_dir_all(dir.join("b/sub")).unwrap();
+        std::fs::write(
+            dir.join("b/index.md"),
+            "---\nokf_version: \"0.3\"\n---\n# B\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b/sub/index.md"), "# Sub\n").unwrap();
+        std::fs::write(dir.join("b/sub/c.md"), "---\ntype: X\n---\n").unwrap();
+        std::fs::write(dir.join("loose.md"), "x").unwrap();
+        assert_eq!(
+            find_bundle_root(&dir.join("b/sub/c.md")),
+            Some(dir.join("b"))
+        );
+        assert_eq!(
+            find_bundle_root(&dir.join("b/index.md")),
+            Some(dir.join("b"))
+        );
+        assert_eq!(find_bundle_root(&dir.join("loose.md")), None);
+        assert_eq!(find_bundle_root(&dir.join("missing.md")), None);
+    }
+}

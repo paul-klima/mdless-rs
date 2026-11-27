@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- OKF (Open Knowledge Format) v0.1–v0.3 support. The frontmatter is
+  collapsed to a summary line with type, title and badges for draft,
+  deprecated (with a followable `superseded_by`), stale (`stale_after`) and
+  the trust tier from current `verified` events; `m` expands it to every
+  `key: value` line. Any other YAML frontmatter gets the same collapsible
+  summary. Piped output shows it expanded.
+- Following links between documents: `Tab` / `Shift+Tab` select a link,
+  `Enter` opens a local markdown file (a directory opens its `index.md`),
+  `Backspace` goes back to the previous document and scroll position, and
+  `#fragment` jumps to the heading. Inside an OKF bundle links are only
+  followed within the bundle root (OKF v0.3 §6); broken, external and
+  outside links show a message. The status bar shows `<bundle>:/path` and
+  the back-stack depth.
+- A directory argument opens its `index.md` (else `README.md`).
+- `samples/okf/`: a small OKF bundle with v0.1, v0.2 and v0.3 concepts.
+
+### Changed
+
+- `Enter` follows the selected link; without a visible selection it still
+  scrolls one line.
+- New dependency: `saphyr` (YAML 1.2) for reading frontmatter.
+
 ## [2.0.0] - 2026-11-12
 
 ### Added
