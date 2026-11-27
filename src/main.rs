@@ -6,26 +6,26 @@ mod help;
 mod highlight;
 mod info;
 mod input;
+mod links;
 #[cfg(feature = "ascii")]
 mod mermaid;
+mod okf;
 mod pager;
 mod parser;
 mod renderer;
 mod search;
+mod source;
 mod style;
 mod table;
 mod termcaps;
 mod theme;
 mod wrap;
 
-use std::io::{self, BufWriter, IsTerminal, Read, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use crossterm::terminal;
-
-/// Maximum input size: 100 MiB. Prevents OOM from huge files or infinite streams.
-const MAX_INPUT_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Width limits for piped (non-TTY) output.
 const MIN_PIPE_WIDTH: usize = 20;
@@ -33,13 +33,6 @@ const MAX_PIPE_WIDTH: usize = 1000;
 const DEFAULT_PIPE_WIDTH: usize = 80;
 
 const TRUNCATED_WARNING: &str = "warning: input truncated at 100 MiB";
-
-/// Input text plus where it came from.
-struct Input {
-    text: String,
-    name: Option<String>,
-    truncated: bool,
-}
 
 fn main() -> ExitCode {
     match run() {
@@ -103,10 +96,8 @@ fn run() -> Result<ExitCode> {
         });
         // Plain text: the mono theme keeps the text markers (back-ticks,
         // gutters) and links keep their URL.
-        let options = parser::RenderOptions {
-            theme: &theme::Theme::mono(),
-            hyperlinks: false,
-        };
+        let mono = theme::Theme::mono();
+        let options = parser::RenderOptions::plain(&mono);
         let doc_lines = parser::render_with(&input.text, width, diagram_renderer.as_ref(), options);
         return match write_plain(&doc_lines) {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
@@ -120,9 +111,9 @@ fn run() -> Result<ExitCode> {
     let mut pager = pager::Pager::new(
         input.text,
         input.name.as_deref(),
+        input.path,
         &caps,
-        width,
-        height,
+        (width, height),
         diagram_renderer,
     );
     if input.truncated {
@@ -149,80 +140,21 @@ fn detect_caps(query: bool) -> termcaps::Caps {
     caps
 }
 
-fn read_input(args: &cli::Args) -> Result<Input> {
+fn read_input(args: &cli::Args) -> Result<source::Source> {
     if let Some(path) = args.input_path() {
-        let name = path.display().to_string();
-        let file = std::fs::File::open(path).with_context(|| name.clone())?;
-        let metadata = file.metadata().with_context(|| name.clone())?;
-        if metadata.is_dir() {
-            anyhow::bail!("{name}: is a directory");
-        }
-        if metadata.is_file() && metadata.len() > MAX_INPUT_BYTES {
-            anyhow::bail!(
-                "{name}: file too large ({} bytes, limit {MAX_INPUT_BYTES} bytes)",
-                metadata.len()
-            );
-        }
-        let (text, truncated) = read_limited(file).with_context(|| name.clone())?;
-        Ok(Input {
-            text,
-            name: Some(name),
-            truncated,
-        })
+        source::read_file(path)
     } else {
         let stdin = io::stdin();
         if args.file.is_none() && stdin.is_terminal() {
             cli::usage_error("no input: give a markdown file, or pipe markdown into stdin");
         }
-        let (text, truncated) = read_limited(stdin.lock()).context("standard input")?;
-        Ok(Input {
+        let (text, truncated) = source::read_limited(stdin.lock()).context("standard input")?;
+        Ok(source::Source {
             text,
             name: None,
+            path: None,
             truncated,
         })
-    }
-}
-
-/// Read at most [`MAX_INPUT_BYTES`]; returns the (lossily decoded) text and
-/// whether the input was longer and therefore truncated.
-fn read_limited(reader: impl Read) -> io::Result<(String, bool)> {
-    let mut buf = Vec::new();
-    reader.take(MAX_INPUT_BYTES + 1).read_to_end(&mut buf)?;
-    let truncated = buf.len() as u64 > MAX_INPUT_BYTES;
-    if truncated {
-        buf.truncate(usize::try_from(MAX_INPUT_BYTES).unwrap_or(usize::MAX));
-        trim_partial_utf8_tail(&mut buf);
-    }
-    Ok((decode_lossy(buf), truncated))
-}
-
-/// Decode UTF-8, replacing invalid sequences with U+FFFD instead of failing.
-fn decode_lossy(buf: Vec<u8>) -> String {
-    String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-/// Drop an incomplete multi-byte UTF-8 sequence at the end of `buf` (left
-/// over from cutting the input at a byte limit).
-fn trim_partial_utf8_tail(buf: &mut Vec<u8>) {
-    let len = buf.len();
-    // The lead byte of the last sequence is at most 4 bytes back.
-    for back in 1..=len.min(4) {
-        let Some(&b) = buf.get(len - back) else {
-            return;
-        };
-        if b & 0xC0 == 0x80 {
-            continue; // continuation byte
-        }
-        let needed = match b {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => 1,
-        };
-        if needed > back {
-            buf.truncate(len - back);
-        }
-        return;
     }
 }
 
@@ -255,44 +187,6 @@ fn write_plain(lines: &[style::StyledLine]) -> io::Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_trim_partial_utf8_tail() {
-        let mut v = "aé".as_bytes().to_vec();
-        v.pop(); // cut inside 'é'
-        trim_partial_utf8_tail(&mut v);
-        assert_eq!(v, b"a");
-
-        let mut v = "a日".as_bytes().to_vec();
-        v.pop();
-        trim_partial_utf8_tail(&mut v);
-        assert_eq!(v, b"a");
-
-        let mut v = "a日".as_bytes().to_vec();
-        trim_partial_utf8_tail(&mut v);
-        assert_eq!(v, "a日".as_bytes());
-
-        let mut v = b"ab".to_vec();
-        trim_partial_utf8_tail(&mut v);
-        assert_eq!(v, b"ab");
-
-        let mut v: Vec<u8> = Vec::new();
-        trim_partial_utf8_tail(&mut v);
-        assert!(v.is_empty());
-    }
-
-    #[test]
-    fn test_decode_lossy() {
-        assert_eq!(decode_lossy(b"caf\xe9".to_vec()), "caf\u{fffd}");
-        assert_eq!(decode_lossy(b"ok".to_vec()), "ok");
-    }
-
-    #[test]
-    fn test_read_limited_small() {
-        let (text, truncated) = read_limited(&b"# hi\n"[..]).unwrap();
-        assert_eq!(text, "# hi\n");
-        assert!(!truncated);
-    }
 
     #[test]
     fn test_piped_width() {

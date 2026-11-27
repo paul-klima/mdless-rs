@@ -11,7 +11,7 @@ const KEY_COLUMN: usize = 30;
 /// empty key a blank line.
 const ENTRIES: &[(&str, &str)] = &[
     ("Navigation", ""),
-    ("j / Down / Enter / C-e / C-n", "Scroll down one line"),
+    ("j / Down / C-e / C-n", "Scroll down one line (Enter too)"),
     ("k / Up / C-y / C-p", "Scroll up one line"),
     ("d / C-d", "Half page down"),
     ("u / C-u", "Half page up"),
@@ -29,6 +29,12 @@ const ENTRIES: &[(&str, &str)] = &[
     ("In prompt: Enter", "Search (empty: repeat last)"),
     ("In prompt: Esc / C-c", "Cancel"),
     ("In prompt: C-u / C-w", "Clear line / delete word"),
+    ("", ""),
+    ("Links & frontmatter", ""),
+    ("Tab / S-Tab", "Select next / previous link"),
+    ("Enter", "Follow the selected link"),
+    ("Backspace", "Back to the previous document"),
+    ("m", "Collapse / expand the frontmatter"),
     ("", ""),
     ("Other", ""),
     ("h / H / ?", "Toggle this help"),

@@ -9,7 +9,11 @@ pub const THEME_ENV: &str = "MDLESS_THEME";
 
 const AFTER_HELP: &str = "\
 Keys: j/k scroll, Space/b page, g/G top/bottom, ]/[ headings, / search,
-      n/N next/prev match, h or ? help, q quit.
+      n/N next/prev match, Tab/Enter select and follow a link, Backspace
+      back, m collapse/expand the frontmatter, h or ? help, q quit.
+
+A directory opens its index.md (else README.md). Inside an OKF bundle (a
+root index.md with okf_version) links are only followed within the bundle.
 
 When stdout is not a terminal, the rendered document is written as plain text.
 
@@ -35,7 +39,7 @@ Examples:
     after_help = AFTER_HELP
 )]
 pub struct Args {
-    /// Markdown file to display (`-` or omitted: read standard input)
+    /// Markdown file or directory to display (`-` or omitted: read standard input)
     pub file: Option<PathBuf>,
 
     /// Colour theme

@@ -25,6 +25,15 @@ pub enum Action {
     PrevMatch,
     NextHeading,
     PrevHeading,
+    /// Tab: select the next link (Shift-Tab: the previous one).
+    NextLink,
+    PrevLink,
+    /// Enter: follow the selected link if it is visible, else scroll down.
+    FollowLink,
+    /// Backspace: back to the previous document.
+    Back,
+    /// `m`: collapse or expand the frontmatter.
+    ToggleFrontmatter,
     /// Open help (normal mode) or close it (help mode).
     ToggleHelp,
     /// Esc in normal mode: clear search highlight, count and message.
@@ -121,6 +130,11 @@ const fn map_normal(key: Key) -> Action {
         Key::Char(']') => Action::NextHeading,
         Key::Char('[') => Action::PrevHeading,
         Key::Char('h' | 'H' | '?') => Action::ToggleHelp,
+        Key::Char('m') => Action::ToggleFrontmatter,
+        Key::Other(KeyCode::Tab) => Action::NextLink,
+        Key::Other(KeyCode::BackTab) => Action::PrevLink,
+        Key::Other(KeyCode::Enter) => Action::FollowLink,
+        Key::Other(KeyCode::Backspace) => Action::Back,
         Key::Other(KeyCode::Esc) => Action::Escape,
         other => map_motion(other),
     }
@@ -190,7 +204,7 @@ mod tests {
     fn test_normal_scroll() {
         assert_eq!(normal(&ch('j')), Action::ScrollDown(1));
         assert_eq!(normal(&ch('k')), Action::ScrollUp(1));
-        assert_eq!(normal(&key(KeyCode::Enter)), Action::ScrollDown(1));
+        assert_eq!(normal(&key(KeyCode::Enter)), Action::FollowLink);
         assert_eq!(normal(&ctrl('e')), Action::ScrollDown(1));
         assert_eq!(normal(&ctrl('y')), Action::ScrollUp(1));
         assert_eq!(normal(&ctrl('n')), Action::ScrollDown(1));
@@ -241,6 +255,21 @@ mod tests {
         assert_eq!(normal(&ch('[')), Action::PrevHeading);
         assert_eq!(normal(&ch('5')), Action::Digit(5));
         assert_eq!(normal(&ch('0')), Action::Digit(0));
+    }
+
+    #[test]
+    fn test_link_and_frontmatter_keys() {
+        assert_eq!(normal(&key(KeyCode::Tab)), Action::NextLink);
+        assert_eq!(normal(&key(KeyCode::BackTab)), Action::PrevLink);
+        assert_eq!(normal(&key(KeyCode::Enter)), Action::FollowLink);
+        assert_eq!(normal(&key(KeyCode::Backspace)), Action::Back);
+        assert_eq!(normal(&ch('m')), Action::ToggleFrontmatter);
+        // In help, Enter still scrolls and the link keys do nothing.
+        assert_eq!(
+            map_event(&key(KeyCode::Enter), InputMode::Help),
+            Action::ScrollDown(1)
+        );
+        assert_eq!(map_event(&key(KeyCode::Tab), InputMode::Help), Action::None);
     }
 
     #[test]

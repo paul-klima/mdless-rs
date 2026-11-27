@@ -38,6 +38,13 @@ box-drawing text that works in any terminal, over SSH, and in `tmux`.
 - Code blocks drawn as panels with a language label, syntax-highlighted via
   syntect with colours muted toward the text colour
 - Search with match highlighting (literal, smart-case), heading navigation with `[` / `]`
+- **Follow links between documents**: `Tab` selects a link, `Enter` opens a
+  local markdown file (or a directory's `index.md`), `Backspace` goes back
+- **Frontmatter and OKF**: YAML frontmatter is collapsed to one summary line
+  (`m` expands it). For [OKF](https://github.com/open-knowledge-format/open-knowledge-format)
+  v0.1–v0.3 documents the line shows type, title and badges for draft,
+  deprecated (with a followable `superseded_by`), stale (`stale_after`) and
+  the trust tier (`verified`); see [OKF bundles](#okf-bundles)
 - Word wrap with proper Unicode support
 - Tables with box-drawing borders
 - Blockquotes and GitHub alerts (`> [!NOTE]`, …) with a thin gutter
@@ -199,7 +206,32 @@ mdless-rs --info        # show detected terminal info, theme and compiled featur
 ```
 
 When stdout is not a terminal (e.g. `mdless-rs file.md | head`), the document
-is rendered once and printed without the pager.
+is rendered once and printed without the pager (with the frontmatter expanded).
+
+A directory opens its `index.md` (else `README.md`): `mdless-rs samples/okf`.
+
+### OKF bundles
+
+An [OKF](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md)
+bundle is a directory of markdown files with YAML frontmatter whose root
+`index.md` declares `okf_version`. mdless-rs reads OKF v0.1, v0.2 and v0.3:
+
+- The collapsed frontmatter line shows `type · title`, `OKF vX.Y` for a bundle
+  root, and badges: `[draft]`, `[deprecated] → <superseded_by>`, an unknown
+  `status`, `[stale: check again]` (or `[stale_after malformed]`) and the trust
+  tier (`unverified`, `machine-confirmed`, `human-reviewed`). Only
+  verifications at or after `generated.at` count (v0.1: `timestamp`).
+- Links follow the v0.3 rules: `/path` from the bundle root, anything else from
+  the file's directory, `#fragment` jumps to a heading. Links that leave the
+  bundle root (also through `..` or symlinks) are not followed. Broken links
+  only show a message. Outside a bundle every local markdown link can be
+  followed.
+- Path fields in the expanded frontmatter (`superseded_by`, `resource`,
+  `sources[].resource`, `computation`) are links too.
+- The status bar shows the document as `<bundle>:/path` and the depth of the
+  back stack (`‹2`).
+
+Try it with the sample bundle: `mdless-rs samples/okf`.
 
 ## Themes
 
@@ -248,7 +280,7 @@ Most motion keys accept a count prefix, like `less`/vi: `5j`, `3n`, `2]`, and `5
 
 | Key | Action |
 |-----|--------|
-| j / Down / Enter / Ctrl+E / Ctrl+N | Scroll down one line |
+| j / Down / Ctrl+E / Ctrl+N | Scroll down one line (Enter too, unless a link is selected) |
 | k / Up / Ctrl+Y / Ctrl+P | Scroll up one line |
 | d / Ctrl+D | Half page down |
 | u / Ctrl+U | Half page up |
@@ -259,7 +291,11 @@ Most motion keys accept a count prefix, like `less`/vi: `5j`, `3n`, `2]`, and `5
 | ] / [ | Next / previous heading |
 | / | Start search (empty Enter repeats the last search) |
 | n / N | Next / previous match, starting from the visible screen |
-| Esc | Clear search highlighting / close help |
+| Tab / Shift+Tab | Select the next / previous link (its target shows in the status bar) |
+| Enter | Follow the selected link |
+| Backspace | Back to the previous document (and its scroll position) |
+| m | Collapse / expand the frontmatter |
+| Esc | Clear search highlighting and link selection / close help |
 | h / ? / H | Toggle help (j/k scroll it; Esc or q closes it) |
 | Ctrl+L | Redraw the screen |
 | Ctrl+Z | Suspend (resume with `fg`) |
