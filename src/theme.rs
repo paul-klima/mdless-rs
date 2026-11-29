@@ -1178,6 +1178,31 @@ mod tests {
         }
     }
 
+    /// Hidden-character markers keep their colour on a code panel (which
+    /// replaces their background) and on the page.
+    #[test]
+    fn test_hidden_marker_readable_everywhere() {
+        for theme in [
+            Theme::dark(),
+            Theme::light(),
+            Theme::derived(ThemeName::Auto, MID_GREY, BLACK),
+            Theme::derived(ThemeName::Auto, BLACK, WHITE),
+        ] {
+            let c = rgb_of(theme.hidden).expect("hidden has a colour");
+            let panel = theme.code_bg.and_then(Rgb::from_color).expect("panel");
+            for bg in [panel, theme.bg.expect("bg")] {
+                assert!(
+                    contrast(c, bg) >= MIN_CONTRAST,
+                    "{}: {c} on {bg}",
+                    theme.name
+                );
+            }
+        }
+        for theme in [Theme::ansi(), Theme::mono(), Theme::classic()] {
+            assert_ne!(theme.hidden, PLAIN, "{}", theme.name);
+        }
+    }
+
     #[test]
     fn test_roles_contrast_on_their_own_background() {
         assert_role_backgrounds(&Theme::dark());

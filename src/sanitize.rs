@@ -68,6 +68,8 @@ pub const fn class(c: char) -> Class {
 const ZWNJ: char = '\u{200C}';
 const ZWJ: char = '\u{200D}';
 const BLACK_FLAG: char = '\u{1F3F4}';
+/// Combining enclosing keycap: `1` VS16 KEYCAP is 1️⃣.
+const KEYCAP: char = '\u{20E3}';
 const CANCEL_TAG: char = '\u{E007F}';
 
 const fn is_variation_selector(c: char) -> bool {
@@ -99,7 +101,7 @@ fn legit(prev: Option<char>, c: char, next: Option<char>) -> bool {
     match c {
         ZWJ | ZWNJ => joinable(prev) && joinable(next),
         _ if is_variation_selector(c) => prev.is_some_and(|p| {
-            matches!(p, '0'..='9' | '#' | '*')
+            (matches!(p, '0'..='9' | '#' | '*') && next == Some(KEYCAP))
                 || (!p.is_ascii() && !p.is_whitespace() && class(p) == Class::Safe)
         }),
         _ => false,
@@ -442,6 +444,8 @@ mod tests {
             ("\u{9B}2J", "⟨CSI⟩2J"),
             ("a\u{E01EF}", "a⟨VS256⟩"),
             ("a\u{FE0F}", "a⟨VS16⟩"),
+            ("6\u{FE0F}y", "6⟨VS16⟩y"),
+            ("> \u{FE0F}", "> ⟨VS16⟩"),
             ("pay\u{200D}pal", "pay⟨ZWJ⟩pal"),
             ("\u{200D}👩", "⟨ZWJ⟩👩"),
             ("👩\u{200D}", "👩⟨ZWJ⟩"),
