@@ -186,6 +186,11 @@ fn compose_prompt(query: &str, width: usize) -> (String, usize) {
     (text, cursor_col)
 }
 
+/// `1 hidden character`, `4 hidden characters`.
+fn hidden_count_text(n: usize) -> String {
+    format!("{n} hidden character{}", if n == 1 { "" } else { "s" })
+}
+
 // ---------------------------------------------------------------------------
 // Line drawing (pure)
 // ---------------------------------------------------------------------------
@@ -696,6 +701,11 @@ pub struct Pager {
     /// Drops late answers to the start-up colour query (armed only when it
     /// got no answer in time).
     replies: input::ReplyFilter,
+    /// Hidden characters are drawn as markers (`i` toggles; for every
+    /// document). Off, they are removed; never written raw.
+    hidden_markers: bool,
+    /// Hidden characters in the current document.
+    hidden: usize,
 }
 
 impl Pager {
@@ -743,8 +753,11 @@ impl Pager {
                 caps.colors == crate::termcaps::ColorQuery::NoAnswer,
                 std::time::Instant::now(),
             ),
+            hidden_markers: true,
+            hidden: 0,
         };
         pager.rebuild();
+        pager.announce_hidden();
         pager
     }
 
@@ -779,7 +792,7 @@ impl Pager {
             frontmatter: self.frontmatter,
             now: crate::okf::now(),
             highlight_time: Some(crate::highlight::MAX_HIGHLIGHT_TIME),
-            hidden_markers: true,
+            hidden_markers: self.hidden_markers,
         };
         let rendered =
             crate::parser::render_doc(&self.markdown, width, self.renderer.as_ref(), options);
@@ -790,6 +803,44 @@ impl Pager {
         self.headings = rendered.headings.iter().map(|h| h.line).collect();
         self.anchors = heading_anchors(&rendered.headings);
         self.links = link_lines(&self.document);
+        self.hidden = rendered.hidden;
+    }
+
+    /// Warn about hidden characters in a document that was just opened.
+    fn announce_hidden(&mut self) {
+        if self.hidden > 0 {
+            let action = if self.hidden_markers { "hide" } else { "show" };
+            self.set_message(format!(
+                "⚠ {} (i: {action} markers)",
+                hidden_count_text(self.hidden)
+            ));
+        }
+    }
+
+    /// `i`: show or hide the markers for hidden characters.
+    #[allow(clippy::integer_division)]
+    fn toggle_hidden_markers(&mut self) {
+        self.hidden_markers = !self.hidden_markers;
+        let old_total = self.document.lines.len().max(1);
+        let old_offset = self.scroll_offset;
+        let current_visible = self.current_match_visible();
+        self.rebuild();
+        // Markers change the wrapping: keep the proportional position.
+        let new_total = self.document.lines.len().max(1);
+        self.scroll_offset = if new_total == old_total {
+            old_offset
+        } else {
+            old_offset.saturating_mul(new_total) / old_total
+        }
+        .min(self.max_scroll());
+        self.refresh_search(current_visible);
+        let state = if self.hidden_markers { "on" } else { "off" };
+        let message = match (self.hidden, self.hidden_markers) {
+            (0, _) => format!("No hidden characters (markers {state})"),
+            (n, true) => format!("Markers shown: {}", hidden_count_text(n)),
+            (n, false) => format!("Markers hidden: {} removed (i: show)", hidden_count_text(n)),
+        };
+        self.set_message(message);
     }
 
     fn event_loop(
@@ -962,6 +1013,7 @@ impl Pager {
             }
             Action::Back => self.back(),
             Action::ToggleFrontmatter => self.toggle_frontmatter(),
+            Action::ToggleHiddenMarkers => self.toggle_hidden_markers(),
             Action::StartSearch => {
                 self.mode = InputMode::Search;
                 self.search_input.clear();
@@ -1288,6 +1340,7 @@ impl Pager {
         self.history.push(page);
         self.search_state = None;
         self.rebuild();
+        self.announce_hidden();
         if source.truncated {
             self.set_message(crate::source::truncated_warning());
         }
@@ -1493,15 +1546,27 @@ impl Pager {
             )
         });
         let pending;
+        // While markers are off, a reminder that the text has hidden characters.
+        let warn = if !self.hidden_markers && self.hidden > 0 {
+            format!("⚠{} ", self.hidden)
+        } else {
+            String::new()
+        };
         let (left, is_message) = match (&self.message, self.count) {
             (Some(m), _) => (m.as_str(), true),
             (None, Some(c)) => {
                 pending = format!("{c}");
                 (pending.as_str(), true)
             }
-            (None, None) if self.history.is_empty() => (self.display_name.as_str(), false),
+            (None, None) if self.history.is_empty() && warn.is_empty() => {
+                (self.display_name.as_str(), false)
+            }
+            (None, None) if self.history.is_empty() => {
+                pending = format!("{warn}{}", self.display_name);
+                (pending.as_str(), false)
+            }
             (None, None) => {
-                pending = format!("‹{} {}", self.history.len(), self.display_name);
+                pending = format!("{warn}‹{} {}", self.history.len(), self.display_name);
                 (pending.as_str(), false)
             }
         };
@@ -2107,6 +2172,128 @@ mod tests {
             p.message.as_deref(),
             Some("Links cannot be followed from standard input")
         );
+    }
+
+    // -- hidden characters --
+
+    fn doc_text(p: &Pager) -> String {
+        p.document
+            .lines
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn test_hidden_chars_warning_toggle_and_indicator() {
+        let md = format!("a\u{200B}b \u{202E}c\n\n{}", long_doc(40));
+        let mut p = pager(&md, 60, 10);
+        assert_eq!(p.hidden, 2);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("⚠ 2 hidden characters (i: hide markers)")
+        );
+        assert!(doc_text(&p).contains("a⟨ZWSP⟩b ⟨RLO⟩c"));
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(frame.contains("⟨ZWSP⟩"));
+        assert!(!frame.contains('\u{200B}') && !frame.contains('\u{202E}'));
+
+        p.handle_action(&Action::ScrollDown(10));
+        p.handle_action(&Action::ToggleHiddenMarkers);
+        assert!(!p.hidden_markers);
+        assert!(doc_text(&p).contains("ab c"));
+        assert!(!doc_text(&p).contains('⟨'));
+        assert_eq!(p.scroll_offset, 10);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("Markers hidden: 2 hidden characters removed (i: show)")
+        );
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(!frame.contains('\u{200B}') && !frame.contains('\u{202E}'));
+        // Without a message, a persistent indicator.
+        p.message = None;
+        assert!(
+            p.status_line().text.starts_with(" ⚠2 doc.md"),
+            "{:?}",
+            p.status_line()
+        );
+
+        p.handle_action(&Action::ToggleHiddenMarkers);
+        assert!(p.hidden_markers);
+        assert!(doc_text(&p).contains("a⟨ZWSP⟩b"));
+        assert_eq!(
+            p.message.as_deref(),
+            Some("Markers shown: 2 hidden characters")
+        );
+        p.message = None;
+        assert!(p.status_line().text.starts_with(" doc.md"));
+    }
+
+    #[test]
+    fn test_no_hidden_chars_no_warning() {
+        let mut p = pager("plain 👩\u{200D}💻 text", 60, 10);
+        assert_eq!(p.hidden, 0);
+        assert!(p.message.is_none());
+        p.handle_action(&Action::ToggleHiddenMarkers);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("No hidden characters (markers off)")
+        );
+        p.message = None;
+        assert!(p.status_line().text.starts_with(" doc.md"));
+        assert_eq!(p.hidden, 0);
+    }
+
+    #[test]
+    fn test_hidden_count_per_document() {
+        let dir = crate::source::test_dir("pager-hidden");
+        std::fs::write(dir.join("a.md"), "# A\n\n[b](b.md)\n").unwrap();
+        std::fs::write(dir.join("b.md"), "# B\n\nx\u{2060}y\n").unwrap();
+        let mut p = open_pager(&dir.join("a.md"), 60, 10);
+        assert_eq!(p.hidden, 0);
+        assert!(p.message.is_none());
+        p.handle_action(&Action::ToggleHiddenMarkers);
+        select_link(&mut p, "b.md");
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.hidden, 1);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("⚠ 1 hidden character (i: show markers)")
+        );
+        // Markers stay off for the new document.
+        assert!(doc_text(&p).contains("xy"));
+        p.handle_action(&Action::Back);
+        assert_eq!(p.hidden, 0);
+        p.message = None;
+        assert!(!p.status_line().text.contains('⚠'));
+    }
+
+    #[test]
+    fn test_decoded_fragment_sanitized_in_status() {
+        let mut p = pager(
+            "[jump](#a%E2%80%8B%E2%81%A0%1B%5D0%3Bx%07)\n\n# A\n",
+            80,
+            10,
+        );
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.message.as_deref(), Some("No heading #a???]0;x?"));
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(frame.contains("No heading #a???]0;x?"));
+        assert!(!frame.contains('\u{200B}') && !frame.contains('\u{2060}'));
+        assert!(!frame.contains('\x07'));
+    }
+
+    #[test]
+    fn test_output_drops_control_chars() {
+        let mut p = pager("x", 40, 4);
+        p.document.lines = vec![StyledLine::new(vec![StyledSpan::plain(
+            "a\x07b\u{9b}c\x1b",
+        )])];
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(frame.contains("abc"));
+        assert!(!frame.contains('\x07') && !frame.contains('\u{9b}'));
     }
 
     #[test]
