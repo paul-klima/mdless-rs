@@ -18,10 +18,10 @@
 //!
 //! Legitimate uses are kept as they are, decided from the context:
 //! ZWJ/ZWNJ between two non-Latin characters (emoji sequences such as 👩‍💻,
-//! Persian and Indic joiners), variation selectors after a non-ASCII base
-//! or a keycap base (❤️, 1️⃣), tag characters inside a real 🏴
-//! subdivision flag (`[0-9a-z]`, 2–6 long), the CR of a CRLF line ending
-//! (dropped silently), TAB and LF.
+//! Persian and Indic joiners), variation selectors after a matching base
+//! (emoji ❤️, keycap 1️⃣, ideograph 葛󠄀, standardized variant), tag
+//! characters inside a real 🏴 subdivision flag (`[0-9a-z]`, 2–6 long),
+//! the CR of a CRLF line ending (dropped silently), TAB and LF.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -101,12 +101,56 @@ fn joinable(c: Option<char>) -> bool {
 fn legit(prev: Option<char>, c: char, next: Option<char>) -> bool {
     match c {
         ZWJ | ZWNJ => joinable(prev) && joinable(next),
-        _ if is_variation_selector(c) => prev.is_some_and(|p| {
-            (matches!(p, '0'..='9' | '#' | '*') && next == Some(KEYCAP))
-                || (!p.is_ascii() && !p.is_whitespace() && class(p) == Class::Safe)
+        '\u{FE0E}' | '\u{FE0F}' => prev.is_some_and(|p| {
+            (matches!(p, '0'..='9' | '#' | '*') && next == Some(KEYCAP)) || emoji_base(p)
         }),
+        '\u{FE00}'..='\u{FE0D}' => prev.is_some_and(standardized_base),
+        '\u{E0100}'..='\u{E01EF}' => prev.is_some_and(ideograph),
         _ => false,
     }
+}
+
+/// A character with an emoji or text presentation (VS15/VS16): the
+/// `Extended_Pictographic` blocks and the text symbols that have one.
+const fn emoji_base(c: char) -> bool {
+    matches!(c,
+        '\u{A9}' | '\u{AE}' | '\u{203C}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
+        | '\u{2190}'..='\u{21FF}'      // arrows
+        | '\u{2300}'..='\u{23FF}'      // miscellaneous technical
+        | '\u{24C2}'
+        | '\u{25A0}'..='\u{27BF}'      // geometric shapes, symbols, dingbats
+        | '\u{2934}' | '\u{2935}'
+        | '\u{2B00}'..='\u{2BFF}'      // miscellaneous symbols and arrows
+        | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}'
+        | '\u{1F000}'..='\u{1FAFF}') // emoji blocks
+}
+
+/// A base of a standardized variation sequence (VS1–VS14): mathematical
+/// symbols, CJK punctuation and compatibility ideographs, Myanmar,
+/// Phags-pa, Manichaean, Egyptian hieroglyphs.
+const fn standardized_base(c: char) -> bool {
+    ideograph(c)
+        || matches!(c,
+            '\u{1000}'..='\u{109F}'
+            | '\u{2200}'..='\u{22FF}'
+            | '\u{2A00}'..='\u{2AFF}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{A840}'..='\u{A87F}'
+            | '\u{A9E0}'..='\u{A9FF}'
+            | '\u{AA60}'..='\u{AA7F}'
+            | '\u{FF00}'..='\u{FF60}'
+            | '\u{10AC0}'..='\u{10AFF}'
+            | '\u{13000}'..='\u{1345F}')
+}
+
+/// A CJK ideograph (the bases of ideographic variation sequences,
+/// VS17–VS256).
+const fn ideograph(c: char) -> bool {
+    matches!(c,
+        '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{20000}'..='\u{3FFFF}')
 }
 
 /// A real subdivision flag (England, Scotland, …): `🏴`, a subdivision
@@ -521,6 +565,57 @@ mod tests {
         s.chars()
             .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn test_variation_selectors_need_a_matching_base() {
+        // Legitimate: emoji and text-symbol presentation, keycaps,
+        // ideographic variation sequences, standardized variants.
+        for text in [
+            "❤\u{FE0F}",
+            "✔\u{FE0F}",
+            "1\u{FE0F}\u{20E3}",
+            "葛\u{E0100}",
+            "𠀋\u{E0101}",
+            "\u{A9}\u{FE0F}",
+            "\u{AE}\u{FE0E}",
+            "\u{2122}\u{FE0F}",
+            "\u{2194}\u{FE0F}",
+            "☺\u{FE0E}",
+            "😀\u{FE0E}",
+            "\u{2229}\u{FE00}",
+            "\u{1000}\u{FE00}",
+            "\u{3001}\u{FE00}",
+            "\u{FA00}\u{E0100}",
+        ] {
+            assert_eq!(count(text), 0, "{text:?}");
+            assert_eq!(shown(text), text, "{text:?}");
+        }
+        // Smuggling one byte per base character: marked and counted.
+        let payload = "rm -rf ~";
+        let smuggled: String = payload
+            .bytes()
+            .flat_map(|b| ['—', char::from_u32(0xE0100 + u32::from(b) - 16).unwrap()])
+            .collect();
+        let text = format!("Text {smuggled} end");
+        assert_eq!(count(&text), payload.len());
+        assert!(shown(&text).starts_with("Text —⟨VS115⟩—⟨VS110⟩"));
+        for text in [
+            "é\u{E0110}",
+            "Ж\u{E0100}",
+            "日\u{FE0F}",
+            "—\u{FE0F}",
+            "é\u{FE0E}",
+            "—\u{FE00}",
+            "❤\u{FE00}",
+            "😀\u{FE05}",
+            "a\u{FE0F}",
+            "葛\u{FE0F}\u{E0100}",
+            "❤\u{FE0F}\u{FE0F}",
+        ] {
+            assert!(count(text) >= 1, "{text:?}");
+            assert!(shown(text).contains("⟨VS"), "{text:?}");
+        }
     }
 
     #[test]
