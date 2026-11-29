@@ -175,6 +175,17 @@ fn raw_host(url: &str) -> Option<&str> {
         .filter(|h| !h.is_empty())
 }
 
+/// True if the target hides its real host: userinfo (`user@host`) or a `\`
+/// in the authority, or a non-ASCII or percent-encoded host.
+pub fn deceptive_host(url: &str) -> bool {
+    let url = url.trim();
+    let tricky_authority = url.split_once("://").is_some_and(|(_, rest)| {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        rest.get(..end).is_some_and(|a| a.contains(['@', '\\']))
+    }) && authority(url).is_some();
+    tricky_authority || raw_host(url).is_some_and(|h| !h.is_ascii() || h.contains('%'))
+}
+
 /// Lowercase, without a trailing dot and a leading `www.`.
 fn normalize_host(host: &str) -> String {
     let lower = host.to_lowercase();

@@ -2776,6 +2776,25 @@ mod tests {
     }
 
     #[test]
+    fn test_deceptive_targets_are_not_hyperlinks() {
+        let theme = Theme::dark();
+        for (md, shown) in [
+            (
+                "[Login](https://bank.example:x@evil.example/)",
+                "Login (https://bank.example:x@evil.example/)",
+            ),
+            (
+                "[https://bank.example](https://b\u{430}nk.example/)",
+                "https://bank.example (https://b\u{430}nk.example/)",
+            ),
+        ] {
+            let doc = render_theme(md, 100, &theme, true);
+            assert_eq!(plain_lines(&doc)[0], shown);
+            assert!(doc[0].spans.iter().all(|s| s.link.is_none()), "{md}");
+        }
+    }
+
+    #[test]
     fn test_email_autolink_gets_mailto() {
         let doc = render_theme("<a@b.org>", 80, &Theme::dark(), true);
         let line = &doc[0];
