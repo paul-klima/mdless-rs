@@ -72,6 +72,8 @@ const BLACK_FLAG: char = '\u{1F3F4}';
 /// Combining enclosing keycap: `1` VS16 KEYCAP is 1️⃣.
 const KEYCAP: char = '\u{20E3}';
 const CANCEL_TAG: char = '\u{E007F}';
+/// The start of the marker for decoded tag text.
+const TAG_MARKER: &str = "⟨hidden text: “";
 
 const fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
@@ -266,7 +268,7 @@ fn marker(group: &[char]) -> String {
         // Typographic quotes: the decoded text is ASCII, so it cannot end
         // the quote, and it needs no escaping.
         let decoded: String = group.iter().filter_map(|&c| tag_ascii(c)).collect();
-        return format!("⟨hidden text: “{decoded}”⟩");
+        return format!("{TAG_MARKER}{decoded}”⟩");
     }
     let mut out = String::from("⟨");
     match name(first) {
@@ -355,7 +357,8 @@ pub fn strip(text: &str) -> Cow<'_, str> {
 }
 
 /// Document text with markers in place of hidden characters, as plain text
-/// (diagram labels).
+/// (tests; diagrams use [`with_diagram_markers`]).
+#[cfg(test)]
 pub fn with_markers(text: &str) -> Cow<'_, str> {
     if text.chars().all(|c| class(c) == Class::Safe) {
         return Cow::Borrowed(text);
@@ -366,6 +369,27 @@ pub fn with_markers(text: &str) -> Cow<'_, str> {
             .map(|p| match p {
                 Piece::Text(t) => t.as_ref(),
                 Piece::Hidden { marker, .. } => marker.as_str(),
+            })
+            .collect(),
+    )
+}
+
+/// Document text with markers for diagram source: every hidden run as a
+/// marker, but tag text is not decoded (`⟨hidden text ×N⟩`), so
+/// hidden text can never become diagram syntax.
+pub fn with_diagram_markers(text: &str) -> Cow<'_, str> {
+    if text.chars().all(|c| class(c) == Class::Safe) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        pieces(text)
+            .into_iter()
+            .map(|p| match p {
+                Piece::Text(t) => t,
+                Piece::Hidden { marker, count } if marker.starts_with(TAG_MARKER) => {
+                    Cow::Owned(format!("⟨hidden text ×{count}⟩"))
+                }
+                Piece::Hidden { marker, .. } => Cow::Owned(marker),
             })
             .collect(),
     )
@@ -640,6 +664,22 @@ mod tests {
             assert_eq!(count(&fake), code.len() + 1, "{code}");
             assert!(shown(&fake).contains("hidden text"), "{code}");
         }
+    }
+
+    #[test]
+    fn test_diagram_markers_do_not_decode() {
+        let tags: String = "] --> Z[Approved"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+            .collect();
+        let text = format!("A[Start{tags}] \u{200B}");
+        assert_eq!(
+            with_diagram_markers(&text),
+            "A[Start⟨hidden text ×16⟩] ⟨ZWSP⟩"
+        );
+        assert!(matches!(with_diagram_markers("A --> B"), Cow::Borrowed(_)));
+        let flag = "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+        assert_eq!(with_diagram_markers(flag), flag);
     }
 
     #[test]

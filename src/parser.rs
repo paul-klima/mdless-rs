@@ -1148,11 +1148,12 @@ impl<'a> Renderer<'a> {
         let (source, _) = width::expand_tabs(&buf, 0);
         let lang = code.lang.as_str();
 
-        // Diagrams get the markers as plain label text.
+        // Diagrams get the markers as plain label text, tag text not
+        // decoded (it would become diagram syntax).
         let show = self.marks.show;
         let diagram_source = || {
             if show {
-                sanitize::with_markers(&source)
+                sanitize::with_diagram_markers(&source)
             } else {
                 sanitize::strip(&source)
             }
@@ -2821,6 +2822,14 @@ mod tests {
                 let md = make(&c.to_string());
                 let on = render_marks(&md, 200, true, renderer.as_ref());
                 let text = doc_plain_text(&on.lines);
+                // A diagram does not decode tag text (it would become
+                // syntax); a block that is no diagram is shown as code.
+                let opaque = name == "mermaid label" && marker.starts_with("⟨hidden text");
+                let marker = if opaque {
+                    "⟨hidden text ×1⟩"
+                } else {
+                    marker
+                };
                 assert!(
                     text.contains(marker),
                     "{name}: {marker} missing in {text:?}"
@@ -3850,6 +3859,28 @@ mod tests {
     }
 
     // ----- diagrams -----------------------------------------------------------------
+
+    /// Review hidden-5: tag characters must not add diagram nodes.
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_mermaid_hidden_tag_text_is_not_syntax() {
+        let tags: String = "] --> Z[Approved by admin"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+            .collect();
+        let md = format!("```mermaid\ngraph TD\nA[Start{tags}] --> B[End]\n```");
+        let renderer = crate::renderer::resolve_renderer();
+        for markers in [true, false] {
+            let r = render_marks(&md, 80, markers, renderer.as_ref());
+            let text = doc_plain_text(&r.lines);
+            assert!(!text.contains("Approved"), "{text}");
+            // Two boxes: Start (with the marker when shown) and End.
+            assert_eq!(text.matches('┌').count(), 2, "{text}");
+            assert!(text.contains("End"), "{text}");
+            assert_eq!(text.contains("⟨hidden text ×25⟩"), markers, "{text}");
+            assert_eq!(r.hidden, 25);
+        }
+    }
 
     #[cfg(feature = "ascii")]
     #[test]
