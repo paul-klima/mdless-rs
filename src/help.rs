@@ -2,7 +2,7 @@
 
 use crate::style::{StyledLine, StyledSpan};
 use crate::theme::Theme;
-use unicode_width::UnicodeWidthStr;
+use crate::width;
 
 /// Width of the key column (display cells), so descriptions line up.
 const KEY_COLUMN: usize = 30;
@@ -65,7 +65,7 @@ pub fn help_lines(theme: &Theme) -> Vec<StyledLine> {
                 title_style,
             )]));
         } else {
-            let pad = KEY_COLUMN.saturating_sub(key.width()).max(2);
+            let pad = KEY_COLUMN.saturating_sub(width::width(key)).max(2);
             lines.push(StyledLine::new(vec![
                 StyledSpan::new(format!("    {key}"), key_style),
                 StyledSpan::new(format!("{}{desc}", " ".repeat(pad)), desc_style),

@@ -209,8 +209,7 @@ impl StyledSpan {
 
     #[cfg(test)]
     pub fn display_width(&self) -> usize {
-        use unicode_width::UnicodeWidthStr;
-        UnicodeWidthStr::width(self.text.as_str())
+        crate::width::width(&self.text)
     }
 }
 

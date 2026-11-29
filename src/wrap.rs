@@ -1,67 +1,5 @@
 use crate::style::{StyledLine, StyledSpan};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-const ZWJ: char = '\u{200D}';
-
-const fn is_regional_indicator(c: char) -> bool {
-    matches!(c, '\u{1F1E6}'..='\u{1F1FF}')
-}
-
-const fn is_emoji_modifier(c: char) -> bool {
-    matches!(c, '\u{1F3FB}'..='\u{1F3FF}')
-}
-
-/// Split `text` into approximate extended grapheme clusters, each paired with its
-/// display width.
-///
-/// The project has no `unicode-segmentation` dependency, so this is a pragmatic
-/// approximation that keeps together what matters for terminal layout: a base
-/// character plus combining marks / variation selectors (any zero-width char),
-/// emoji ZWJ sequences, skin-tone modifiers and regional-indicator flag pairs.
-/// The width of a cluster is `UnicodeWidthStr::width` of the whole cluster, which
-/// for unicode-width 0.2 treats ZWJ sequences and VS16 emoji as a single glyph.
-pub fn graphemes(text: &str) -> Vec<(&str, usize)> {
-    let mut out: Vec<(&str, usize)> = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut prev: Option<char> = None;
-    let mut ri_count = 0usize;
-
-    for (idx, c) in text.char_indices() {
-        let joins = !c.is_control()
-            && prev.is_some_and(|p| {
-                !p.is_control()
-                    && (p == ZWJ
-                        || c == ZWJ
-                        || UnicodeWidthChar::width(c) == Some(0)
-                        || is_emoji_modifier(c)
-                        || (is_regional_indicator(c) && ri_count % 2 == 1))
-            });
-        if !joins {
-            if let Some(st) = start {
-                let cluster = &text[st..idx];
-                out.push((cluster, UnicodeWidthStr::width(cluster)));
-            }
-            start = Some(idx);
-            ri_count = 0;
-        }
-        if is_regional_indicator(c) {
-            ri_count += 1;
-        } else {
-            ri_count = 0;
-        }
-        prev = Some(c);
-    }
-    if let Some(st) = start {
-        let cluster = &text[st..];
-        out.push((cluster, UnicodeWidthStr::width(cluster)));
-    }
-    out
-}
-
-/// Display width of `text`, measured cluster by cluster (see [`graphemes`]).
-pub fn display_width(text: &str) -> usize {
-    graphemes(text).iter().map(|&(_, w)| w).sum()
-}
+use crate::width;
 
 /// A piece of a word: one cluster with the span it came from (for the
 /// style and link).
@@ -82,7 +20,7 @@ fn tokenize(spans: &[StyledSpan]) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut word: Vec<Piece<'_>> = Vec::new();
     for span in spans {
-        for (cluster, width) in graphemes(&span.text) {
+        for (cluster, width) in width::clusters(&span.text) {
             match cluster {
                 " " | "\t" => {
                     if !word.is_empty() {
@@ -323,7 +261,7 @@ mod tests {
     }
 
     fn line_width(l: &StyledLine) -> usize {
-        unicode_width::UnicodeWidthStr::width(line_text(l).as_str())
+        width::width(&line_text(l))
     }
 
     #[test]

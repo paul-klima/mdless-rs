@@ -6,14 +6,13 @@ use crate::table::{Alignment, TableState};
 #[cfg(test)]
 use crate::theme;
 use crate::theme::Theme;
-use crate::{highlight, wrap};
+use crate::{highlight, width, wrap};
 use crossterm::style::Color;
 use pulldown_cmark::{
     BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 /// Maximum number of nested containers (lists, blockquotes) that get their
 /// own indent or gutter. Deeper levels render at this depth, so hostile
@@ -22,8 +21,6 @@ const MAX_VISUAL_DEPTH: usize = 8;
 /// Indentation and gutters stop growing once they would leave fewer than
 /// this many columns for content.
 const MIN_CONTENT_WIDTH: usize = 10;
-/// Tab stop used when expanding tabs in code blocks.
-const TAB_WIDTH: usize = 4;
 /// Cap on the number of open inline HTML styles (`<b>`, `<kbd>`, …).
 const MAX_HTML_STYLES: usize = 16;
 
@@ -618,7 +615,7 @@ impl<'a> Renderer<'a> {
                 checkbox.clone_into(text);
                 *style = marker_style;
             }
-            let new_width = text.width();
+            let new_width = width::width(text);
             self.flow.prefix_width = self.flow.prefix_width - seg.width + new_width;
             seg.width = new_width;
             return;
@@ -684,7 +681,8 @@ impl<'a> Renderer<'a> {
                 self.flush_line();
                 let style = kind.map_or(self.theme.quote_bar, |k| self.alert_style(k));
                 let text = self.theme.quote_glyph;
-                let visual = self.push_seg(SegKind::Gutter { text, style }, text.width(), false);
+                let visual =
+                    self.push_seg(SegKind::Gutter { text, style }, width::width(text), false);
                 self.flow.containers.push(Container::Quote { visual });
                 if let Some(kind) = kind {
                     self.emit_line(vec![StyledSpan::new(alert_title(kind), style.bold())]);
@@ -794,7 +792,7 @@ impl<'a> Renderer<'a> {
                 let saved = std::mem::take(&mut self.flow);
                 self.saved_flow = Some((saved, n));
                 let marker = format!("[{n}] ");
-                let width = marker.width();
+                let width = width::width(&marker);
                 self.push_seg(
                     SegKind::Marker {
                         text: marker,
@@ -827,7 +825,7 @@ impl<'a> Renderer<'a> {
         } else {
             format!("{} ", BULLETS[depth.saturating_sub(1) % BULLETS.len()])
         };
-        let width = marker.width();
+        let width = width::width(&marker);
         let bullet = self.theme.bullet;
         let visual = self.push_seg(
             SegKind::Marker {
@@ -1012,7 +1010,7 @@ impl<'a> Renderer<'a> {
     // ----- block renderers ---------------------------------------------
 
     fn render_code_block(&mut self, code: &CodeState) {
-        let source = expand_tabs(&code.buf);
+        let (source, _) = width::expand_tabs(&code.buf, 0);
         let lang = code.lang.as_str();
 
         let diagram_lines = if lang == "mermaid" {
@@ -1081,16 +1079,16 @@ impl<'a> Renderer<'a> {
                 });
                 let mut used = 1;
                 for mut span in chunk {
-                    used += crate::wrap::display_width(&span.text);
+                    used += width::width(&span.text);
                     span.style.bg = Some(bg);
                     spans.push(span);
                 }
                 let mut rest = width.saturating_sub(used);
                 // The label needs a gap before it and the right padding after it.
                 if let Some(text) = label.take()
-                    && rest >= crate::wrap::display_width(text) + 2
+                    && rest >= width::width(text) + 2
                 {
-                    spans.push(fill(rest - crate::wrap::display_width(text) - 1));
+                    spans.push(fill(rest - width::width(text) - 1));
                     spans.push(StyledSpan::new(text, label_style));
                     rest = 1;
                 }
@@ -1338,7 +1336,7 @@ fn hard_wrap(spans: Vec<StyledSpan>, width: usize) -> Vec<Vec<StyledSpan>> {
     let mut cur: Vec<StyledSpan> = Vec::new();
     let mut cur_width = 0;
     for span in spans {
-        let clusters = crate::wrap::graphemes(&span.text);
+        let clusters = width::clusters(&span.text).collect::<Vec<_>>();
         let span_width: usize = clusters.iter().map(|&(_, w)| w).sum();
         if span_width + cur_width <= width {
             cur_width += span_width;
@@ -1362,33 +1360,6 @@ fn hard_wrap(spans: Vec<StyledSpan>, width: usize) -> Vec<Vec<StyledSpan>> {
         }
     }
     out.push(cur);
-    out
-}
-
-/// Expand tabs to spaces using tab stops every `TAB_WIDTH` display columns.
-fn expand_tabs(text: &str) -> String {
-    if !text.contains('\t') {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut col = 0;
-    for (cluster, w) in crate::wrap::graphemes(text) {
-        match cluster {
-            "\t" => {
-                let n = TAB_WIDTH - col % TAB_WIDTH;
-                out.extend(std::iter::repeat_n(' ', n));
-                col += n;
-            }
-            "\n" | "\r\n" => {
-                out.push_str(cluster);
-                col = 0;
-            }
-            _ => {
-                out.push_str(cluster);
-                col += w;
-            }
-        }
-    }
     out
 }
 
@@ -1776,7 +1747,7 @@ mod tests {
     }
 
     fn max_width(lines: &[String]) -> usize {
-        lines.iter().map(|l| l.width()).max().unwrap_or(0)
+        lines.iter().map(|l| width::width(l)).max().unwrap_or(0)
     }
 
     #[test]
@@ -2124,20 +2095,11 @@ mod tests {
         assert!(max_width(&lines) <= 21, "{lines:?}");
     }
 
-    /// Width as the pager measures it (one width per grapheme cluster).
-    fn cluster_width(lines: &[String]) -> usize {
-        lines
-            .iter()
-            .map(|l| crate::wrap::display_width(l))
-            .max()
-            .unwrap_or(0)
-    }
-
     #[test]
     fn test_code_block_vs16_emoji_fit_width() {
         let md = format!("```rust\nlet s = \"{}\";\n```", "❤️".repeat(17));
         let lines = render_plain(&md, 40);
-        assert!(cluster_width(&lines) <= 40, "{lines:?}");
+        assert!(max_width(&lines) <= 40, "{lines:?}");
         let hearts: usize = lines.iter().map(|l| l.matches("❤️").count()).sum();
         assert_eq!(hearts, 17, "{lines:?}");
     }
@@ -2149,7 +2111,7 @@ mod tests {
         for theme in [Theme::dark(), Theme::mono()] {
             for width in [38, 41] {
                 let lines = plain_lines(&render_theme(&md, width, &theme, false));
-                assert!(cluster_width(&lines) <= width, "{lines:?}");
+                assert!(max_width(&lines) <= width, "{lines:?}");
                 let families: usize = lines.iter().map(|l| l.matches(family).count()).sum();
                 assert_eq!(families, 20, "{width}: {lines:?}");
             }
@@ -2160,17 +2122,8 @@ mod tests {
     fn test_code_panel_label_kept_with_lam_alef() {
         let md = format!("```python\nx = '{}'\n```", "لا".repeat(14));
         let lines = render_plain(&md, 50);
-        assert_eq!(cluster_width(&lines), 50, "{lines:?}");
+        assert_eq!(max_width(&lines), 50, "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("python")), "{lines:?}");
-    }
-
-    #[test]
-    fn test_expand_tabs_after_emoji_cluster() {
-        // 👍🏽 is one 2-cell cluster, so the tab expands to the next stop.
-        assert_eq!(
-            expand_tabs("👍🏽\tx"),
-            format!("👍🏽{}x", " ".repeat(TAB_WIDTH - 2))
-        );
     }
 
     // ----- T2.7 sanitizer -----------------------------------------------------
@@ -2664,7 +2617,7 @@ mod tests {
         let lines = &doc;
         let panel: Vec<_> = lines.iter().take(3).collect();
         for l in &panel {
-            assert_eq!(l.plain_text().width(), 40, "{:?}", l.plain_text());
+            assert_eq!(width::width(&l.plain_text()), 40, "{:?}", l.plain_text());
             assert!(l.spans.iter().all(|s| s.style.bg == Some(bg)), "{l:?}");
         }
         let first = panel[0].plain_text();
@@ -2682,7 +2635,7 @@ mod tests {
         assert!(lines[0].starts_with(" xxx"), "{lines:?}");
         assert!(lines[1].starts_with("↪xxx"), "{lines:?}");
         for l in lines.iter().take(2) {
-            assert_eq!(l.width(), 30);
+            assert_eq!(width::width(l), 30);
             assert!(!l.contains("python"), "no room for the label: {l:?}");
         }
     }
