@@ -250,6 +250,173 @@ pub fn text_misleads(text: &str, url: &str) -> bool {
     claimed_host(text).is_some_and(|claimed| target_host(url).is_none_or(|t| t != claimed))
 }
 
+// ---------------------------------------------------------------------------
+// Describing a target for the status bar
+// ---------------------------------------------------------------------------
+
+/// Punycode (RFC 3492) of one label, without the `xn--` prefix. `None` on
+/// overflow (absurdly long labels).
+#[allow(clippy::integer_division)]
+fn punycode(label: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const T_MIN: u32 = 1;
+    const T_MAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+
+    const fn adapt(delta: u32, points: u32, first: bool) -> u32 {
+        let mut delta = if first { delta / DAMP } else { delta / 2 };
+        delta += delta / points;
+        let mut step = 0;
+        while delta > ((BASE - T_MIN) * T_MAX) / 2 {
+            delta /= BASE - T_MIN;
+            step += BASE;
+        }
+        step + (BASE - T_MIN + 1) * delta / (delta + SKEW)
+    }
+    fn digit(value: u32) -> Option<char> {
+        let value = u8::try_from(value).ok().filter(|&v| v < 36)?;
+        Some(char::from(if value < 26 {
+            b'a' + value
+        } else {
+            b'0' + value - 26
+        }))
+    }
+
+    let input: Vec<u32> = label.chars().map(u32::from).collect();
+    let mut out: String = label.chars().filter(char::is_ascii).collect();
+    let basic = u32::try_from(out.len()).ok()?;
+    let total = u32::try_from(input.len()).ok()?;
+    if basic > 0 {
+        out.push('-');
+    }
+    let (mut code, mut delta, mut bias, mut handled) = (128_u32, 0_u32, 72_u32, basic);
+    while handled < total {
+        let next = input.iter().copied().filter(|&cp| cp >= code).min()?;
+        delta = delta.checked_add((next - code).checked_mul(handled + 1)?)?;
+        code = next;
+        for &cp in &input {
+            if cp < code {
+                delta = delta.checked_add(1)?;
+            }
+            if cp == code {
+                let mut rest = delta;
+                let mut step = BASE;
+                loop {
+                    let threshold = if step <= bias {
+                        T_MIN
+                    } else {
+                        (step - bias).min(T_MAX)
+                    };
+                    if rest < threshold {
+                        break;
+                    }
+                    out.push(digit(threshold + (rest - threshold) % (BASE - threshold))?);
+                    rest = (rest - threshold) / (BASE - threshold);
+                    step += BASE;
+                }
+                out.push(digit(rest)?);
+                bias = adapt(delta, handled + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta = delta.checked_add(1)?;
+        code = code.checked_add(1)?;
+    }
+    Some(out)
+}
+
+/// The host in ASCII: lowercase, non-ASCII labels as `xn--` punycode (no
+/// full IDNA mapping, enough to tell look-alikes apart).
+fn ascii_host(host: &str) -> Option<String> {
+    host.split('.')
+        .map(|label| {
+            let label = label.to_lowercase();
+            if label.is_ascii() {
+                Some(label)
+            } else {
+                punycode(&label).map(|p| format!("xn--{p}"))
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|labels| labels.join("."))
+}
+
+fn str_width(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// `s` shortened to `max` cells by replacing its middle with `…`.
+#[allow(clippy::integer_division)]
+fn truncate_middle(s: &str, max: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if str_width(s) <= max {
+        return s.to_owned();
+    }
+    let room = max.saturating_sub(1);
+    let tail_room = room / 2;
+    let fit = |chars: &mut dyn Iterator<Item = char>, room: usize| {
+        let mut used = 0;
+        chars
+            .take_while(|c| {
+                used += c.width().unwrap_or(0);
+                used <= room
+            })
+            .collect::<Vec<char>>()
+    };
+    let head: String = fit(&mut s.chars(), room - tail_room).into_iter().collect();
+    let tail: String = fit(&mut s.chars().rev(), tail_room)
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{head}…{tail}")
+}
+
+/// A link target for the status bar, at most `max` cells wide if its
+/// `scheme://host:port` fits: that part is never cut, userinfo is left out,
+/// a non-ASCII host is shown as punycode, the path is cut in the middle.
+/// Userinfo, non-ASCII and percent-encoded hosts are flagged in front.
+pub fn describe_target(url: &str, max: usize) -> String {
+    let url = url.trim();
+    let mut flags = Vec::new();
+    let (head, path) = if let Some((scheme, auth)) = authority(url) {
+        let host = authority_host(auth);
+        let after_at = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+        let port = after_at.get(host.len()..).unwrap_or_default();
+        if auth.contains('@') {
+            flags.push("userinfo");
+        }
+        let shown = if host.is_ascii() {
+            host.to_owned()
+        } else {
+            flags.push("non-ASCII host");
+            ascii_host(host).unwrap_or_else(|| host.to_owned())
+        };
+        if host.contains('%') {
+            flags.push("encoded host");
+        }
+        let rest = url.get(scheme.len() + 3 + auth.len()..).unwrap_or_default();
+        (format!("{scheme}://{shown}{port}"), rest)
+    } else {
+        if raw_host(url).is_some_and(|h| !h.is_ascii()) {
+            flags.push("non-ASCII host");
+        }
+        (String::new(), url)
+    };
+    let prefix = if flags.is_empty() {
+        String::new()
+    } else {
+        format!("({}) ", flags.join(", "))
+    };
+    // At least one cell: `/` or `…` after a host that already fills `max`.
+    let room = max
+        .saturating_sub(str_width(&prefix) + str_width(&head))
+        .max(1);
+    let path = truncate_middle(path, room);
+    format!("{prefix}{head}{path}")
+}
+
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -555,6 +722,86 @@ mod tests {
             ("docs", "file:///etc/passwd", false),
         ] {
             assert_eq!(text_misleads(text, url), misleads, "{text:?} -> {url}");
+        }
+    }
+
+    #[test]
+    fn test_punycode() {
+        for (label, encoded) in [
+            ("b\u{430}nk", Some("bnk-6cd")),
+            ("m\u{fc}nchen", Some("mnchen-3ya")),
+            ("\u{fc}", Some("tda")),
+            ("\u{4f8b}\u{3048}", Some("r8jz45g")),
+        ] {
+            assert_eq!(punycode(label).as_deref(), encoded, "{label}");
+        }
+        assert_eq!(
+            ascii_host("b\u{430}nk.Example").as_deref(),
+            Some("xn--bnk-6cd.example")
+        );
+    }
+
+    #[test]
+    fn test_describe_target() {
+        let long_userinfo = format!(
+            "https://bank.example.com%2F{}:pw@evil.example/",
+            "a".repeat(80)
+        );
+        let long_path = format!("https://evil.example/{}/end.html", "p".repeat(100));
+        for (url, max, expected) in [
+            (
+                "https://evil.example/login",
+                60,
+                "https://evil.example/login".to_owned(),
+            ),
+            (
+                "https://bank.example:x@evil.example/",
+                60,
+                "(userinfo) https://evil.example/".to_owned(),
+            ),
+            (
+                &long_userinfo,
+                40,
+                "(userinfo) https://evil.example/".to_owned(),
+            ),
+            (
+                "https://b\u{430}nk.example/",
+                60,
+                "(non-ASCII host) https://xn--bnk-6cd.example/".to_owned(),
+            ),
+            (
+                "https://b%61nk.example:8443/x",
+                60,
+                "(encoded host) https://b%61nk.example:8443/x".to_owned(),
+            ),
+            (
+                &long_path,
+                40,
+                "https://evil.example/ppppppppp…/end.html".to_owned(),
+            ),
+            (
+                "https://evil.example/abc",
+                10,
+                "https://evil.example…".to_owned(),
+            ),
+            ("notes/a.md", 60, "notes/a.md".to_owned()),
+            (
+                "mailto:support@b\u{430}nk.example",
+                60,
+                "(non-ASCII host) mailto:support@b\u{430}nk.example".to_owned(),
+            ),
+        ] {
+            let got = describe_target(url, max);
+            assert_eq!(got, expected, "{url}");
+        }
+        // Never longer than `max` when the host fits.
+        for max in 22..80 {
+            let got = describe_target(&long_path, max);
+            assert!(got.starts_with("https://evil.example/"), "{got}");
+            assert!(
+                unicode_width::UnicodeWidthStr::width(got.as_str()) <= max,
+                "{max}: {got}"
+            );
         }
     }
 }
