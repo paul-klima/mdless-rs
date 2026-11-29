@@ -270,6 +270,8 @@ struct LinkState {
     url: String,
     /// The destination as written, for the `(url)` suffix.
     raw_url: String,
+    /// The link text without hidden characters or their markers (for the
+    /// redundant and misleading checks, whether markers are shown or not).
     text: String,
     autolink: bool,
     /// OSC 8 target when hyperlinks are on and the URL is linkable.
@@ -513,13 +515,29 @@ impl<'a> Renderer<'a> {
 
     /// Send a span to wherever inline content currently goes: image alt
     /// text, a table cell, or the current paragraph.
-    fn push_span(&mut self, mut span: StyledSpan) {
+    fn push_span(&mut self, span: StyledSpan) {
+        self.link_text(&span.text);
+        self.place_span(span);
+    }
+
+    /// Add to the text of the current link (clean text, see `LinkState`);
+    /// image alt text is collected first.
+    fn link_text(&mut self, text: &str) {
+        if self.image.is_none()
+            && let Some(link) = &mut self.link
+        {
+            link.text.push_str(text);
+        }
+    }
+
+    /// [`Self::push_span`] for a span of document text whose clean text
+    /// was already added with [`Self::link_text`].
+    fn place_span(&mut self, mut span: StyledSpan) {
         if let Some(image) = &mut self.image {
             image.alt.push_str(&span.text);
             return;
         }
         if let Some(link) = &mut self.link {
-            link.text.push_str(&span.text);
             if span.link.is_none() {
                 span.link.clone_from(&link.target);
             }
@@ -555,8 +573,9 @@ impl<'a> Renderer<'a> {
             return;
         }
         let style = self.current_style();
+        self.link_text(&sanitize::strip(text));
         for span in self.spans(text, style) {
-            self.push_span(span);
+            self.place_span(span);
         }
     }
 
@@ -584,16 +603,25 @@ impl<'a> Renderer<'a> {
     /// `[img: alt] (url)`; `alt` and `url` as written (not yet sanitized).
     fn push_image(&mut self, alt: &str, url: &str) {
         let label = image_label(alt, self.theme.image, self.marks, &mut self.hidden);
+        let clean = Marks {
+            show: false,
+            ..self.marks
+        };
+        let clean_label = image_label(alt, self.theme.image, clean, &mut 0);
+        for span in clean_label {
+            self.link_text(&span.text);
+        }
         for span in label {
-            self.push_span(span);
+            self.place_span(span);
         }
         if !url.is_empty() {
             let style = self.theme.link_url;
+            self.link_text(&format!(" ({})", sanitize::strip(url)));
             let mut spans = vec![StyledSpan::new(" (", style)];
             spans.extend(self.spans(url, style));
             spans.push(StyledSpan::new(")", style));
             for span in join_spans(spans) {
-                self.push_span(span);
+                self.place_span(span);
             }
         }
     }
@@ -618,11 +646,12 @@ impl<'a> Renderer<'a> {
                 // With a background the code is padded; without one the
                 // back-ticks stay so it is still recognisable.
                 let edge = if style.bg.is_some() { " " } else { "`" };
+                self.link_text(&format!("{edge}{}{edge}", sanitize::strip(&code)));
                 let mut spans = vec![StyledSpan::new(edge, style)];
                 spans.extend(self.spans(&code, style));
                 spans.push(StyledSpan::new(edge, style));
                 for span in join_spans(spans) {
-                    self.push_span(span);
+                    self.place_span(span);
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -3471,6 +3500,57 @@ mod tests {
                 Some(expected) => assert_eq!(text, expected, "{md}"),
                 None => assert!(!text.contains(" ("), "{md}: {text}"),
             }
+        }
+    }
+
+    #[test]
+    fn test_misleading_link_check_ignores_markers() {
+        let theme = Theme::dark();
+        for markers in [true, false] {
+            for (md, url) in [
+                (
+                    "[https://bank.example\u{E007F}](https://evil.example/login)",
+                    "(https://evil.example/login)",
+                ),
+                (
+                    "[bank.example\u{E0041}](https://evil.example/y)",
+                    "(https://evil.example/y)",
+                ),
+                (
+                    "[bank\u{200B}.example](https://evil.example/z)",
+                    "(https://evil.example/z)",
+                ),
+                (
+                    "[`bank.example`\u{202E}](https://evil.example/c)",
+                    "(https://evil.example/c)",
+                ),
+            ] {
+                let r = render_doc(
+                    md,
+                    120,
+                    &NoopRenderer,
+                    RenderOptions {
+                        hyperlinks: true,
+                        hidden_markers: markers,
+                        ..RenderOptions::plain(&theme)
+                    },
+                );
+                let text = plain_lines(&r.lines)[0].clone();
+                assert!(text.contains(url), "{md} (markers {markers}): {text}");
+                assert_eq!(r.hidden, 1, "{md}");
+            }
+            // Not misleading: the clean text is no address on another host.
+            let r = render_doc(
+                "[your\u{200B} bank](https://evil.example/)",
+                120,
+                &NoopRenderer,
+                RenderOptions {
+                    hyperlinks: true,
+                    hidden_markers: markers,
+                    ..RenderOptions::plain(&theme)
+                },
+            );
+            assert!(!plain_lines(&r.lines)[0].contains(" ("));
         }
     }
 
