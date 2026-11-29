@@ -451,10 +451,20 @@ fn punycode(label: &str) -> Option<String> {
     Some(out)
 }
 
+/// The longest DNS host name and label, in bytes.
+const MAX_HOST: usize = 253;
+const MAX_LABEL: usize = 63;
+
 /// The host in ASCII: lowercase, non-ASCII labels as `xn--` punycode (no
-/// full IDNA mapping, enough to tell look-alikes apart).
+/// full IDNA mapping, enough to tell look-alikes apart). `None` for a host
+/// too long for DNS (checked before encoding, which is quadratic in the
+/// label length).
 fn ascii_host(host: &str) -> Option<String> {
-    host.split('.')
+    if host.len() > MAX_HOST {
+        return None;
+    }
+    let ascii = host
+        .split('.')
         .map(|label| {
             let label = label.to_lowercase();
             if label.is_ascii() {
@@ -463,8 +473,10 @@ fn ascii_host(host: &str) -> Option<String> {
                 punycode(&label).map(|p| format!("xn--{p}"))
             }
         })
-        .collect::<Option<Vec<_>>>()
-        .map(|labels| labels.join("."))
+        .collect::<Option<Vec<_>>>()?;
+    let valid = ascii.iter().all(|l| l.len() <= MAX_LABEL);
+    let ascii = ascii.join(".");
+    (valid && ascii.len() <= MAX_HOST).then_some(ascii)
 }
 
 /// `s` shortened to `max` cells by replacing its middle with `…`.
@@ -494,15 +506,22 @@ pub fn describe_target(url: &str, max: usize) -> String {
         if auth.contains('@') {
             flags.push("userinfo");
         }
-        let shown = if host.is_ascii() {
-            host.to_owned()
-        } else {
+        if !host.is_ascii() {
             flags.push("non-ASCII host");
-            ascii_host(host).unwrap_or_else(|| host.to_owned())
+        }
+        let shown = if host.is_ascii() && host.len() <= MAX_HOST {
+            Some(host.to_owned())
+        } else {
+            ascii_host(host)
         };
         if host.contains('%') {
             flags.push("encoded host");
         }
+        // No valid host name: shown shortened (it cannot be reached).
+        let shown = shown.unwrap_or_else(|| {
+            flags.push("invalid host");
+            truncate_middle(host, 40)
+        });
         let rest = url.get(scheme.len() + 3 + auth.len()..).unwrap_or_default();
         (format!("{scheme}://{shown}{port}"), rest.to_owned())
     } else if let Some(recipients) = mailto_recipients(url) {
@@ -934,6 +953,27 @@ mod tests {
             ascii_host("b\u{430}nk.Example").as_deref(),
             Some("xn--bnk-6cd.example")
         );
+        // No DNS host is longer than 253 bytes or has a label over 63.
+        assert_eq!(ascii_host(&format!("{}.example", "\u{fc}".repeat(64))), None);
+        assert_eq!(ascii_host(&"\u{fc}.".repeat(130)), None);
+    }
+
+    #[test]
+    fn test_describe_huge_host_quickly() {
+        // Dense consecutive code points made punycode quadratic.
+        let label: String = (0x4e00..0x4e00 + 20_000)
+            .filter_map(char::from_u32)
+            .collect();
+        let url = format!("https://{}.example/a", label.repeat(30));
+        let start = std::time::Instant::now();
+        let got = describe_target(&url, 60);
+        assert!(start.elapsed().as_millis() < 1000, "{:?}", start.elapsed());
+        assert!(got.starts_with("(non-ASCII host, invalid host) https://"), "{got}");
+        assert!(crate::width::width(&got) <= 80, "{got}");
+        let long_ascii = format!("https://{}.example/", "a".repeat(300));
+        let got = describe_target(&long_ascii, 60);
+        assert!(got.starts_with("(invalid host) https://aaa"), "{got}");
+        assert!(crate::width::width(&got) <= 80, "{got}");
     }
 
     #[test]
