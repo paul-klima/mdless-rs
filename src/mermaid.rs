@@ -15,10 +15,10 @@ pub use classify::{Kind, Role};
 use crate::parser::sanitize_control_chars;
 use crate::style::{StyledLine, StyledSpan};
 use crate::theme::DiagramStyles;
+use crate::width;
 use crate::wrap::word_wrap;
 use regex::Regex;
 use std::sync::LazyLock;
-use unicode_width::UnicodeWidthChar;
 
 /// Diagram styles for tests (the `dark` theme's).
 #[cfg(test)]
@@ -72,12 +72,18 @@ pub fn render_mermaid(
     // (review mermaid-2 / security-3). Overlays only ever add columns (a
     // note right of the last lifeline can widen a row), so this never
     // rejects a diagram that would fit; the check below stays for them.
+    if rendered
+        .lines()
+        .any(|l| width::exceeds(l.trim_end(), width))
+    {
+        return None;
+    }
     let raw_widest = rendered
         .lines()
-        .map(|l| unicode_display_width(l.trim_end()))
+        .map(|l| width::width(l.trim_end()))
         .max()
         .unwrap_or(0);
-    if raw_widest > width || rendered.lines().count().saturating_mul(raw_widest) > MAX_GRID_CELLS {
+    if rendered.lines().count().saturating_mul(raw_widest) > MAX_GRID_CELLS {
         return None;
     }
 
@@ -95,7 +101,7 @@ pub fn render_mermaid(
         .iter()
         .map(|row| {
             let text: String = row.iter().map(|(t, _)| t.as_str()).collect();
-            unicode_display_width(text.trim_end())
+            width::width(text.trim_end())
         })
         .max()
         .unwrap_or(0);
@@ -113,8 +119,9 @@ pub fn render_mermaid(
         let last = row.len().saturating_sub(1);
         for (i, (text, role)) in row.into_iter().enumerate() {
             let text = if i == last { text.trim_end() } else { &text };
-            let clean = truncate_to_width(&sanitize_control_chars(text), remaining);
-            remaining = remaining.saturating_sub(unicode_display_width(&clean));
+            let clean = sanitize_control_chars(text);
+            let (clean, w) = width::fit_prefix(&clean, remaining);
+            remaining = remaining.saturating_sub(w);
             if !clean.is_empty() {
                 spans.push(StyledSpan::new(clean, role.style(styles)));
             }
@@ -169,21 +176,6 @@ fn catch_silently_unlocked<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) ->
     let result = std::panic::catch_unwind(f);
     std::panic::set_hook(previous);
     result.ok()
-}
-
-/// Truncate `text` to fit within `max_width` display columns (unicode-aware).
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    let mut result = String::new();
-    let mut current_width = 0;
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if current_width + ch_width > max_width {
-            break;
-        }
-        result.push(ch);
-        current_width += ch_width;
-    }
-    result
 }
 
 /// Strip a leading arrow pattern from `trimmed` text, returning the remainder.
@@ -357,7 +349,7 @@ fn render_boxes(steps: &[String], width: usize, styles: &DiagramStyles) -> Optio
     let text_width = wrapped
         .iter()
         .flatten()
-        .map(|l| unicode_display_width(l))
+        .map(|l| width::width(l))
         .max()
         .unwrap_or(0)
         .clamp(1, max_text);
@@ -374,7 +366,7 @@ fn render_boxes(steps: &[String], width: usize, styles: &DiagramStyles) -> Optio
         let top = format!("┌{}┐", "─".repeat(inner_width));
         lines.push(line(&[(&top, Role::Border)]));
         for text in step_lines {
-            let pad = text_width.saturating_sub(unicode_display_width(text));
+            let pad = text_width.saturating_sub(width::width(text));
             let padded = format!("{text}{}", " ".repeat(pad));
             lines.push(line(&[
                 ("│ ", Role::Border),
@@ -701,13 +693,6 @@ fn is_sequence_block_keyword(line: &str) -> bool {
     )
 }
 
-/// Display width of a string (unicode-aware).
-fn unicode_display_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-        .sum()
-}
-
 /// One terminal cell of an overlay row. `text` is empty for the right
 /// half of a wide character.
 #[derive(Debug, Clone)]
@@ -725,40 +710,51 @@ impl Cell {
     }
 }
 
-/// Write `s` into `row` starting at display column `col` (wide characters
-/// take two cells, zero-width ones attach to the previous cell).
+/// Write `s` into `row` starting at display column `col`: one grapheme
+/// cluster per cell, followed by empty cells for the rest of a wide
+/// cluster; zero-width clusters attach to the previous cell.
 fn put(row: &mut Vec<Cell>, mut col: usize, s: &str, role: Role) {
-    for ch in s.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (cluster, w) in width::clusters(s) {
         if w == 0 {
             if let Some(prev) = col.checked_sub(1).and_then(|c| row.get_mut(c)) {
-                prev.text.push(ch);
+                prev.text.push_str(cluster);
             }
             continue;
         }
         if row.len() < col + w {
             row.resize(col + w, Cell::blank());
         }
-        // Don't leave half of a wide character behind.
-        if row[col].text.is_empty()
-            && let Some(prev) = col.checked_sub(1).and_then(|c| row.get_mut(c))
-        {
-            *prev = Cell::blank();
+        // Don't leave part of a wide cluster behind: a cluster cut on its
+        // left loses its start cell, one cut on its right its continuation.
+        if row.get(col).is_some_and(|c| c.text.is_empty()) {
+            let mut c = col;
+            while let Some(prev) = c.checked_sub(1).and_then(|p| row.get_mut(p)) {
+                let start = !prev.text.is_empty();
+                *prev = Cell::blank();
+                c -= 1;
+                if start {
+                    break;
+                }
+            }
         }
-        if let Some(next) = row.get_mut(col + w)
-            && next.text.is_empty()
+        let mut next = col + w;
+        while let Some(cell) = row.get_mut(next)
+            && cell.text.is_empty()
         {
-            *next = Cell::blank();
+            *cell = Cell::blank();
+            next += 1;
         }
-        row[col] = Cell {
-            text: ch.to_string(),
-            role,
-        };
-        if w == 2 {
-            row[col + 1] = Cell {
-                text: String::new(),
-                role,
-            };
+        if let Some(cells) = row.get_mut(col..col + w) {
+            for (i, cell) in cells.iter_mut().enumerate() {
+                *cell = Cell {
+                    text: if i == 0 {
+                        cluster.to_owned()
+                    } else {
+                        String::new()
+                    },
+                    role,
+                };
+            }
         }
         col += w;
     }
@@ -825,17 +821,17 @@ fn lifeline_columns(top_row: &str) -> Vec<usize> {
     let mut cols = Vec::new();
     let mut start = None;
     let mut col: usize = 0;
-    for ch in top_row.chars() {
-        match ch {
-            '┌' => start = Some(col),
-            '┐' => {
+    for (cluster, w) in width::clusters(top_row) {
+        match cluster {
+            "┌" => start = Some(col),
+            "┐" => {
                 if let Some(l) = start.take() {
                     cols.push(l + (col - l).div_ceil(2));
                 }
             }
             _ => {}
         }
-        col += UnicodeWidthChar::width(ch).unwrap_or(0);
+        col += w;
     }
     cols
 }
@@ -923,12 +919,7 @@ fn draw_overlay(
     x_of: &dyn Fn(&str) -> usize,
     template: &dyn Fn() -> Vec<Cell>,
 ) -> Vec<Vec<Cell>> {
-    let text_w = ov
-        .lines
-        .iter()
-        .map(|l| unicode_display_width(l))
-        .max()
-        .unwrap_or(0);
+    let text_w = ov.lines.iter().map(|l| width::width(l)).max().unwrap_or(0);
 
     if let OverlayKind::SelfMessage {
         participant,
@@ -996,7 +987,7 @@ fn note_box(
     );
     rows.push(top);
     for line in lines {
-        let pad = inner.saturating_sub(unicode_display_width(line) + 1);
+        let pad = inner.saturating_sub(width::width(line) + 1);
         let mut r = template();
         put(&mut r, start, "│", Role::NoteBorder);
         put(
@@ -1857,23 +1848,6 @@ mod tests {
     }
 
     #[test]
-    fn test_truncate_to_width_ascii() {
-        assert_eq!(truncate_to_width("hello world", 5), "hello");
-    }
-
-    #[test]
-    fn test_truncate_to_width_unicode() {
-        // Box-drawing chars are 1 column wide
-        assert_eq!(truncate_to_width("┌──┐", 3), "┌──");
-    }
-
-    #[test]
-    fn test_truncate_to_width_cjk() {
-        // CJK chars are 2 columns wide
-        assert_eq!(truncate_to_width("你好世界", 4), "你好");
-    }
-
-    #[test]
     fn test_is_arrow_flow_simple() {
         let source = "Firebase Auth\n    \u{2192} getIdToken()\n    \u{2192} Bearer token\n    \u{2192} API calls";
         assert!(is_arrow_flow(source));
@@ -2100,6 +2074,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_render_arrow_flow_emoji_boxes_aligned() {
+        let source = "Pipeline\n-> I ❤️ Rust ❤️❤️\n-> family 👨‍👩‍👧👨‍👩‍👧 step\n-> plain step";
+        let lines = render_arrow_flow(source, 60, &test_styles()).expect("arrow flow");
+        let border = width::width(&lines[1].plain_text());
+        for line in &lines[1..] {
+            let text = line.plain_text();
+            if text.starts_with(['┌', '│', '└']) {
+                assert_eq!(width::width(&text), border, "{text:?}");
+            }
+        }
+        let all: String = lines.iter().map(StyledLine::plain_text).collect();
+        assert!(all.contains("I ❤️ Rust ❤️❤️") && all.contains("👨‍👩‍👧👨‍👩‍👧"));
     }
 
     #[test]
@@ -2832,8 +2821,7 @@ mod sequence_tests {
 
     /// Display column where `needle` starts in `line`.
     fn col_of(line: &str, needle: &str) -> Option<usize> {
-        line.find(needle)
-            .map(|byte| unicode_display_width(&line[..byte]))
+        line.find(needle).map(|byte| width::width(&line[..byte]))
     }
 
     /// Lifeline columns from the rendered lines (line 0 is the label).
@@ -3004,7 +2992,7 @@ mod sequence_tests {
         let xs = lifelines(&lines);
         let row = lines.iter().position(|l| l.contains("thinking")).unwrap();
         let left = col_of(&lines[row], "│ thinking").unwrap();
-        let right = left + unicode_display_width("│ thinking │") - 1;
+        let right = left + width::width("│ thinking │") - 1;
         assert!(left < xs[1] && xs[1] < right, "{}", lines.join("\n"));
         // the other lifeline is kept on note rows
         assert_eq!(col_of(&lines[row], "│"), Some(xs[0]));
@@ -3060,7 +3048,7 @@ mod sequence_tests {
         let top = lines.iter().position(|l| l.contains("日本語")).unwrap() - 1;
         let right = |l: &str| {
             let b = l.rfind(['┐', '│', '┘']).unwrap();
-            unicode_display_width(&l[..b])
+            width::width(&l[..b])
         };
         // top border, three text rows and the bottom border end in one column
         let edge = right(&lines[top]);

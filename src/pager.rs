@@ -21,7 +21,6 @@ use crossterm::{
     style::{Attribute, ContentStyle, PrintStyledContent, StyledContent},
     terminal::{self, ClearType},
 };
-use unicode_width::UnicodeWidthChar;
 
 use crate::help;
 use crate::input::{self, Action, InputMode};
@@ -32,6 +31,7 @@ use crate::search::{Jump, SearchState};
 use crate::style::{Document, Output, SpanStyle, StyledLine};
 use crate::termcaps::Caps;
 use crate::theme::{ColorDepth, Theme};
+use crate::width::{self, truncate_start_with_ellipsis, truncate_with_ellipsis};
 
 /// How long the event loop blocks before re-checking signal flags.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -78,65 +78,6 @@ pub fn sanitize_for_display(s: &str) -> String {
         .collect()
 }
 
-fn char_width(c: char) -> usize {
-    c.width().unwrap_or(0)
-}
-
-fn str_width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
-}
-
-/// Longest prefix of `s` that fits in `max` cells; never splits a wide char.
-fn prefix_fitting(s: &str, max: usize) -> (&str, usize) {
-    let mut used = 0;
-    for (i, c) in s.char_indices() {
-        let w = char_width(c);
-        if used + w > max {
-            return (s.get(..i).unwrap_or(""), used);
-        }
-        used += w;
-    }
-    (s, used)
-}
-
-/// Longest suffix of `s` that fits in `max` cells; never splits a wide char.
-fn suffix_fitting(s: &str, max: usize) -> &str {
-    let mut used = 0;
-    let mut start = s.len();
-    for (i, c) in s.char_indices().rev() {
-        let w = char_width(c);
-        if used + w > max {
-            break;
-        }
-        used += w;
-        start = i;
-    }
-    s.get(start..).unwrap_or("")
-}
-
-/// Fit `s` into `max` cells, replacing the *start* with `…` if needed
-/// (keeps the end of a path, which is the informative part).
-fn truncate_left(s: &str, max: usize) -> String {
-    if str_width(s) <= max {
-        s.to_owned()
-    } else if max == 0 {
-        String::new()
-    } else {
-        format!("…{}", suffix_fitting(s, max - 1))
-    }
-}
-
-/// Fit `s` into `max` cells, replacing the *end* with `…` if needed.
-fn truncate_right(s: &str, max: usize) -> String {
-    if str_width(s) <= max {
-        s.to_owned()
-    } else if max == 0 {
-        String::new()
-    } else {
-        format!("{}…", prefix_fitting(s, max - 1).0)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Status bar (pure)
 // ---------------------------------------------------------------------------
@@ -155,7 +96,7 @@ struct StatusLine {
 #[cfg(test)]
 impl StatusLine {
     fn width(&self) -> usize {
-        str_width(&self.text) + str_width(&self.hint)
+        width::width(&self.text) + width::width(&self.hint)
     }
 }
 
@@ -192,7 +133,7 @@ fn compose_status(
     width: usize,
 ) -> StatusLine {
     let avail = width.saturating_sub(1);
-    let min_left = str_width(left).min(MIN_NAME_CELLS);
+    let min_left = width::width(left).min(MIN_NAME_CELLS);
 
     let mut candidates: Vec<(Option<&str>, bool)> = Vec::with_capacity(3);
     if search.is_some() {
@@ -214,7 +155,7 @@ fn compose_status(
         } else {
             String::new()
         };
-        let need = 1 + min_left + 2 + str_width(&right) + str_width(&hint);
+        let need = 1 + min_left + 2 + width::width(&right) + width::width(&hint);
         chosen = (right, hint);
         if need <= avail || i + 1 == candidates.len() {
             break;
@@ -222,20 +163,21 @@ fn compose_status(
     }
     let (right, hint) = chosen;
 
-    let left_space = avail.saturating_sub(1 + 2 + str_width(&right) + str_width(&hint));
+    let left_space = avail.saturating_sub(1 + 2 + width::width(&right) + width::width(&hint));
     let left_text = if left_is_message {
-        truncate_right(left, left_space)
+        truncate_with_ellipsis(left, left_space)
     } else {
-        truncate_left(left, left_space)
+        truncate_start_with_ellipsis(left, left_space)
     };
     let mut text = format!(" {left_text}");
     let name_len = text.len();
-    let pad = avail.saturating_sub(str_width(&text) + str_width(&right) + str_width(&hint));
+    let pad =
+        avail.saturating_sub(width::width(&text) + width::width(&right) + width::width(&hint));
     text.push_str(&" ".repeat(pad));
     text.push_str(&right);
 
-    if str_width(&text) + str_width(&hint) > avail {
-        let text = truncate_right(&text, avail);
+    if width::width(&text) + width::width(&hint) > avail {
+        let text = truncate_with_ellipsis(&text, avail);
         StatusLine {
             name_len: name_len.min(text.len()),
             text,
@@ -258,9 +200,9 @@ fn compose_prompt(query: &str, width: usize) -> (String, usize) {
         return (String::new(), 0);
     }
     // One cell for '/', one for the cursor.
-    let shown = truncate_left(query, avail.saturating_sub(2));
+    let shown = truncate_start_with_ellipsis(query, avail.saturating_sub(2));
     let mut text = format!("/{shown}");
-    let cursor_col = str_width(&text);
+    let cursor_col = width::width(&text);
     text.push_str(&" ".repeat(avail.saturating_sub(cursor_col)));
     (text, cursor_col)
 }
@@ -400,7 +342,7 @@ fn clip_segments<'a>(segments: &[Segment<'a>], width: usize) -> (Vec<Segment<'a>
     let mut out = Vec::with_capacity(segments.len());
     let mut used = 0;
     for &(text, style, link) in segments {
-        let (fit, w) = prefix_fitting(text, width - used);
+        let (fit, w) = width::fit_prefix(text, width - used);
         if !fit.is_empty() {
             out.push((fit, style, link));
         }
@@ -1561,7 +1503,7 @@ impl Pager {
             self.document.lines.len(),
         );
         let search = self.search_state.as_ref().map(|s| {
-            let q = truncate_right(&sanitize_for_display(&s.query), MAX_STATUS_QUERY_CELLS);
+            let q = truncate_with_ellipsis(&sanitize_for_display(&s.query), MAX_STATUS_QUERY_CELLS);
             s.current_match_number().map_or_else(
                 || format!("/{q} [0/0]"),
                 |i| format!("/{q} [{i}/{}]", s.match_count()),
@@ -1670,18 +1612,6 @@ mod tests {
         assert_eq!(sanitize_for_display("日本.md"), "日本.md");
     }
 
-    #[test]
-    fn test_truncate_left_and_right() {
-        assert_eq!(truncate_left("/a/b/file.md", 20), "/a/b/file.md");
-        assert_eq!(truncate_left("/a/b/file.md", 8), "…file.md");
-        assert_eq!(truncate_right("hello world", 6), "hello…");
-        assert_eq!(truncate_left("x", 0), "");
-        // Wide chars are never split.
-        assert_eq!(truncate_left("日本語.md", 6), "…語.md");
-        assert_eq!(str_width(&truncate_left("日本語", 4)), 3);
-        assert_eq!(truncate_right("日本語", 4), "日…");
-    }
-
     // -- status bar --
 
     #[test]
@@ -1754,15 +1684,15 @@ mod tests {
     #[test]
     fn test_prompt_fits_and_cursor() {
         let (text, col) = compose_prompt("abc", 20);
-        assert_eq!(str_width(&text), 19);
+        assert_eq!(width::width(&text), 19);
         assert_eq!(col, 4);
         let long = "x".repeat(100);
         let (text, col) = compose_prompt(&long, 30);
-        assert_eq!(str_width(&text), 29);
+        assert_eq!(width::width(&text), 29);
         assert!(text.starts_with("/…"));
         assert!(col <= 28);
         let (text, col) = compose_prompt("日本語日本語日本語日本語", 10);
-        assert!(str_width(&text) <= 9);
+        assert!(width::width(&text) <= 9);
         assert!(col <= 8);
         assert_eq!(compose_prompt("abc", 0), (String::new(), 0));
     }
@@ -1783,6 +1713,110 @@ mod tests {
         let (out, used) = clip_segments(&segs, 0);
         assert!(out.is_empty());
         assert_eq!(used, 0);
+    }
+
+    #[test]
+    fn test_clip_segments_keeps_emoji_clusters() {
+        let cs = ContentStyle::new();
+        let segs = vec![("a👍🏽", cs, None), ("👩‍💻b", cs, None)];
+        let (out, used) = clip_segments(&segs, 5);
+        let text: String = out.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!((text.as_str(), used), ("a👍🏽👩‍💻", 5));
+        // A cluster that does not fit is dropped whole, never split.
+        let (out, used) = clip_segments(&segs, 4);
+        let text: String = out.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!((text.as_str(), used), ("a👍🏽", 3));
+    }
+
+    /// Remove CSI and OSC escape sequences, leaving the drawn text.
+    fn strip_escapes(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every document line as the pager draws it, without escapes.
+    fn drawn_rows(p: &Pager) -> Vec<String> {
+        p.document
+            .lines
+            .iter()
+            .map(|line| {
+                let mut buf = Vec::new();
+                let used = p.draw_line(&mut buf, line, &[], None).unwrap();
+                assert!(used <= p.term_width);
+                strip_escapes(&String::from_utf8(buf).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_wrapped_emoji_paragraph_loses_no_text() {
+        let md = "Thanks to everyone who helped 👍🏽 especially the docs team 👩‍💻 \
+                  who rewrote the whole getting started guide over the weekend, and \
+                  the infra folks 🧑‍🔧 for the new CI runners.";
+        for width in [60, 80] {
+            let p = pager(md, width, 20);
+            let rows = drawn_rows(&p);
+            let drawn: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+            let words: Vec<&str> = md.split_whitespace().collect();
+            assert_eq!(drawn, words, "width {width}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn test_table_with_zwj_emoji_drawn_whole() {
+        let md = "| name | emoji |\n|------|-------|\n| family | 👨‍👩‍👧 👩‍💻 |\n\
+                  | heart | ❤️❤️❤️ |\n| thumbs | 👍🏽 and a long cell that wraps |\n";
+        for width in [24, 40] {
+            let p = pager(md, width, 20);
+            for (row, line) in drawn_rows(&p).iter().zip(&p.document.lines) {
+                assert_eq!(row, &line.plain_text(), "width {width}");
+                assert!(width::width(row) <= usize::from(width), "{row:?}");
+            }
+            let all = drawn_rows(&p).concat();
+            assert!(all.contains("👨‍👩‍👧 👩‍💻") && all.contains("❤️❤️❤️"), "{all}");
+        }
+    }
+
+    #[test]
+    fn test_status_name_with_vs16_emoji_fits() {
+        let name = format!("{}.md", "❤️".repeat(30));
+        let s = compose_status(&name, false, None, "1-2/2 ALL", true, 40);
+        let shown = format!("{}{}", s.text, s.hint);
+        assert!(width::width(&shown) <= 39, "{shown:?}");
+        assert!(shown.contains(".md"));
+        assert!(!shown.contains("…\u{fe0f}"), "split cluster: {shown:?}");
+    }
+
+    #[test]
+    fn test_prompt_with_vs16_emoji_fits() {
+        let (text, col) = compose_prompt(&"❤️".repeat(20), 20);
+        assert_eq!(width::width(&text), 19, "{text:?}");
+        assert!(col <= 18);
+        assert!(!text.contains("…\u{fe0f}"), "split cluster: {text:?}");
     }
 
     #[test]
