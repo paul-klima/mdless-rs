@@ -1954,12 +1954,22 @@ impl HtmlLines {
             if part.is_empty() {
                 continue;
             }
-            let expanded = width::expand_tabs(part, self.col).0;
-            let spans = doc_spans(&expanded, self.style, self.marks, &mut self.hidden_count);
-            if !spans.is_empty() {
-                for span in spans {
-                    self.push(span);
-                }
+            // Tabs are expanded piece by piece, from the column the drawn
+            // text (markers included) has reached.
+            for piece in sanitize::pieces(part) {
+                let span = match piece {
+                    Piece::Text(t) => {
+                        StyledSpan::new(width::expand_tabs(&t, self.col).0, self.style)
+                    }
+                    Piece::Hidden { marker, count } => {
+                        self.hidden_count += count;
+                        if !self.marks.show {
+                            continue;
+                        }
+                        StyledSpan::new(marker, self.marks.style.merge_over(&self.style))
+                    }
+                };
+                self.push(span);
                 self.line_pre = true;
             }
         }
@@ -3222,6 +3232,15 @@ mod tests {
         assert!(text.contains("▸ Click to expand"), "{text}");
         assert!(text.contains("Hidden content."));
         assert!(!text.contains('<'), "{text}");
+    }
+
+    /// Tab stops in `<pre>` count a marker as the cells it is drawn in,
+    /// whether or not a tag sits between it and the tab.
+    #[test]
+    fn test_html_pre_tabs_after_markers() {
+        let md = "<pre>\n\u{200b}\tc\nx<b>\u{200b}</b>\td\n</pre>\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(lines, ["⟨ZWSP⟩  c", "x⟨ZWSP⟩ d"], "{lines:?}");
     }
 
     #[test]
