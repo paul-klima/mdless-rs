@@ -742,7 +742,8 @@ pub struct Pager {
     count: Option<usize>,
     message: Option<String>,
     last_frame: Vec<u8>,
-    /// Drops late answers to the start-up colour query.
+    /// Drops late answers to the start-up colour query (armed only when it
+    /// got no answer in time).
     replies: input::ReplyFilter,
 }
 
@@ -787,7 +788,10 @@ impl Pager {
             count: None,
             message: None,
             last_frame: Vec::new(),
-            replies: input::ReplyFilter::default(),
+            replies: input::ReplyFilter::new(
+                caps.colors == crate::termcaps::ColorQuery::NoAnswer,
+                std::time::Instant::now(),
+            ),
         };
         pager.rebuild();
         pager
@@ -2164,6 +2168,8 @@ mod tests {
         let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
         let mut p = pager(&long_doc(200), 60, 11);
         p.scroll_offset = 50;
+        // the start-up colour query got no answer in time
+        p.replies = input::ReplyFilter::new(true, std::time::Instant::now());
         // ESC ] 11;rgb:ffff/ffff/ffff ESC \ as crossterm reports it.
         let mut events = vec![key(KeyCode::Char(']'), KeyModifiers::ALT)];
         events.extend(
