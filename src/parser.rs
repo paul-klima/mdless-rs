@@ -141,19 +141,25 @@ pub fn render_doc(
     options: RenderOptions<'_>,
 ) -> Rendered {
     let mut r = Renderer::new(width, renderer, options);
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_GFM;
-    let parser = Parser::new_ext(markdown, options);
+    let parser = Parser::new_ext(markdown, markdown_options());
 
     for event in parser {
         r.process_event(event);
     }
 
     r.finish()
+}
+
+/// The markdown extensions the renderer enables. Shared with
+/// [`crate::okf`], so a bundle root is recognised by the same frontmatter
+/// rules the renderer uses to show one.
+pub fn markdown_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_GFM
 }
 
 /// A block container that may contribute to the line prefix.

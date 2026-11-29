@@ -7,13 +7,9 @@
 //! unparseable block yields `Meta { parsed: false, .. }` and the raw text is
 //! shown instead. Also finds the root of the bundle a file belongs to.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
-
-/// How much of an `index.md` is read to find its `okf_version`.
-const INDEX_PROBE_BYTES: u64 = 64 * 1024;
 
 /// A concept's `status` (absent means stable).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,25 +311,12 @@ fn date_days(s: &str) -> Option<i64> {
 // Bundles
 // ---------------------------------------------------------------------------
 
-/// The frontmatter block of a markdown text (between a leading `---` line
-/// and the next `---` or `...` line), without the fences.
-pub fn frontmatter(text: &str) -> Option<&str> {
-    let body = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))?;
-    let mut pos = 0;
-    for line in body.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\n', '\r']).trim_end();
-        if trimmed == "---" || trimmed == "..." {
-            return body.get(..pos);
-        }
-        pos += line.len();
-    }
-    None
-}
-
 /// The root of the OKF bundle containing `file`: the nearest ancestor
-/// directory whose `index.md` frontmatter declares `okf_version`.
+/// directory whose `index.md` declares `okf_version`.
+///
+/// Fails closed: an `index.md` that might declare it (too large or
+/// unreadable) also marks a root, so link following never leaves a bundle
+/// because detection could not tell.
 pub fn find_bundle_root(file: &Path) -> Option<PathBuf> {
     let file = file.canonicalize().ok()?;
     file.ancestors()
@@ -343,19 +326,47 @@ pub fn find_bundle_root(file: &Path) -> Option<PathBuf> {
 }
 
 fn declares_okf_version(index: &Path) -> bool {
-    // Only regular files: a FIFO or a symlink to /dev/tty would block.
+    // Only regular files: a FIFO or a symlink to /dev/tty would block (and
+    // the pager does not open them through links either).
     let Ok(file) = crate::source::open_regular(index) else {
         return false;
     };
-    let mut buf = Vec::new();
-    if file.take(INDEX_PROBE_BYTES).read_to_end(&mut buf).is_err() {
-        return false;
+    match crate::source::read_limited(file) {
+        Ok((text, false)) => text_declares_okf_version(&text),
+        // Too large to read whole, or unreadable: undecidable.
+        Ok((_, true)) | Err(_) => true,
     }
-    let text = String::from_utf8_lossy(&buf);
-    frontmatter(&text)
-        .and_then(load_mapping)
-        .and_then(|root| root.as_mapping_get("okf_version").and_then(scalar_text))
-        .is_some()
+}
+
+/// Whether a metadata block of `text`, found exactly as the renderer finds
+/// frontmatter (pulldown-cmark with the renderer's options), declares
+/// `okf_version`.
+fn text_declares_okf_version(text: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let mut block: Option<String> = None;
+    for event in Parser::new_ext(text, crate::parser::markdown_options()) {
+        match event {
+            Event::Start(Tag::MetadataBlock(_)) => block = Some(String::new()),
+            Event::Text(t) => {
+                if let Some(block) = block.as_mut() {
+                    block.push_str(&t);
+                }
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                let declares = block.take().is_some_and(|raw| {
+                    load_mapping(&raw)
+                        .and_then(|root| root.as_mapping_get("okf_version").and_then(scalar_text))
+                        .is_some()
+                });
+                if declares {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -509,11 +520,24 @@ mod tests {
     }
 
     #[test]
-    fn test_frontmatter_extraction() {
-        assert_eq!(frontmatter("---\na: 1\n---\n# x"), Some("a: 1\n"));
-        assert_eq!(frontmatter("---\r\na: 1\r\n...\r\n"), Some("a: 1\r\n"));
-        assert_eq!(frontmatter("# no\n---\na: 1\n---\n"), None);
-        assert_eq!(frontmatter("---\nunclosed\n"), None);
+    fn test_declares_okf_version_like_the_parser() {
+        let yes = |text: &str| assert!(text_declares_okf_version(text), "{text:?}");
+        let no = |text: &str| assert!(!text_declares_okf_version(text), "{text:?}");
+        yes("---\nokf_version: \"0.3\"\n---\n# x");
+        yes("---\r\nokf_version: 0.3\r\n...\r\n");
+        // pulldown-cmark accepts trailing whitespace on the opening fence.
+        yes("--- \nokf_version: \"0.3\"\n---\n# Root\n");
+        yes("---\t\nokf_version: \"0.3\"\n---\n# Root\n");
+        // ... and a metadata block further down, which the parser shows too.
+        yes("# Root\n\n---\nokf_version: \"0.3\"\n---\n");
+        // No size cap: a long block still counts.
+        yes(&format!(
+            "---\ndescription: {}\nokf_version: \"0.3\"\n---\n",
+            "x".repeat(70_000)
+        ));
+        no("---\nunclosed\nokf_version: 1\n");
+        no("---\ntitle: x\n---\n");
+        no("# Root\n");
     }
 
     #[test]
@@ -538,6 +562,32 @@ mod tests {
         );
         assert_eq!(find_bundle_root(&dir.join("loose.md")), None);
         assert_eq!(find_bundle_root(&dir.join("missing.md")), None);
+    }
+
+    #[test]
+    fn test_find_bundle_root_agrees_with_the_parser() {
+        // Fences and sizes the parser accepts must mark a bundle root too,
+        // or links could leave a bundle the user sees as one.
+        let dir = crate::source::test_dir("okf-root-lenient");
+        let long = format!(
+            "---\ndescription: {}\nokf_version: \"0.3\"\n---\n",
+            "x".repeat(70_000)
+        );
+        for (name, index) in [
+            ("space", "--- \nokf_version: \"0.3\"\n---\n# Root\n"),
+            ("tab", "---\t\nokf_version: \"0.3\"\n---\n# Root\n"),
+            ("long", long.as_str()),
+        ] {
+            let root = dir.join(name);
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join("index.md"), index).unwrap();
+            std::fs::write(root.join("sub/x.md"), "# X\n").unwrap();
+            assert_eq!(
+                find_bundle_root(&root.join("sub/x.md")),
+                Some(root.clone()),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(unix)]
