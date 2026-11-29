@@ -8,8 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Documents opened for a directory link, in order of preference.
-const DIRECTORY_DOCUMENTS: [&str; 2] = ["index.md", "README.md"];
+use crate::source::DIRECTORY_DOCUMENTS;
 
 /// A link target collected while rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -7,7 +7,9 @@ use crate::theme::ThemeName;
 /// Environment variable that selects the theme (the `--theme` flag wins).
 pub const THEME_ENV: &str = "MDLESS_THEME";
 
-const AFTER_HELP: &str = "\
+/// `--help` epilogue; its key summary is checked against the help overlay
+/// (`help.rs` tests).
+pub const AFTER_HELP: &str = "\
 Keys: j/k scroll, Space/b page, g/G top/bottom, ]/[ headings, / search,
       n/N next/prev match, Tab/Enter select and follow a link, Backspace
       back, m collapse/expand the frontmatter, h or ? help, q quit.

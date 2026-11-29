@@ -32,6 +32,8 @@ ascii = ["dep:figurehead"]
 
 [lints.rust]
 unsafe_code = "forbid"
+# In a binary crate nothing is exported, so this only requires the crate
+# doc (main.rs); item docs are not enforced.
 missing_docs = "warn"
 unused_must_use = "deny"
 

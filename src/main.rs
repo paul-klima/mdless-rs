@@ -1,4 +1,6 @@
-#![allow(missing_docs)]
+//! mdless-rs: a terminal markdown pager with syntax highlighting, OKF
+//! document support and (with the `ascii` feature) Mermaid diagrams.
+
 #[cfg(feature = "ascii")]
 mod ascii_render;
 mod cli;
@@ -31,8 +33,6 @@ use crossterm::terminal;
 const MIN_PIPE_WIDTH: usize = 20;
 const MAX_PIPE_WIDTH: usize = 1000;
 const DEFAULT_PIPE_WIDTH: usize = 80;
-
-const TRUNCATED_WARNING: &str = "warning: input truncated at 100 MiB";
 
 fn main() -> ExitCode {
     match run() {
@@ -89,7 +89,7 @@ fn run() -> Result<ExitCode> {
     // Not a terminal (piped/redirected): print plain text, no escape codes.
     if !io::stdout().is_terminal() {
         if input.truncated {
-            let _ = writeln!(io::stderr(), "mdless-rs: {TRUNCATED_WARNING}");
+            let _ = writeln!(io::stderr(), "mdless-rs: {}", source::truncated_warning());
         }
         let width = piped_width(std::env::var("COLUMNS").ok().as_deref(), || {
             terminal::size().ok().map(|(w, _)| usize::from(w))
@@ -117,7 +117,7 @@ fn run() -> Result<ExitCode> {
         diagram_renderer,
     );
     if input.truncated {
-        pager.set_message(TRUNCATED_WARNING);
+        pager.set_message(source::truncated_warning());
     }
     let outcome = pager.run()?;
     Ok(outcome.map_or(ExitCode::SUCCESS, pager::exit_with_signal))
