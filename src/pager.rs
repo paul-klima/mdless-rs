@@ -801,6 +801,8 @@ impl Pager {
             now: crate::okf::now(),
             highlight_time: Some(crate::highlight::MAX_HIGHLIGHT_TIME),
         };
+        // Free the old rendering first, so a re-render never holds two.
+        self.document = Document::new(Vec::new());
         let rendered =
             crate::parser::render_doc(&self.markdown, width, self.renderer.as_ref(), options);
         self.document = Document {
@@ -1369,9 +1371,25 @@ impl Pager {
         let old_offset = self.scroll_offset;
         let current_visible = self.current_match_visible();
 
+        let width_changed = width != self.term_width;
         self.term_width = width;
         self.term_height = height;
         self.viewport_height = height.saturating_sub(1);
+        if !width_changed {
+            // The layout depends only on the width: keep the document and
+            // just re-clamp the scroll positions.
+            self.scroll_offset = self.scroll_offset.min(self.max_scroll());
+            self.help_scroll = self.help_scroll.min(self.help_max_scroll());
+            let line = self
+                .search_state
+                .as_ref()
+                .and_then(SearchState::current_match)
+                .map(|m| m.line_idx);
+            if current_visible && let Some(line) = line {
+                self.reveal(line);
+            }
+            return;
+        }
         self.rebuild();
 
         // Restore the proportional scroll position.
@@ -2327,6 +2345,60 @@ mod tests {
         assert_eq!(state.current_idx, before);
         let line = state.current_match().unwrap().line_idx;
         assert!(line >= p.scroll_offset && line < p.scroll_offset + p.viewport_height);
+    }
+
+    #[test]
+    fn test_height_only_resize_does_not_rerender() {
+        let mut p = pager(&long_doc(200), 60, 20);
+        p.handle_action(&Action::GoBottom);
+        let lines = p.document.lines.as_ptr();
+        let total = p.document.lines.len();
+
+        p.handle_action(&Action::Resize(60, 40));
+        assert_eq!(p.document.lines.as_ptr(), lines, "document re-rendered");
+        assert_eq!(p.viewport_height, 39);
+        assert_eq!(p.scroll_offset, p.max_scroll(), "scroll clamped");
+
+        p.handle_action(&Action::Resize(60, 10));
+        assert_eq!(p.document.lines.as_ptr(), lines);
+        assert_eq!(p.document.lines.len(), total);
+        assert_eq!(p.viewport_height, 9);
+
+        // A width change still re-renders.
+        let md = "word ".repeat(400);
+        let mut p = pager(&md, 60, 20);
+        let before = p.document.lines.len();
+        p.handle_action(&Action::Resize(30, 20));
+        assert!(p.document.lines.len() > before);
+    }
+
+    #[test]
+    fn test_height_only_resize_keeps_current_match_visible() {
+        let md = (0..40).fold(String::new(), |mut s, i| {
+            let _ = writeln!(s, "para {i} {}\n", if i == 12 { "foo" } else { "bar" });
+            s
+        });
+        let mut p = pager(&md, 60, 31);
+        p.handle_action(&Action::StartSearch);
+        for c in "foo".chars() {
+            p.handle_action(&Action::SearchInput(c));
+        }
+        p.handle_action(&Action::SearchConfirm);
+        let line = p
+            .search_state
+            .as_ref()
+            .unwrap()
+            .current_match()
+            .unwrap()
+            .line_idx;
+        assert!(line >= p.scroll_offset && line < p.scroll_offset + p.viewport_height);
+        p.handle_action(&Action::Resize(60, 6));
+        assert!(
+            line >= p.scroll_offset && line < p.scroll_offset + p.viewport_height,
+            "{line} not in {}+{}",
+            p.scroll_offset,
+            p.viewport_height
+        );
     }
 
     #[test]
