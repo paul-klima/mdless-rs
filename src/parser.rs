@@ -2429,6 +2429,15 @@ mod tests {
     }
 
     #[test]
+    fn test_frontmatter_summary_shows_scalars_as_written() {
+        let r = render_fm(
+            "---\ntype: X\ntitle: 007\nokf_version: 1.0\n---\n\nbody\n",
+            FrontmatterView::Collapsed,
+        );
+        assert_eq!(plain_lines(&r.lines)[0], "▸ X · 007 · OKF v1.0");
+    }
+
+    #[test]
     fn test_frontmatter_generic_and_unparsed() {
         let r = render_fm(
             "---\ntitle: Notes\nlayout: post\n---\n\nbody\n",
