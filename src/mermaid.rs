@@ -243,32 +243,57 @@ pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
 ///
 /// Returns `true` if the text has a title line followed by at least 3 lines
 /// whose first non-whitespace token is an arrow pattern (`→`, `->`, `=>`,
-/// `==>`, `-->`), and none of those lines contain code-like characters
-/// (`{`, `}`, `;`).
+/// `==>`, `-->`), where
+/// - every other non-blank line after the title is a continuation of the
+///   step above it, i.e. indented deeper than that step's arrow line;
+/// - no line contains code-like characters (`{`, `}`, `;`);
+/// - the title does not look like code or a prompt
+///   ([`title_looks_like_code`]).
+///
+/// irb transcripts (`=> value` lines) and Haskell signatures (leading
+/// `::`/`=>`/`->`) are therefore left as code (review mermaid-3).
 pub fn is_arrow_flow(source: &str) -> bool {
-    let lines: Vec<&str> = source.lines().filter(|l| !l.trim().is_empty()).collect();
-
-    // Need at least a title + 3 arrow lines
-    if lines.len() < 4 {
+    let mut lines = source.lines().filter(|l| !l.trim().is_empty());
+    let Some(title) = lines.next() else {
+        return false;
+    };
+    if title_looks_like_code(title.trim()) || has_code_chars(title) {
         return false;
     }
-
-    let non_title_lines = &lines[1..];
-    let mut arrow_count = 0;
-
-    for line in non_title_lines {
-        let trimmed = line.trim_start();
-        if starts_with_arrow(trimmed) {
-            // Reject if line contains code-like characters
-            if trimmed.contains('{') || trimmed.contains('}') || trimmed.contains(';') {
-                return false;
-            }
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut arrow_count: usize = 0;
+    // indentation of the most recent arrow line
+    let mut step_indent: Option<usize> = None;
+    for line in lines {
+        if has_code_chars(line) {
+            return false;
+        }
+        if starts_with_arrow(line.trim_start()) {
             arrow_count += 1;
+            step_indent = Some(indent(line));
+        } else if step_indent.is_none_or(|i| indent(line) <= i) {
+            // not a continuation of the step above
+            return false;
         }
     }
+    arrow_count >= 3
+}
 
-    // At least 3 arrow-prefixed lines, and >=50% of non-title lines
-    arrow_count >= 3 && arrow_count * 2 >= non_title_lines.len()
+/// `{`, `}` or `;`: the line is code, not a step.
+fn has_code_chars(line: &str) -> bool {
+    line.contains(['{', '}', ';'])
+}
+
+/// Does an arrow-flow title look like code or a REPL/shell prompt? A type
+/// annotation (`::`), a title starting with an arrow, a first word that is
+/// a prompt (`$`, `#`, `%`, `...`, `λ`) or ends in `>` (`>`, `>>`, `>>>`,
+/// `irb>`, `pry(main)>`, `irb(main):001:0>`, `ghci>`).
+fn title_looks_like_code(title: &str) -> bool {
+    let first = title.split_whitespace().next().unwrap_or("");
+    title.contains("::")
+        || starts_with_arrow(title)
+        || matches!(first, "$" | "#" | "%" | "..." | "λ")
+        || first.ends_with('>')
 }
 
 /// Attempt to render `source` as an arrow-flow box diagram.
@@ -1776,6 +1801,42 @@ mod tests {
     fn test_is_arrow_flow_shell_redirects() {
         let source = "echo hello >> file.txt\necho world >> file.txt\ncat file.txt >> output.txt";
         assert!(!is_arrow_flow(source));
+    }
+
+    /// Review mermaid-3: code that only looks like a step list.
+    const IRB: &str = "irb> 1 + 1\n=> 2\nirb> [1, 2].sum\n=> 3\nirb> \"a\" * 2\n=> \"aa\"";
+    const HASKELL: &str = "mapM_\n  :: (Foldable t, Monad m)\n  => (a -> m b)\n  -> t a\n  -> m ()";
+
+    #[test]
+    fn test_is_arrow_flow_rejects_code_lookalikes() {
+        for src in [
+            IRB,
+            HASKELL,
+            // signature on the title line
+            "mapM_ :: (Foldable t, Monad m)\n  => (a -> m b)\n  -> t a\n  -> m ()",
+            // prompts
+            ">> x = 1\n=> 1\n=> 2\n=> 3",
+            "$ ls\n-> a\n-> b\n-> c",
+            "pry(main)> foo\n=> 1\n=> 2\n=> 3",
+            // a non-arrow line at the arrows' indentation is not a continuation
+            "Flow\n-> a\nb\n-> c\n-> d",
+        ] {
+            assert!(!is_arrow_flow(src), "{src}");
+            assert!(
+                render_arrow_flow(src, 80, &test_styles()).is_none(),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_arrow_flow_keeps_indented_continuations() {
+        assert!(is_arrow_flow(
+            "Flow\n-> step1\n   continued\n-> step2\n-> step3"
+        ));
+        assert!(is_arrow_flow(
+            "Login flow\n    → getIdToken()\n        (cached)\n    → Bearer token\n    → API call"
+        ));
     }
 
     #[test]

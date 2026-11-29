@@ -220,6 +220,8 @@ struct Flow {
 struct CodeState {
     buf: String,
     lang: String,
+    /// A fenced block rather than an indented one; only fenced blocks can be diagrams.
+    fenced: bool,
 }
 
 struct LinkState {
@@ -701,13 +703,14 @@ impl<'a> Renderer<'a> {
             Tag::Item => self.start_item(),
             Tag::CodeBlock(kind) => {
                 self.flush_line();
-                let lang = match kind {
-                    CodeBlockKind::Fenced(info) => fence_language(&info),
-                    CodeBlockKind::Indented => String::new(),
+                let (lang, fenced) = match kind {
+                    CodeBlockKind::Fenced(info) => (fence_language(&info), true),
+                    CodeBlockKind::Indented => (String::new(), false),
                 };
                 self.code = Some(CodeState {
                     buf: String::new(),
                     lang,
+                    fenced,
                 });
             }
             Tag::HtmlBlock => {
@@ -1013,7 +1016,8 @@ impl<'a> Renderer<'a> {
             let available_width = self.content_width().saturating_sub(2);
             self.diagram_renderer
                 .render_mermaid(&source, available_width, &self.theme.diagram)
-        } else if lang.is_empty() {
+        } else if lang.is_empty() && code.fenced {
+            // Indented code blocks are always code (review mermaid-3).
             let available_width = self.content_width().saturating_sub(2);
             self.diagram_renderer
                 .render_arrow_flow(&source, available_width, &self.theme.diagram)
@@ -2729,6 +2733,36 @@ mod tests {
             !text.contains("flow"),
             "Rust code should not be detected as flow"
         );
+    }
+
+    /// Review mermaid-3: indented code blocks and irb/Haskell code stay code,
+    /// with every arrow and line kept.
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_code_lookalikes_stay_plain_code() {
+        let renderer = crate::ascii_render::AsciiRenderer;
+        let irb = "irb> 1 + 1\n=> 2\nirb> [1, 2].sum\n=> 3\nirb> \"a\" * 2\n=> \"aa\"";
+        let haskell = "mapM_\n  :: (Foldable t, Monad m)\n  => (a -> m b)\n  -> t a\n  -> m ()";
+        let flow = "Login flow\n    → getIdToken()\n    → Bearer token\n    → API call";
+        let fenced = |code: &str| format!("```\n{code}\n```\n");
+        let indented = |code: &str| {
+            code.lines().fold(String::new(), |mut md, l| {
+                md.push_str("    ");
+                md.push_str(l);
+                md.push('\n');
+                md
+            })
+        };
+        for md in [fenced(irb), fenced(haskell), indented(flow), indented(irb)] {
+            let text = doc_plain_text(&super::render(&md, 80, &renderer));
+            assert!(!text.contains('▼'), "not a flow: {text}");
+            for line in md.lines() {
+                let line = line.trim();
+                if !line.starts_with("```") {
+                    assert!(text.contains(line), "{line:?} kept in {text}");
+                }
+            }
+        }
     }
 
     #[cfg(feature = "ascii")]
