@@ -2,7 +2,7 @@ use crate::links::LinkTarget;
 use crate::okf::{Meta, Staleness, Status, Trust};
 use crate::renderer::DiagramRenderer;
 use crate::sanitize::Piece;
-use crate::style::{SpanStyle, StyledLine, StyledSpan, hyperlink_target};
+use crate::style::{Pad, SpanStyle, StyledLine, StyledSpan, hyperlink_target};
 use crate::table::{Alignment, TableState};
 #[cfg(test)]
 use crate::theme;
@@ -252,7 +252,7 @@ struct Flow {
     prefix_width: usize,
     containers: Vec<Container>,
     list_depth: usize,
-    current_spans: Vec<StyledSpan>,
+    current_spans: wrap::Runs,
     /// `current_spans` holds only inline list markers of items nested past the
     /// depth cap. Such lines are not flushed at the next nested list, so a deep
     /// chain renders as one line `• • • … x` instead of one line per level.
@@ -440,9 +440,16 @@ impl<'a> Renderer<'a> {
     }
 
     fn emit_line(&mut self, spans: Vec<StyledSpan>) {
+        self.emit_padded_line(spans, None);
+    }
+
+    /// Emit a line with trailing blank cells (see [`Pad`]).
+    fn emit_padded_line(&mut self, spans: Vec<StyledSpan>, pad: Option<Pad>) {
         let mut line = self.build_prefix(true);
         line.extend(spans);
-        self.flow.lines.push(StyledLine::new(line));
+        let mut line = StyledLine::new(line);
+        line.pad = pad;
+        self.flow.lines.push(line);
         self.flow.last_blank = false;
     }
 
@@ -462,8 +469,12 @@ impl<'a> Renderer<'a> {
         if self.flow.current_spans.is_empty() {
             return;
         }
-        let spans = std::mem::take(&mut self.flow.current_spans);
-        self.emit_wrapped(&spans);
+        let runs = std::mem::take(&mut self.flow.current_spans);
+        // word_wrap degenerates to "no wrapping" at widths <= 1.
+        let wrap_width = self.content_width().max(2);
+        for line in wrap::wrap_runs(&runs, wrap_width) {
+            self.emit_line(line.spans);
+        }
     }
 
     /// Push a blank separator line. Consecutive blank lines and a blank line
@@ -519,7 +530,10 @@ impl<'a> Renderer<'a> {
         if self.table.is_some() {
             self.table_cell_spans.push(span);
         } else {
-            self.flow.current_spans.push(span);
+            // Stored compactly, with adjacent text of the same format
+            // merged: a paragraph of many short lines (one Text and one
+            // SoftBreak event each) is a single run.
+            self.flow.current_spans.push(&span);
             self.flow.markers_only = false;
         }
     }
@@ -915,7 +929,7 @@ impl<'a> Renderer<'a> {
             let markers_only = self.flow.current_spans.is_empty() || self.flow.markers_only;
             self.flow
                 .current_spans
-                .push(StyledSpan::new(marker, bullet));
+                .push(&StyledSpan::new(marker, bullet));
             self.flow.markers_only = markers_only;
         }
         self.flow.containers.push(Container::Item {
@@ -1200,10 +1214,8 @@ impl<'a> Renderer<'a> {
                     spans.push(StyledSpan::new(text, label_style));
                     rest = 1;
                 }
-                if rest > 0 {
-                    spans.push(fill(rest));
-                }
-                self.emit_line(spans);
+                // The right padding is a width, not a string of spaces.
+                self.emit_padded_line(spans, Pad::new(rest, bg));
             }
         }
     }
@@ -2072,8 +2084,16 @@ mod tests {
         plain_lines(doc_lines).join("\n")
     }
 
+    /// The lines as drawn: the text plus the padding as spaces.
     fn plain_lines(doc_lines: &[StyledLine]) -> Vec<String> {
-        doc_lines.iter().map(StyledLine::plain_text).collect()
+        doc_lines.iter().map(drawn_text).collect()
+    }
+
+    fn drawn_text(line: &StyledLine) -> String {
+        line.padded_spans()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect()
     }
 
     fn render_plain(md: &str, width: usize) -> Vec<String> {
@@ -2084,7 +2104,7 @@ mod tests {
         render_with(
             md,
             width,
-            &NoopRenderer,
+            &crate::renderer::NoopRenderer,
             RenderOptions {
                 hyperlinks,
                 ..RenderOptions::plain(theme)
@@ -2449,6 +2469,44 @@ mod tests {
             assert_eq!(xs, 150, "code content lost");
             assert!(lines.iter().any(|l| l.contains('↪')));
         }
+    }
+
+    #[test]
+    fn test_code_panel_padding_is_a_width() {
+        // The right padding is kept as a width, not as spaces, so a wide
+        // terminal does not multiply the memory of every code line.
+        let theme = Theme::dark();
+        let lines = render_theme("```python\nx = 1\n\ny = 2\n```\n", 2000, &theme, false);
+        let panel: Vec<_> = lines.iter().filter(|l| l.pad.is_some()).collect();
+        assert_eq!(panel.len(), 3, "{lines:?}");
+        // The first line also holds the gap before the language label.
+        for line in panel.into_iter().skip(1) {
+            assert_eq!(line.width(), 2000);
+            let bytes: usize = line.spans.iter().map(|s| s.text.len()).sum();
+            assert!(bytes < 20, "{bytes} bytes: {:?}", line.spans);
+            assert_eq!(
+                line.pad.map(Pad::style),
+                Some(SpanStyle::PLAIN.on(theme.code_bg.unwrap()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_long_paragraph_is_compact() {
+        // Many short lines make one paragraph (one Text and one SoftBreak
+        // event per line); the output must be one span per wrapped line,
+        // not one per source line.
+        let md = "y\n".repeat(100_000);
+        let lines = render(&md, 80, &NoopRenderer);
+        assert_eq!(lines.len(), 2500);
+        assert!(lines.iter().all(|l| l.spans.len() == 1));
+        let bytes: usize = lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .map(|s| s.text.len())
+            .sum();
+        // 40 "y " per line, minus the trailing space at each soft wrap.
+        assert!(bytes <= md.len(), "{bytes}");
     }
 
     #[test]
@@ -2965,7 +3023,7 @@ mod tests {
             "{lines:?}"
         );
         // The summary wraps at 80 columns; the description follows it.
-        let summary = format!("{}{}", lines[0], lines[1]);
+        let summary = format!("{} {}", lines[0], lines[1]);
         for badge in [
             "[deprecated]",
             "→ /tables/customers_v2.md",
@@ -3323,10 +3381,13 @@ mod tests {
         let lines = &doc;
         let panel: Vec<_> = lines.iter().take(3).collect();
         for l in &panel {
-            assert_eq!(width::width(&l.plain_text()), 40, "{:?}", l.plain_text());
-            assert!(l.spans.iter().all(|s| s.style.bg == Some(bg)), "{l:?}");
+            assert_eq!(width::width(&drawn_text(l)), 40, "{:?}", drawn_text(l));
+            assert!(
+                l.padded_spans().iter().all(|s| s.style.bg == Some(bg)),
+                "{l:?}"
+            );
         }
-        let first = panel[0].plain_text();
+        let first = drawn_text(panel[0]);
         assert!(first.starts_with(" fn main()"), "{first:?}");
         assert!(first.ends_with(" rust "), "{first:?}");
         assert!(!panel[1].plain_text().contains("rust"));
@@ -3337,7 +3398,7 @@ mod tests {
         let theme = Theme::dark();
         let md = format!("```python\n{}\n```\n", "x".repeat(50));
         let doc = render_theme(&md, 30, &theme, false);
-        let lines: Vec<String> = doc.iter().map(StyledLine::plain_text).collect();
+        let lines = plain_lines(&doc);
         assert!(lines[0].starts_with(" xxx"), "{lines:?}");
         assert!(lines[1].starts_with("↪xxx"), "{lines:?}");
         for l in lines.iter().take(2) {
