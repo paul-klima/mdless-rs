@@ -25,19 +25,19 @@ processor); the OSC 8 heuristic below is enough (no setting); two releases.
 
 ## 2.1.1 — crashes, hangs and hostile input
 
-- [ ] Ctrl-W in the search prompt panics after a multi-byte space (NBSP, U+3000) [pager-1]
-- [ ] Terminal hangup leaves the pager spinning at 100 % CPU forever [robust-1]
-- [ ] An ancestor `index.md` that is a FIFO or a symlink to `/dev/tty` hangs the pager [security-1]
-- [ ] A late OSC 10/11/DA1 reply (> 100 ms, ssh) is read as keystrokes [theme-1]; raise the query timeout
-- [ ] Ask the terminal's colours also when stdin is piped (the query talks to the tty itself)
-- [ ] Mermaid `&` groups expand past the source budget (4 KB → 42 s) [mermaid-1]
-- [ ] Too-wide diagrams are classified cell by cell before the width check (31 KB → 7.3 GB) [mermaid-2, security-3]
-- [ ] Stacked tables repeat the header per row without a bound (336 KB → 3.5 GB) [security-2]
-- [ ] HTML blocks are quadratic (`<` without `>`, `&` without `;`) [parser-1, robust-2]
-- [ ] Syntax highlighting has no size cap (128 KB of SQL → 15 s) [layout-1, security-5]
-- [ ] Arrow-flow detection takes over irb transcripts and Haskell signatures: make it stricter [mermaid-3]
-- [ ] classDiagram: classes with a body and shorthand are drawn twice; body members become classes [mermaid-5]
-- [ ] Sequence `loop`/`alt`/`opt`/`par`/`rect` blocks are dropped silently: fall back to raw code [mermaid-4]
+- [x] Ctrl-W in the search prompt panics after a multi-byte space (NBSP, U+3000) [pager-1]
+- [x] Terminal hangup leaves the pager spinning at 100 % CPU forever [robust-1]
+- [x] An ancestor `index.md` that is a FIFO or a symlink to `/dev/tty` hangs the pager [security-1]
+- [x] A late OSC 10/11/DA1 reply (> 100 ms, ssh) is read as keystrokes [theme-1]; raise the query timeout
+- [x] Ask the terminal's colours also when stdin is piped (the query talks to the tty itself)
+- [x] Mermaid `&` groups expand past the source budget (4 KB → 42 s) [mermaid-1]
+- [x] Too-wide diagrams are classified cell by cell before the width check (31 KB → 7.3 GB) [mermaid-2, security-3]
+- [x] Stacked tables repeat the header per row without a bound (336 KB → 3.5 GB) [security-2]
+- [x] HTML blocks are quadratic (`<` without `>`, `&` without `;`) [parser-1, robust-2]
+- [x] Syntax highlighting has no size cap (128 KB of SQL → 15 s) [layout-1, security-5]
+- [x] Arrow-flow detection takes over irb transcripts and Haskell signatures: make it stricter [mermaid-3]
+- [x] classDiagram: classes with a body and shorthand are drawn twice; body members become classes [mermaid-5]
+- [x] Sequence `loop`/`alt`/`opt`/`par`/`rect` blocks are dropped silently: fall back to raw code [mermaid-4]
 
 ## 2.2.0 — one width model, visible hidden characters, safer links
 

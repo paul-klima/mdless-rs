@@ -62,7 +62,7 @@ Colour depth:
 
 | Name | Description |
 |---|---|
-| `auto` (default) | Adaptive. Asks the terminal for its background and foreground (OSC 11/10, about 100 ms timeout, only when stdin and stdout are TTYs) and **derives** the palette from them. If the terminal doesn't answer: `COLORFGBG`, then assume dark → `dark`. If the terminal has only 16 colours → `ansi`. |
+| `auto` (default) | Adaptive. Asks the terminal for its background and foreground (OSC 11/10, up to 400 ms, when stdout is a TTY — stdin may be piped; since 2.1.1) and **derives** the palette from them. If the terminal doesn't answer: `COLORFGBG`, then assume dark → `dark`. If the terminal has only 16 colours → `ansi`. |
 | `dark` | Fixed calm palette for dark backgrounds |
 | `light` | Fixed calm palette for light backgrounds |
 | `ansi` | Uses only the 16 named ANSI colours plus attributes, so it follows the terminal's own palette (e.g. a user's Catppuccin or Solarized setup) |

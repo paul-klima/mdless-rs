@@ -14,6 +14,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/review/TASKS.md`). Executed plans, obsolete specs, the 2026-11-10
   review reports and the v0.1 security audit were removed (they remain in git
   history).
+- The `auto` theme also asks the terminal for its colours when the document
+  is piped in (`cat x.md | mdless-rs`); only stdout must be a terminal. The
+  query waits up to 400 ms (was 100 ms); replies that arrive later are
+  ignored instead of being read as keys.
+- Arrow-flow detection is stricter: only fenced blocks without a language
+  qualify (indented code blocks stay code), lines after the first arrow must
+  be arrows or indented continuations, and titles that look like code or a
+  prompt (`name :: Type`, `irb>`, `$`) are excluded, so irb/pry transcripts
+  and Haskell signatures stay code. Qualified names (`Auth::login flow`),
+  `;` and continuation lines in titles still work.
+- Sequence diagrams with `loop`/`alt`/`opt`/`par`/`critical`/`break`/`rect`/
+  `box` blocks or `autonumber` are shown as code instead of silently losing
+  those frames.
+- Syntax highlighting is limited: a code line over 4 KiB and the rest of its
+  block are shown plain, as is code past 128 KiB per document or past 300 ms
+  of highlighting per render in the pager. Very large or minified code shows
+  without colours instead of freezing the pager.
+- Stacked tables cut headers wider than the screen with `…` and stop after
+  100 000 lines with a "… N more rows" line.
 
 ### Fixed
 
@@ -25,6 +44,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pager no longer parses the document a second time on every render.
 - Mermaid preprocessing is linear again on malformed flowchart edges with
   long runs of `-`/`.`/`=` after a label (a 64 KB line took seconds).
+- Ctrl-W in the search prompt no longer crashes after a multi-byte space
+  (NBSP, U+3000).
+- Closing the terminal window or losing the ssh connection ends the pager;
+  before, it kept running at 100 % CPU. A SIGHUP while the terminal is still
+  alive restores it before exiting.
+- A FIFO or a symlink to `/dev/tty` named `index.md` in a parent directory
+  (possible in a cloned repository) no longer hangs the pager; only regular
+  files are read when looking for the bundle root and following links.
+- A colour reply from a slow terminal (over ssh) no longer moves the view,
+  opens the search prompt or swallows `q`. The filter is only active for a
+  few seconds after an unanswered query, so real keys are never swallowed.
+- Small hostile inputs can no longer freeze the pager or use gigabytes of
+  memory: Mermaid `&` groups are expanded within the line and byte budget,
+  diagrams wider than the screen are rejected before post-processing (a
+  31 KB sequence diagram used 7 GB), HTML blocks with many `<` or `&` are
+  processed in linear time (1.6 MB took 38 s), and the stacked table layout
+  is bounded (336 KB of input produced 468 MB).
+- classDiagram: a class with both a body and `X : member` lines is drawn
+  once, and `name : Type` inside a body stays a member instead of becoming a
+  class.
 
 ## [2.1.0] - 2026-11-27
 
