@@ -73,7 +73,7 @@ Colour depth:
 
 The renderer never uses colours directly, only roles:
 
-`text` (None = terminal fg), `muted`, `subtle`, `accent`, `code_fg`, `code_bg` (panel), `inline_code_bg`, `h1`…`h6`, `rule`, `quote_bar`, `quote_text`, `bullet`, `task_done`, `task_open`, `link`, `link_url`, `image`, `footnote`, `meta_key`, `meta_value`, `table_border`, `table_header`, `html`, `kbd`, `mark`, `alert_note`, `alert_tip`, `alert_important`, `alert_warning`, `alert_caution`, `search_match`, `search_current`, `status_bar`, `status_dim`, `help_key`, `help_text`, `diagram` (see the diagram colours spec), plus a `syntax` setting (the syntect theme name and a mute factor).
+`text` (None = terminal fg), `muted`, `subtle`, `accent`, `code_fg`, `code_bg` (panel), `inline_code_bg`, `h1`…`h6`, `rule`, `quote_bar`, `quote_text`, `bullet`, `task_done`, `task_open`, `link`, `link_url`, `image`, `footnote`, `meta_key`, `meta_value`, `table_border`, `table_header`, `html`, `kbd`, `mark`, `hidden` (markers for hidden characters, drawn on `inline_code_bg`; since 2.2.0), `alert_note`, `alert_tip`, `alert_important`, `alert_warning`, `alert_caution`, `search_match`, `search_current`, `status_bar`, `status_dim`, `help_key`, `help_text`, `diagram` (see the diagram colours spec), plus a `syntax` setting (the syntect theme name and a mute factor).
 
 ### Typography (all themes share the structure)
 
@@ -105,6 +105,7 @@ Let `mix(a, b, t)` be linear interpolation in sRGB, and `L` the relative luminan
 - The status bar's muted and subtle tones are mixed from the status bar background, not the page.
 - Alerts: note = accent, tip hue 145°, important hue 270°, warning hue 40°, caution hue 0°; all at saturation 0.35 with the contrast rule.
 - `search_match bg = mix(bg, code_fg, 0.28)`, `search_current bg = code_fg` with fg = bg; a match switches to black or white text when the text colour would lose contrast on it.
+- `hidden`: hue 15°, saturation 0.45, readable (≥ 4.5:1) on `bg`, `inline_code_bg` and `code_bg`, and still ≥ 4.5:1 and distinct from `code_fg` and the text colour after 256-colour quantization.
 - Syntax tokens are mixed toward the text colour as before, then pulled further until each reaches 3:1 against the code panel.
 
 The fixed `dark`/`light` palettes are the same derivation applied to a reference bg/fg: dark `#1c1e22`/`#d4d7dc`, light `#fafafa`/`#2a2d33`.

@@ -55,6 +55,23 @@ processor); the OSC 8 heuristic below is enough (no setting); two releases.
 - [x] Contrast checked against the page, not the role's own background [theme-2]; `--list-themes` "now:" [theme-3]; `--info` reason [theme-4, arch-1]
 - [x] MSRV only checked on `main` [arch-2]; dead panic re-activation path [arch-3]; the Rgb guard test covers 10 of 20 modules [arch-4]; duplicated constants [arch-6]
 
+Left open by 2.2.0 (follow-ups):
+
+- Terminal-dependent width policy: ambiguous-wide characters (CJK locales),
+  the DECRQM ?2027 grapheme-mode query, and terminals that measure per code
+  point (VTE, xterm, Alacritty), where ZWJ emoji lines can now run past the
+  edge instead of being clipped.
+- figurehead measures boxes with its own unicode-width per character; Mermaid
+  nodes with ZWJ emoji can lose their right border (compare row widths and
+  fall back to the source).
+- Punycode in the `Tab` message folds letter case only, not full IDNA
+  mapping.
+- The 300 ms highlighting limit applies only in the pager, not to piped
+  output.
+- Duplicate footnote definitions with the same label each get an entry
+  under the same number; pulldown-cmark does not end a `<script>` HTML block
+  at an uppercase `</SCRIPT>`.
+
 Not planned: footnote definitions are quadratic inside pulldown-cmark 0.13.1 [robust-5] (report upstream).
 
 # Performance
