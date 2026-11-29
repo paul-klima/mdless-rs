@@ -525,15 +525,7 @@ fn text_declares_okf_version(text: &str) -> bool {
                 }
             }
             Event::End(TagEnd::MetadataBlock(_)) => {
-                let declares = block.take().is_some_and(|raw| {
-                    load_mapping(&raw).is_some_and(|root| {
-                        root.data
-                            .as_mapping_get("okf_version")
-                            .and_then(|v| Source::new(&raw).scalar_text(v))
-                            .is_some()
-                    })
-                });
-                if declares {
+                if block.take().is_some_and(|raw| block_declares_okf_version(&raw)) {
                     return true;
                 }
             }
@@ -541,6 +533,14 @@ fn text_declares_okf_version(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a frontmatter block declares `okf_version`, read exactly as the
+/// renderer reads it for its summary (control characters dropped first).
+fn block_declares_okf_version(raw: &str) -> bool {
+    Meta::parse(&crate::parser::without_controls(raw), 0)
+        .okf_version
+        .is_some()
 }
 
 #[cfg(test)]
@@ -770,6 +770,20 @@ mod tests {
         no("---\nunclosed\nokf_version: 1\n");
         no("---\ntitle: x\n---\n");
         no("# Root\n");
+        // Control characters are dropped before parsing, as the renderer
+        // does: a CR that breaks the raw YAML must not hide the version.
+        for text in [
+            "---\nokf_version: \"0.3\"\ntype\r: Bundle\n---\n# Root\n",
+            "---\nokf_version: \"0.3\"\ntitle: a\rb\n---\n",
+            "---\nokf_\u{1}version: \"0.3\"\n---\n",
+        ] {
+            yes(text);
+            let shown = crate::parser::render(text, 80, &crate::renderer::NoopRenderer)
+                .iter()
+                .map(crate::style::StyledLine::plain_text)
+                .collect::<String>();
+            assert!(shown.contains("OKF v0.3"), "{shown}");
+        }
     }
 
     #[test]

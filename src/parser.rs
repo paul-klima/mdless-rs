@@ -1616,7 +1616,7 @@ fn strip_inline(text: &str) -> String {
 }
 
 /// Text without control characters (other hidden characters are kept).
-fn without_controls(text: &str) -> Cow<'_, str> {
+pub(crate) fn without_controls(text: &str) -> Cow<'_, str> {
     let control = |c: char| sanitize::class(c) == sanitize::Class::Control;
     if text.chars().any(control) {
         Cow::Owned(text.chars().filter(|&c| !control(c)).collect())
