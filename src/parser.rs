@@ -6,7 +6,7 @@ use crate::table::{Alignment, TableState};
 #[cfg(test)]
 use crate::theme;
 use crate::theme::Theme;
-use crate::{highlight, width, wrap};
+use crate::{highlight, sanitize, width, wrap};
 use crossterm::style::Color;
 use pulldown_cmark::{
     BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
@@ -1401,39 +1401,9 @@ const fn alert_title(kind: BlockQuoteKind) -> &'static str {
     }
 }
 
-/// Characters that must never reach the terminal: C0/C1 controls (except
-/// TAB and LF), DEL, and invisible format characters that can reorder or
-/// hide text (bidi overrides/isolates, zero-width space, BOM, line/paragraph
-/// separators). ZWJ/ZWNJ (U+200C/U+200D) are kept: they are part of emoji
-/// sequences and some scripts.
-const fn is_unsafe_char(c: char) -> bool {
-    match c {
-        '\t' | '\n' => false,
-        '\u{0}'..='\u{1F}'
-        | '\u{7F}'..='\u{9F}'
-        | '\u{200B}'
-        | '\u{200E}'
-        | '\u{200F}'
-        | '\u{202A}'..='\u{202E}'
-        | '\u{2066}'..='\u{2069}'
-        | '\u{2028}'
-        | '\u{2029}'
-        | '\u{061C}'
-        | '\u{FEFF}' => true,
-        _ => false,
-    }
-}
-
-/// Strip terminal-unsafe characters from text.
-///
-/// Keeps TAB and LF. Removes ESC, BEL, CR, DEL, all other C0/C1 control
-/// codes (which could be used for terminal escape injection) and bidi /
-/// zero-width format characters (which can be used to spoof displayed text).
+/// Document text without its hidden characters (keeps TAB and LF).
 pub fn sanitize_control_chars(text: &str) -> String {
-    if !text.chars().any(is_unsafe_char) {
-        return text.to_owned();
-    }
-    text.chars().filter(|&c| !is_unsafe_char(c)).collect()
+    sanitize::strip(text).into_owned()
 }
 
 /// Sanitize text for inline (non-code) output: like
@@ -2143,52 +2113,10 @@ mod tests {
 
     // ----- T2.7 sanitizer -----------------------------------------------------
 
-    #[test]
-    fn test_sanitize_strips_esc() {
-        assert_eq!(
-            sanitize_control_chars("hello\x1b]0;PWN\x07world"),
-            "hello]0;PWNworld"
-        );
-    }
-
-    #[test]
-    fn test_sanitize_preserves_tab_and_newline() {
-        assert_eq!(sanitize_control_chars("a\tb\nc"), "a\tb\nc");
-    }
-
-    #[test]
-    fn test_sanitize_strips_cr() {
-        assert_eq!(sanitize_control_chars("c\rd"), "cd");
-    }
-
-    #[test]
-    fn test_sanitize_strips_del_and_c1() {
-        assert_eq!(sanitize_control_chars("\u{9b}2J"), "2J");
-        assert_eq!(sanitize_control_chars("\u{9d}0;x\u{9c}"), "0;x");
-        assert_eq!(sanitize_control_chars("a\x7fb"), "ab");
-    }
-
-    #[test]
-    fn test_sanitize_strips_bidi_and_zero_width() {
-        assert_eq!(sanitize_control_chars("abc\u{202e}evil\u{202c}"), "abcevil");
-        assert_eq!(
-            sanitize_control_chars("a\u{200b}b\u{feff}c\u{2066}d"),
-            "abcd"
-        );
-        // ZWJ is kept (emoji sequences).
-        assert_eq!(sanitize_control_chars("a\u{200d}b"), "a\u{200d}b");
-    }
-
-    #[test]
-    fn test_sanitize_fast_path() {
-        let clean = "normal text 你好";
-        assert_eq!(sanitize_control_chars(clean), clean);
-    }
-
     fn assert_clean(text: &str) {
         for c in text.chars() {
             assert!(
-                !is_unsafe_char(c) && c != '\t',
+                sanitize::class(c) == sanitize::Class::Safe && c != '\t',
                 "unsafe char {c:?} in {text:?}"
             );
         }

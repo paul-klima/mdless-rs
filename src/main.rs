@@ -15,6 +15,7 @@ mod okf;
 mod pager;
 mod parser;
 mod renderer;
+mod sanitize;
 mod search;
 mod source;
 mod style;
@@ -43,7 +44,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             // One line, with control/bidi characters from paths neutralised.
-            let msg = pager::sanitize_for_display(&format!("{err:#}"));
+            let msg = sanitize::for_display(&format!("{err:#}"));
             let _ = writeln!(io::stderr(), "mdless-rs: {msg}");
             ExitCode::FAILURE
         }
@@ -62,7 +63,7 @@ fn run() -> Result<ExitCode> {
     let env_theme = std::env::var(cli::THEME_ENV).ok();
     let (choice, source) = cli::theme_choice(args.theme, env_theme.as_deref());
     if let cli::ThemeSource::InvalidEnv(value) = &source {
-        let value = pager::sanitize_for_display(value);
+        let value = sanitize::for_display(value);
         let _ = writeln!(
             io::stderr(),
             "mdless-rs: ignoring {}={value}: not a theme (see --list-themes)",
@@ -176,7 +177,7 @@ fn write_plain(lines: &[style::StyledLine]) -> io::Result<()> {
     for dl in lines {
         let line = dl;
         for span in &line.spans {
-            out.write_all(span.text.as_bytes())?;
+            out.write_all(sanitize::output_safe(&span.text).as_bytes())?;
         }
         out.write_all(b"\n")?;
     }

@@ -27,6 +27,7 @@ use crate::input::{self, Action, InputMode};
 use crate::links::{self, Resolved};
 use crate::parser::{FrontmatterView, Heading};
 use crate::renderer::DiagramRenderer;
+use crate::sanitize;
 use crate::search::{Jump, SearchState};
 use crate::style::{Document, Output, SpanStyle, StyledLine};
 use crate::termcaps::Caps;
@@ -55,28 +56,6 @@ const MIN_NAME_CELLS: usize = 12;
 const MAX_STATUS_QUERY_CELLS: usize = 24;
 /// Documents kept on the back stack.
 const MAX_HISTORY: usize = 100;
-
-// ---------------------------------------------------------------------------
-// Text helpers (pure)
-// ---------------------------------------------------------------------------
-
-/// Characters that must never reach the terminal from untrusted text (file
-/// names, queries, error messages): C0 controls, DEL, C1 controls and bidi
-/// overrides/isolates/marks.
-fn is_unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
-}
-
-/// Replace control and bidi characters with `?` so the text is safe to show.
-pub fn sanitize_for_display(s: &str) -> String {
-    s.chars()
-        .map(|c| if is_unsafe_char(c) { '?' } else { c })
-        .collect()
-}
 
 // ---------------------------------------------------------------------------
 // Status bar (pure)
@@ -405,7 +384,7 @@ fn document_name(path: &Path, given: Option<&str>, root: Option<&Path>) -> Strin
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         Some(format!("{name}:/{}", rel.display()))
     });
-    sanitize_for_display(
+    sanitize::for_display(
         &in_bundle
             .unwrap_or_else(|| given.map_or_else(|| path.display().to_string(), str::to_owned)),
     )
@@ -731,7 +710,7 @@ impl Pager {
         let (width, height) = size;
         let bundle_root = path.as_deref().and_then(crate::okf::find_bundle_root);
         let display_name = path.as_deref().map_or_else(
-            || sanitize_for_display(filename.unwrap_or("[stdin]")),
+            || sanitize::for_display(filename.unwrap_or("[stdin]")),
             |p| document_name(p, filename, bundle_root.as_deref()),
         );
         let mut pager = Self {
@@ -771,7 +750,7 @@ impl Pager {
 
     /// Show a one-off message in the status bar (cleared on the next key).
     pub fn set_message(&mut self, message: impl Into<String>) {
-        self.message = Some(sanitize_for_display(&message.into()));
+        self.message = Some(sanitize::for_display(&message.into()));
     }
 
     /// Run the pager. Returns `Some(signal)` if a terminating signal ended it;
@@ -987,7 +966,7 @@ impl Pager {
                 self.search_input.clear();
             }
             Action::SearchInput(c) => {
-                if !is_unsafe_char(*c) && self.search_input.chars().count() < MAX_QUERY_CHARS {
+                if !c.is_control() && self.search_input.chars().count() < MAX_QUERY_CHARS {
                     self.search_input.push(*c);
                 }
             }
@@ -1089,11 +1068,11 @@ impl Pager {
             return;
         }
         match SearchState::new(query, &self.document) {
-            Err(msg) => self.message = Some(sanitize_for_display(&msg)),
+            Err(msg) => self.message = Some(sanitize::for_display(&msg)),
             Ok(state) if state.match_count() == 0 => {
                 self.message = Some(format!(
                     "Pattern not found: {}",
-                    sanitize_for_display(&state.query)
+                    sanitize::for_display(&state.query)
                 ));
             }
             Ok(mut state) => {
@@ -1129,7 +1108,7 @@ impl Pager {
                 Jump::NoMatches => {
                     self.message = Some(format!(
                         "Pattern not found: {}",
-                        sanitize_for_display(&state.query)
+                        sanitize::for_display(&state.query)
                     ));
                     return;
                 }
@@ -1472,7 +1451,9 @@ impl Pager {
                 }
                 open = wanted;
             }
-            queue!(buf, PrintStyledContent(StyledContent::new(style, text)))?;
+            // Defence in depth: no control character from a document.
+            let text = sanitize::output_safe(text);
+            queue!(buf, PrintStyledContent(StyledContent::new(style, &*text)))?;
         }
         if open.is_some() {
             buf.extend_from_slice(OSC8_CLOSE);
@@ -1503,7 +1484,8 @@ impl Pager {
             self.document.lines.len(),
         );
         let search = self.search_state.as_ref().map(|s| {
-            let q = truncate_with_ellipsis(&sanitize_for_display(&s.query), MAX_STATUS_QUERY_CELLS);
+            let q =
+                truncate_with_ellipsis(&sanitize::for_display(&s.query), MAX_STATUS_QUERY_CELLS);
             s.current_match_number().map_or_else(
                 || format!("/{q} [0/0]"),
                 |i| format!("/{q} [{i}/{}]", s.match_count()),
@@ -1531,7 +1513,8 @@ impl Pager {
         let style = self.look.status(theme.status_bar);
         queue!(buf, cursor::MoveTo(0, row))?;
         if self.mode == InputMode::Search {
-            let (text, col) = compose_prompt(&self.search_input, self.term_width);
+            let (text, col) =
+                compose_prompt(&sanitize::for_display(&self.search_input), self.term_width);
             queue!(
                 buf,
                 PrintStyledContent(StyledContent::new(style, text.as_str())),
@@ -1601,15 +1584,6 @@ mod tests {
             let _ = writeln!(s, "line {i}\n");
             s
         })
-    }
-
-    // -- text helpers --
-
-    #[test]
-    fn test_sanitize_strips_controls_and_bidi() {
-        let s = sanitize_for_display("a\x1b]0;x\x07b\u{9b}c\u{202e}d\u{7f}e");
-        assert_eq!(s, "a?]0;x?b?c?d?e");
-        assert_eq!(sanitize_for_display("日本.md"), "日本.md");
     }
 
     // -- status bar --
