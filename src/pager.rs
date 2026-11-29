@@ -40,6 +40,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// spin inside `event::poll`, so the loop may never see the flag).
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(500);
+/// How long the hangup watchdog waits for its terminal restore.
+#[cfg(unix)]
+const HANGUP_RESTORE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Upper bound on events drained in one batch (resize coalescing).
 const MAX_EVENT_BATCH: usize = 4096;
 /// Upper bound for a numeric count prefix.
@@ -506,6 +509,30 @@ fn restore_terminal() {
     let _ = terminal::disable_raw_mode();
 }
 
+/// Restore the terminal from another thread right before the process ends,
+/// best effort: the restoring thread keeps stdout locked afterwards so the
+/// event loop cannot draw over the restored screen, and a terminal that
+/// does not take the output (stalled, gone) delays the exit by at most
+/// [`HANGUP_RESTORE_TIMEOUT`].
+#[cfg(unix)]
+fn restore_terminal_before_exit() {
+    let (done, finished) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("restore".to_owned())
+        .spawn(move || {
+            let _stdout = io::stdout().lock();
+            restore_terminal();
+            let _ = done.send(());
+            // Hold the lock until the process ends.
+            loop {
+                std::thread::park();
+            }
+        });
+    if spawned.is_ok() {
+        let _ = finished.recv_timeout(HANGUP_RESTORE_TIMEOUT);
+    }
+}
+
 /// Raw mode + alternate screen, restored on drop.
 struct TerminalGuard {
     active: bool,
@@ -607,12 +634,15 @@ impl Signals {
         };
         // Hangup watchdog: once the terminal is gone the event loop can be
         // stuck in crossterm (read() = 0 forever), so do not wait for it.
-        // There is nothing left to restore on a dead terminal.
+        // A SIGHUP can also come from `kill -HUP` while the terminal is
+        // alive and the loop is busy (a long re-render), so restore the
+        // terminal first; on a dead terminal that just fails.
         std::thread::Builder::new()
             .name("hangup".to_owned())
             .spawn(move || {
                 if hangup.forever().next().is_some() {
                     std::thread::sleep(HANGUP_GRACE);
+                    restore_terminal_before_exit();
                     let _ = signal_hook::low_level::emulate_default_handler(SIGHUP);
                     std::process::exit(128 + SIGHUP);
                 }
@@ -742,7 +772,8 @@ pub struct Pager {
     count: Option<usize>,
     message: Option<String>,
     last_frame: Vec<u8>,
-    /// Drops late answers to the start-up colour query.
+    /// Drops late answers to the start-up colour query (armed only when it
+    /// got no answer in time).
     replies: input::ReplyFilter,
 }
 
@@ -787,7 +818,10 @@ impl Pager {
             count: None,
             message: None,
             last_frame: Vec::new(),
-            replies: input::ReplyFilter::default(),
+            replies: input::ReplyFilter::new(
+                caps.colors == crate::termcaps::ColorQuery::NoAnswer,
+                std::time::Instant::now(),
+            ),
         };
         pager.rebuild();
         pager
@@ -823,6 +857,7 @@ impl Pager {
             navigable: self.path.is_some(),
             frontmatter: self.frontmatter,
             now: crate::okf::now(),
+            highlight_time: Some(crate::highlight::MAX_HIGHLIGHT_TIME),
         };
         let rendered =
             crate::parser::render_doc(&self.markdown, width, self.renderer.as_ref(), options);
@@ -2163,6 +2198,8 @@ mod tests {
         let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
         let mut p = pager(&long_doc(200), 60, 11);
         p.scroll_offset = 50;
+        // the start-up colour query got no answer in time
+        p.replies = input::ReplyFilter::new(true, std::time::Instant::now());
         // ESC ] 11;rgb:ffff/ffff/ffff ESC \ as crossterm reports it.
         let mut events = vec![key(KeyCode::Char(']'), KeyModifiers::ALT)];
         events.extend(

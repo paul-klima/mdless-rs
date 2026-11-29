@@ -73,6 +73,9 @@ pub struct RenderOptions<'t> {
     pub frontmatter: FrontmatterView,
     /// Current time in Unix seconds (for OKF `stale_after`).
     pub now: i64,
+    /// Wall-clock budget for syntax highlighting in this render; `None`
+    /// limits only the bytes highlighted (deterministic output).
+    pub highlight_time: Option<std::time::Duration>,
 }
 
 impl<'t> RenderOptions<'t> {
@@ -84,6 +87,7 @@ impl<'t> RenderOptions<'t> {
             navigable: false,
             frontmatter: FrontmatterView::Expanded,
             now: crate::okf::now(),
+            highlight_time: None,
         }
     }
 }
@@ -294,7 +298,7 @@ impl<'a> Renderer<'a> {
             headings: Vec::new(),
             heading: None,
             diagram_renderer,
-            highlight_budget: highlight::Budget::default(),
+            highlight_budget: highlight::Budget::new(options.highlight_time),
             flow: Flow::default(),
             style_stack: Vec::new(),
             html_styles: Vec::new(),
@@ -2311,6 +2315,31 @@ mod tests {
         );
         // The last, small block still fits in the budget left.
         assert!(highlighted(&code_lines[per_block * 4]));
+    }
+
+    /// Review 2.1.1 render-2: the time budget is per render and passed in.
+    #[test]
+    fn test_highlight_time_budget() {
+        let md = "```rust\nfn main() {}\n```\n";
+        let theme = Theme::dark();
+        let spans = |time| {
+            let options = RenderOptions {
+                highlight_time: time,
+                ..RenderOptions::plain(&theme)
+            };
+            let lines = render_with(md, 80, &NoopRenderer, options);
+            lines
+                .iter()
+                .find(|l| l.plain_text().contains("fn main"))
+                .map(|l| l.spans.iter().filter(|s| !s.text.trim().is_empty()).count())
+                .unwrap()
+        };
+        assert!(spans(None) > 2, "highlighted");
+        assert!(spans(Some(std::time::Duration::from_secs(3600))) > 2);
+        assert!(
+            spans(Some(std::time::Duration::ZERO)) <= 2,
+            "out of time: plain"
+        );
     }
 
     #[test]

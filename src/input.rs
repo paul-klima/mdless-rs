@@ -5,6 +5,7 @@
 //! pager.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -171,42 +172,68 @@ const MAX_REPLY_CHARS: usize = 64;
 /// scroll and start a search) and Alt-`\` (or Ctrl-G for a BEL terminator).
 /// The DA1 answer (`CSI ? … c`) is already filtered by crossterm. Alt-`]`
 /// does nothing in the pager, so after it every character that can occur in
-/// a colour reply is dropped until the terminator; any other key, or more
-/// than [`MAX_REPLY_CHARS`] characters, ends the reply and counts again.
+/// a colour reply is dropped until the terminator; any other key, more than
+/// [`MAX_REPLY_CHARS`] characters, or a pause longer than [`REPLY_GAP`]
+/// ends the reply and counts again.
+///
+/// A late reply can only follow the start-up query and arrives as one
+/// burst, so the filter is armed only when the query got no answer, and
+/// only for [`REPLY_WINDOW`] after start-up. Keys typed after an accidental
+/// Alt-`]` therefore still work.
 #[derive(Debug, Default)]
 pub struct ReplyFilter {
-    /// Characters swallowed so far, while inside a reply.
-    swallowed: Option<usize>,
+    /// Characters swallowed so far, while inside a reply, and when the last
+    /// event of the reply was seen.
+    swallowed: Option<(usize, Instant)>,
+    /// Alt-`]` starts a reply only before this instant (`None`: never).
+    armed_until: Option<Instant>,
 }
 
+/// How long after start-up a late colour reply is expected.
+pub const REPLY_WINDOW: Duration = Duration::from_secs(5);
+
+/// Longest pause between two events of one reply; a terminal sends the
+/// reply in one write, so it arrives as a burst.
+pub const REPLY_GAP: Duration = Duration::from_millis(50);
+
 impl ReplyFilter {
+    /// A filter armed for [`REPLY_WINDOW`] from `now` if `armed` (the
+    /// start-up colour query got no answer in time), else a no-op filter.
+    pub fn new(armed: bool, now: Instant) -> Self {
+        Self {
+            swallowed: None,
+            armed_until: armed.then(|| now.checked_add(REPLY_WINDOW)).flatten(),
+        }
+    }
+
     /// Whether `event` belongs to a late terminal reply and must be ignored.
     pub fn discard(&mut self, event: &Event) -> bool {
+        self.discard_at(event, Instant::now())
+    }
+
+    /// [`Self::discard`] for an event seen at `now`.
+    pub fn discard_at(&mut self, event: &Event, now: Instant) -> bool {
         let Event::Key(ev) = event else {
             return false;
         };
         let alt = ev.modifiers == KeyModifiers::ALT;
         let plain = (ev.modifiers - KeyModifiers::SHIFT).is_empty();
         let ctrl = ev.modifiers == KeyModifiers::CONTROL;
-        if let Some(n) = self.swallowed {
+        if let Some((n, last)) = self.swallowed.take()
+            && now.saturating_duration_since(last) <= REPLY_GAP
+        {
             match ev.code {
-                KeyCode::Char('\\') if alt => {
-                    self.swallowed = None;
-                    return true;
-                }
-                KeyCode::Char('g') if ctrl => {
-                    self.swallowed = None;
-                    return true;
-                }
+                KeyCode::Char('\\') if alt => return true,
+                KeyCode::Char('g') if ctrl => return true,
                 KeyCode::Char(c) if plain && n < MAX_REPLY_CHARS && is_reply_char(c) => {
-                    self.swallowed = Some(n + 1);
+                    self.swallowed = Some((n + 1, now));
                     return true;
                 }
-                _ => self.swallowed = None,
+                _ => {}
             }
         }
-        if alt && ev.code == KeyCode::Char(']') {
-            self.swallowed = Some(0);
+        if alt && ev.code == KeyCode::Char(']') && self.armed_until.is_some_and(|t| now < t) {
+            self.swallowed = Some((0, now));
             return true;
         }
         false
@@ -272,39 +299,84 @@ mod tests {
         events
     }
 
+    /// A filter armed at `t0`; events are fed at `t0 + ms`.
+    struct Clock {
+        filter: ReplyFilter,
+        t0: Instant,
+    }
+
+    impl Clock {
+        fn armed(armed: bool) -> Self {
+            let t0 = Instant::now();
+            Self {
+                filter: ReplyFilter::new(armed, t0),
+                t0,
+            }
+        }
+
+        fn discard(&mut self, e: &Event, ms: u64) -> bool {
+            self.filter
+                .discard_at(e, self.t0 + Duration::from_millis(ms))
+        }
+    }
+
     #[test]
     fn test_reply_filter_discards_late_colour_replies() {
-        let mut filter = ReplyFilter::default();
+        let mut c = Clock::armed(true);
         let mut events = osc_reply("10;rgb:0000/0000/0000", &alt('\\'));
         events.extend(osc_reply("11;rgb:FFFF/ffff/ffff", &alt('\\')));
         events.extend(osc_reply("11;rgba:ff/ff/ff/ff", &ctrl('g')));
         events.extend(osc_reply("11;#ffffff", &ctrl('g')));
         for e in &events {
-            assert!(filter.discard(e), "{e:?} not discarded");
+            assert!(c.discard(e, 1000), "{e:?} not discarded");
         }
         // Keys after the reply are real again.
-        for c in ['q', '1', '0', 'g', '/'] {
-            assert!(!filter.discard(&ch(c)));
+        for k in ['q', '1', '0', 'g', '/'] {
+            assert!(!c.discard(&ch(k), 1001));
         }
-        assert!(!filter.discard(&Event::Resize(80, 24)));
+        assert!(!c.discard(&Event::Resize(80, 24), 1001));
     }
 
     #[test]
     fn test_reply_filter_lets_real_keys_through() {
-        let mut filter = ReplyFilter::default();
+        let mut c = Clock::armed(true);
         // Alt-] then a key that cannot be part of a reply: the key counts.
-        assert!(filter.discard(&alt(']')));
-        assert!(!filter.discard(&ch('q')));
-        assert!(!filter.discard(&ch('0')));
-        assert!(filter.discard(&alt(']')));
-        assert!(!filter.discard(&key(KeyCode::Enter)));
-        assert!(filter.discard(&alt(']')));
-        assert!(!filter.discard(&ctrl('c')));
+        assert!(c.discard(&alt(']'), 0));
+        assert!(!c.discard(&ch('q'), 0));
+        assert!(!c.discard(&ch('0'), 0));
+        assert!(c.discard(&alt(']'), 0));
+        assert!(!c.discard(&key(KeyCode::Enter), 0));
+        assert!(c.discard(&alt(']'), 0));
+        assert!(!c.discard(&ctrl('c'), 0));
         // An unterminated "reply" stops being swallowed after a bound.
-        assert!(filter.discard(&alt(']')));
-        let swallowed = (0..200).take_while(|_| filter.discard(&ch('0'))).count();
+        assert!(c.discard(&alt(']'), 0));
+        let swallowed = (0..200).take_while(|_| c.discard(&ch('0'), 0)).count();
         assert_eq!(swallowed, MAX_REPLY_CHARS);
-        assert!(!filter.discard(&ch('0')));
+        assert!(!c.discard(&ch('0'), 0));
+    }
+
+    /// Review 2.1.1 terminal-1: after an accidental Alt-] (or a coalesced
+    /// Esc + `]`), keys typed by a human are not swallowed.
+    #[test]
+    fn test_reply_filter_is_time_bounded() {
+        // A pause longer than REPLY_GAP ends the reply.
+        let mut c = Clock::armed(true);
+        assert!(c.discard(&alt(']'), 100));
+        assert!(c.discard(&ch('1'), 120), "within the burst");
+        for (i, k) in ['d', '5', '0', 'g', 'd'].into_iter().enumerate() {
+            let ms = 1600 + 400 * u64::try_from(i).unwrap();
+            assert!(!c.discard(&ch(k), ms), "{k} swallowed");
+        }
+        // After the start-up window Alt-] is just a key.
+        let late = u64::try_from(REPLY_WINDOW.as_millis()).unwrap() + 1;
+        assert!(!c.discard(&alt(']'), late));
+        assert!(!c.discard(&ch('d'), late));
+        // Not armed (the query was answered or not sent): never swallows.
+        let mut c = Clock::armed(false);
+        assert!(!c.discard(&alt(']'), 0));
+        assert!(!c.discard(&ch('d'), 0));
+        let mut filter = ReplyFilter::default();
+        assert!(!filter.discard(&alt(']')));
     }
 
     #[test]
