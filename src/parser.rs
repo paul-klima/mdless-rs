@@ -284,7 +284,10 @@ struct Renderer<'a> {
     // Footnotes: numbered by first reference (or definition).
     footnote_numbers: HashMap<String, usize>,
     footnotes: Vec<(usize, Vec<StyledLine>)>,
-    saved_flow: Option<(Flow, usize)>,
+    /// The flows interrupted by the footnote definitions being rendered, with
+    /// their numbers. A stack: definitions can nest (e.g. in a list item of
+    /// another footnote), and each one becomes its own entry.
+    saved_flow: Vec<(Flow, usize)>,
 }
 
 impl<'a> Renderer<'a> {
@@ -319,7 +322,7 @@ impl<'a> Renderer<'a> {
             image_depth: 0,
             footnote_numbers: HashMap::new(),
             footnotes: Vec::new(),
-            saved_flow: None,
+            saved_flow: Vec::new(),
         }
     }
 
@@ -682,7 +685,7 @@ impl<'a> Renderer<'a> {
                 self.flush_line();
                 // Footnote definitions are rendered into their own flow and
                 // moved to the end, so their line numbers would be wrong.
-                if self.saved_flow.is_none() {
+                if self.saved_flow.is_empty() {
                     self.heading = Some(Heading {
                         line: self.flow.lines.len(),
                         text: String::new(),
@@ -796,13 +799,15 @@ impl<'a> Renderer<'a> {
             }
             Tag::TableCell => self.table_cell_spans.clear(),
             Tag::FootnoteDefinition(label) => {
-                if self.saved_flow.is_some() {
-                    return;
+                // A nested definition interrupts the enclosing footnote: its
+                // flow (with any half-built line) is saved as is and restored
+                // at the end, so the outer footnote continues where it was.
+                if self.saved_flow.is_empty() {
+                    self.flush_line();
                 }
-                self.flush_line();
                 let n = self.footnote_number(&label);
                 let saved = std::mem::take(&mut self.flow);
-                self.saved_flow = Some((saved, n));
+                self.saved_flow.push((saved, n));
                 let marker = format!("[{n}] ");
                 let width = marker.width();
                 self.push_seg(
@@ -1005,7 +1010,7 @@ impl<'a> Renderer<'a> {
                 }
             }
             TagEnd::FootnoteDefinition => {
-                if let Some((saved, n)) = self.saved_flow.take() {
+                if let Some((saved, n)) = self.saved_flow.pop() {
                     self.flush_line();
                     self.flush_pending_marker();
                     let mut lines = std::mem::replace(&mut self.flow, saved).lines;
@@ -2645,6 +2650,39 @@ mod tests {
         assert_eq!(footnote_key("Big  Note"), footnote_key("big\tnote"));
         assert_eq!(footnote_key("ẞ"), footnote_key("SS"));
         assert_ne!(footnote_key("a b"), footnote_key("ab"));
+    }
+
+    #[test]
+    fn test_nested_footnote_definition_stays_in_footnotes() {
+        let md = "- item[^a] one\n- two\n\n[^a]: - fn list\n    - [^b]: nested?\n    - after nested\n\n[^b]: b def\n\nEnd.\n";
+        let lines = render_plain(md, 40);
+        let end = lines.iter().position(|l| l == "End.");
+        let after = lines.iter().position(|l| l.contains("after nested"));
+        let fn_list = lines.iter().position(|l| l.contains("fn list"));
+        let nested = lines.iter().position(|l| l.contains("nested?"));
+        assert!(end.is_some() && after > end && fn_list > end, "{lines:?}");
+        assert!(nested > end, "{lines:?}");
+        // Only the two list items and the paragraph are in the body.
+        let body: Vec<&String> = lines.iter().take_while(|l| *l != "End.").collect();
+        assert_eq!(body, ["• item[1] one", "• two", ""], "{lines:?}");
+        // The rest of footnote [1] keeps its list indentation.
+        assert_eq!(
+            line_with(&lines, "after nested").trim_start(),
+            "• after nested"
+        );
+    }
+
+    #[test]
+    fn test_nested_footnote_definition_does_not_touch_body_containers() {
+        let md = "> quote[^a]\n\n[^a]: > x\n    > [^b]: inner\n    >\n    > y\n\nplain\n";
+        let lines = render_plain(md, 40);
+        let body: Vec<&String> = lines.iter().take_while(|l| !l.starts_with('─')).collect();
+        assert_eq!(body, ["▏ quote[1]", "", "plain", ""], "{lines:?}");
+        // `y` follows `x` in footnote [1], still inside its quote.
+        let x = lines.iter().position(|l| l == "[1] ▏ x");
+        let y = lines.iter().position(|l| l == "    ▏ y");
+        assert!(x.is_some() && y > x, "{lines:?}");
+        assert!(lines.iter().any(|l| l == "[2] inner"), "{lines:?}");
     }
 
     #[test]
