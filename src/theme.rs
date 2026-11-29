@@ -491,10 +491,24 @@ const fn fg(c: Rgb) -> SpanStyle {
     SpanStyle::fg(c.color())
 }
 
+/// Whether a terminal with this background and text colour is in dark mode:
+/// the text is lighter than the background. Only when the two are about
+/// equally light does the background decide (the WCAG crossover, 0.179).
+/// A fixed threshold on the background alone gets mid-grey and pastel
+/// backgrounds wrong for one of dark or light text.
+fn is_dark(bg: Rgb, text_fg: Rgb) -> bool {
+    let (lb, lf) = (luminance(bg), luminance(text_fg));
+    if (lf - lb).abs() < 1e-3 {
+        lb < 0.179
+    } else {
+        lf > lb
+    }
+}
+
 impl Theme {
     /// The calm palette derived from a background and foreground colour.
     pub fn derived(name: ThemeName, bg: Rgb, text_fg: Rgb) -> Self {
-        let dark = luminance(bg) < 0.5;
+        let dark = is_dark(bg, text_fg);
         let muted = mix_with_contrast(bg, text_fg, 0.62, MIN_CONTRAST);
         let subtle = mix_with_contrast(bg, text_fg, 0.30, 1.8);
         let rule = mix(bg, text_fg, 0.20);
@@ -1069,6 +1083,65 @@ mod tests {
                 let c = rgb_of(style).unwrap();
                 assert!(contrast(c, bg) >= MIN_CONTRAST, "{c} on {bg}");
             }
+        }
+    }
+
+    /// Contrast of highlighted code against the code panel: `(plain, min)`,
+    /// where `plain` is the syntect theme's default text colour and `min`
+    /// the weakest token of a short Rust snippet.
+    fn code_contrast(theme: &Theme) -> (f64, f64) {
+        use crate::highlight::{Budget, highlight_code};
+        let panel = theme.code_bg.and_then(Rgb::from_color).unwrap();
+        let text = theme.fg.unwrap();
+        let tokens = |code: &str, lang: &str| -> Vec<f64> {
+            highlight_code(code, lang, theme, &mut Budget::default())
+                .iter()
+                .flat_map(|l| l.spans.clone())
+                .filter(|s| !s.text.trim().is_empty())
+                .map(|s| contrast(rgb_of(s.style).unwrap_or(text), panel))
+                .collect()
+        };
+        let plain = tokens("plain words", "txt")
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        let snippet =
+            "// sum\nfn add(a: u32, b: u32) -> u32 {\n    let s = \"x\";\n    a + b * 2\n}\n";
+        let min = tokens(snippet, "rust")
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        (plain, min)
+    }
+
+    #[test]
+    fn test_is_dark_follows_text_colour() {
+        assert!(is_dark(BLACK, WHITE));
+        assert!(!is_dark(WHITE, BLACK));
+        // Same background, opposite text: opposite sides.
+        assert!(is_dark(MID_GREY, WHITE));
+        assert!(!is_dark(MID_GREY, BLACK));
+        // Text as light as the background: the background decides.
+        assert!(is_dark(DARK_BG, DARK_BG));
+        assert!(!is_dark(MID_GREY, MID_GREY));
+        assert!(is_dark(
+            Rgb::new(0x70, 0x70, 0x70),
+            Rgb::new(0x70, 0x70, 0x70)
+        ));
+    }
+
+    /// The light/dark side (and so the syntect theme) follows the terminal's
+    /// own text colour, not a fixed luminance threshold: dark text on a
+    /// mid-grey or pastel background must not get the dark-mode palette.
+    #[test]
+    fn test_derived_code_readable_on_mid_backgrounds() {
+        for (bg, fg, min) in [
+            (MID_GREY, BLACK, 3.0),
+            (Rgb::new(0xff, 0x8c, 0xd9), Rgb::new(0x0b, 0x0b, 0x0b), 3.0),
+            (Rgb::new(0xaa, 0xaa, 0xaa), BLACK, 3.0),
+            (MID_GREY, WHITE, 2.4),
+        ] {
+            let theme = Theme::derived(ThemeName::Auto, bg, fg);
+            let (plain, _) = code_contrast(&theme);
+            assert!(plain >= min, "{bg}/{fg}: plain code {plain:.2}");
         }
     }
 
