@@ -1444,43 +1444,85 @@ fn find_edge_arrow(s: &str, pos: usize) -> Option<(FlowEdge, usize)> {
     while let Some(&b) = bytes.get(i) {
         if b == b'"' {
             in_quote = !in_quote;
-        } else if !in_quote && b == closer_char && closer_at(s, i, run).is_some() {
-            let (connector, close_end) = closer_at(s, i, run)?;
-            let label = clean_edge_label(&s[end..i]);
-            if label.is_empty() {
-                return None;
+        } else if !in_quote && b == closer_char {
+            // Each run of connector characters is handled in one pass: only
+            // one position in it can start a valid closer, so `closer_at`
+            // runs once per run instead of once per character (which was
+            // quadratic on long mixed runs such as `-.-.-.`).
+            let run_end = connector_run_end(bytes, i);
+            let candidate = closer_candidate(bytes, i, run_end, closer_char);
+            for j in i..run_end {
+                if bytes.get(j) != Some(&closer_char) {
+                    continue;
+                }
+                if j == candidate
+                    && let Some((connector, close_end)) = closer_at(s, j, run)
+                {
+                    let label = clean_edge_label(&s[end..j]);
+                    if label.is_empty() {
+                        return None;
+                    }
+                    return Some((
+                        FlowEdge {
+                            connector,
+                            label: Some(label),
+                        },
+                        close_end,
+                    ));
+                }
+                if closer_char != b'.' && bytes.get(j + 1) == Some(&closer_char) {
+                    // a second `--`/`==` that is not a valid closer: ambiguous, give up
+                    return None;
+                }
             }
-            return Some((
-                FlowEdge {
-                    connector,
-                    label: Some(label),
-                },
-                close_end,
-            ));
-        } else if !in_quote
-            && closer_char != b'.'
-            && bytes.get(i + 1) == Some(&b)
-            && b == closer_char
-        {
-            // a second `--`/`==` that is not a valid closer: ambiguous, give up
-            return None;
+            i = run_end;
+            continue;
         }
         i += 1;
     }
     None
 }
 
+/// End of the run of closer characters (`-`, `=`, `.`, `>`) starting at `i`.
+fn connector_run_end(bytes: &[u8], mut i: usize) -> usize {
+    while bytes
+        .get(i)
+        .is_some_and(|b| matches!(b, b'-' | b'=' | b'.' | b'>'))
+    {
+        i += 1;
+    }
+    i
+}
+
+/// The only position in the run `start..end` where a closer for
+/// `closer_char` can begin. A `.->`/`.-` closer holds exactly one `.`, so it
+/// starts at the run's last `.`. A `-->`/`---`/`==>`/`===` closer is all
+/// `-`/`=` up to an optional `>`, so the first valid start is the beginning
+/// of the trailing block of that character (a longer block stays valid).
+fn closer_candidate(bytes: &[u8], start: usize, end: usize, closer_char: u8) -> usize {
+    if closer_char == b'.' {
+        return (start..end)
+            .rev()
+            .find(|&k| bytes.get(k) == Some(&b'.'))
+            .unwrap_or(end);
+    }
+    let body_end = if end > start && bytes.get(end - 1) == Some(&b'>') {
+        end - 1
+    } else {
+        end
+    };
+    let mut k = body_end;
+    while k > start && bytes.get(k - 1) == Some(&closer_char) {
+        k -= 1;
+    }
+    k
+}
+
 /// If a closer matching `opener` starts at `i`, return its normalized
 /// connector and end index.
 fn closer_at(s: &str, i: usize, opener: &str) -> Option<(&'static str, usize)> {
     let bytes = s.as_bytes();
-    let mut end = i;
-    while bytes
-        .get(end)
-        .is_some_and(|b| matches!(b, b'-' | b'=' | b'.' | b'>'))
-    {
-        end += 1;
-    }
+    let mut end = connector_run_end(bytes, i);
     let mut run = &s[i..end];
     if opener == "--"
         && run == "--"
@@ -2261,6 +2303,68 @@ mod flowchart_tests {
         );
     }
 
+    /// The label-closer search before it was made linear, kept as a reference.
+    fn find_label_closer_reference(s: &str, end: usize, run: &str) -> Option<(FlowEdge, usize)> {
+        let bytes = s.as_bytes();
+        let closer_char = match run {
+            "--" => b'-',
+            "-." => b'.',
+            "==" => b'=',
+            _ => return None,
+        };
+        let mut in_quote = false;
+        let mut i = end;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'"' {
+                in_quote = !in_quote;
+            } else if !in_quote && b == closer_char && closer_at(s, i, run).is_some() {
+                let (connector, close_end) = closer_at(s, i, run)?;
+                let label = clean_edge_label(&s[end..i]);
+                if label.is_empty() {
+                    return None;
+                }
+                let edge = FlowEdge {
+                    connector,
+                    label: Some(label),
+                };
+                return Some((edge, close_end));
+            } else if !in_quote
+                && closer_char != b'.'
+                && bytes.get(i + 1) == Some(&b)
+                && b == closer_char
+            {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn label_closer_search_matches_reference() {
+        const ALPHABET: &[u8] = b"-.=>ox \"a";
+        let mut checked = 0;
+        for opener in ["--", "-.", "=="] {
+            for len in 0..=5 {
+                let total = ALPHABET.len().pow(len);
+                for mut n in 0..total {
+                    let mut tail = String::new();
+                    for _ in 0..len {
+                        tail.push(char::from(ALPHABET[n % ALPHABET.len()]));
+                        n /= ALPHABET.len();
+                    }
+                    let s = format!("A {opener} t{tail}");
+                    let got = find_edge_arrow(&s, 2).map(|(e, i)| (e.connector, e.label, i));
+                    let want = find_label_closer_reference(&s, 4, opener)
+                        .map(|(e, i)| (e.connector, e.label, i));
+                    assert_eq!(got, want, "{s:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 100_000);
+    }
+
     #[test]
     fn find_edge_arrow_reports_end_index() {
         let s = "A -- yes --> B";
@@ -2904,6 +3008,11 @@ mod perf_tests {
             format!("sequenceDiagram\nA{}B: x", "-x".repeat(n / 2)),
             format!("sequenceDiagram\nNote over A: {}", "<br>".repeat(n / 4)),
             format!("classDiagram\n{}", "A : +x\n".repeat(n / 7)),
+            // label edges whose closer search meets one long mixed run
+            format!("graph LR\nA -- x {}y B", "-.".repeat(n / 2)),
+            format!("graph LR\nA -. x {}y B", ".=".repeat(n / 2)),
+            format!("graph LR\nA == x {}y B", "=-".repeat(n / 2)),
+            format!("graph LR\nA -- x {}y B", "-".repeat(n - 20) + ">>"),
         ];
         for src in &cases {
             let (_, t) = timed(|| preprocess_mermaid(src));

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The language label of a code panel is stripped of control, bidi and
+  zero-width characters, so a crafted fence info string can no longer send
+  escape sequences to the terminal.
+- `]`/`[` heading navigation reaches every heading level (H5 and H6 were
+  skipped in most themes). The parser now records the heading lines, so the
+  pager no longer parses the document a second time on every render.
+- Mermaid preprocessing is linear again on malformed flowchart edges with
+  long runs of `-`/`.`/`=` after a label (a 64 KB line took seconds).
+
 ## [2.1.0] - 2026-11-27
 
 ### Added
