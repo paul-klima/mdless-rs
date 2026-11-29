@@ -2,6 +2,7 @@ use crate::style::{SpanStyle, StyledLine, StyledSpan};
 use crate::theme::{self, Rgb, Syntax, SyntaxMode, Theme};
 use crossterm::style::Color;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Style, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -21,17 +22,47 @@ static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
 
 /// Highlighting budget per document, in bytes of code. syntect costs about
-/// 3 µs per byte and runs again on every re-render (resize, `m`, links), so
-/// code blocks beyond this budget are shown without highlighting.
-pub const MAX_HIGHLIGHT_DOC_BYTES: usize = 256 * 1024;
+/// 1–3 µs per byte for typical code but up to about 10 µs per byte with
+/// deeply nested input (JSON, LaTeX, CSS), and it runs again on every
+/// re-render (resize, `m`, links). Code blocks beyond this budget are shown
+/// without highlighting; this bounds a render to roughly 1.3 s in the worst
+/// case, and [`MAX_HIGHLIGHT_TIME`] bounds it further in the pager.
+pub const MAX_HIGHLIGHT_DOC_BYTES: usize = 128 * 1024;
 
-/// What is left of the per-document highlighting budget.
+/// Wall-clock highlighting budget per render in the pager: once it is used
+/// up, the rest of the code is shown without highlighting.
+pub const MAX_HIGHLIGHT_TIME: Duration = Duration::from_millis(300);
+
+/// What is left of the per-document highlighting budget: bytes of code and,
+/// optionally, a deadline.
 #[derive(Debug, Clone, Copy)]
-pub struct Budget(usize);
+pub struct Budget {
+    bytes: usize,
+    deadline: Option<Instant>,
+}
 
 impl Default for Budget {
+    /// The byte budget only (deterministic output).
     fn default() -> Self {
-        Self(MAX_HIGHLIGHT_DOC_BYTES)
+        Self {
+            bytes: MAX_HIGHLIGHT_DOC_BYTES,
+            deadline: None,
+        }
+    }
+}
+
+impl Budget {
+    /// The byte budget plus, with `time`, a deadline `time` from now.
+    pub fn new(time: Option<Duration>) -> Self {
+        Self {
+            deadline: time.and_then(|t| Instant::now().checked_add(t)),
+            ..Self::default()
+        }
+    }
+
+    /// Is the deadline (if any) reached?
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 }
 
@@ -57,7 +88,8 @@ fn plain_lines(code: &str) -> Vec<StyledLine> {
 /// background colours are ignored; the code panel provides the background.
 ///
 /// A block larger than what is left of `budget` is returned unhighlighted
-/// (and does not use the budget); otherwise its size is taken from it. A
+/// (and does not use the budget); otherwise its size is taken from it. Past
+/// the budget's deadline, the rest of the code is left unhighlighted. A
 /// line longer than [`MAX_HIGHLIGHT_LINE_BYTES`] and the rest of its block
 /// are left unhighlighted.
 pub fn highlight_code(
@@ -66,10 +98,10 @@ pub fn highlight_code(
     theme: &Theme,
     budget: &mut Budget,
 ) -> Vec<StyledLine> {
-    if code.len() > budget.0 {
+    if code.len() > budget.bytes || budget.expired() {
         return plain_lines(code);
     }
-    budget.0 -= code.len();
+    budget.bytes -= code.len();
     let syntax_set = &*SYNTAX_SET;
     let lang = lang.to_ascii_lowercase();
     let syntax = if lang.is_empty() {
@@ -95,10 +127,10 @@ pub fn highlight_code(
     let mut rest = code;
     for line in LinesWithEndings::from(code) {
         let content = line.strip_suffix('\n').unwrap_or(line);
-        if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
-            // syntect never sees this line, so its parse state (an open
-            // string or comment) is unknown from here on: the rest of the
-            // block stays plain.
+        if line.len() > MAX_HIGHLIGHT_LINE_BYTES || budget.expired() {
+            // Out of time, or syntect never sees this line, so its parse
+            // state (an open string or comment) is unknown from here on:
+            // the rest of the block stays plain.
             lines.extend(plain_lines(rest));
             break;
         }
@@ -394,7 +426,10 @@ mod tests {
 
     #[test]
     fn test_block_over_budget_not_highlighted() {
-        let mut budget = Budget(20);
+        let mut budget = Budget {
+            bytes: 20,
+            deadline: None,
+        };
         let big = "fn main() {}\nfn other() {}\n";
         let lines = highlight_code(big, "rust", &Theme::dark(), &mut budget);
         assert_eq!(lines.len(), 2);
@@ -403,6 +438,28 @@ mod tests {
         // The skipped block used nothing: a small one still fits.
         let small = highlight_code("fn main() {}\n", "rust", &Theme::dark(), &mut budget);
         assert!(!is_plain(&small));
-        assert_eq!(budget.0, 20 - 13);
+        assert_eq!(budget.bytes, 20 - 13);
+    }
+
+    /// Review 2.1.1 render-2: past the deadline, code is shown plain.
+    #[test]
+    fn test_deadline_ends_highlighting() {
+        let code = "fn main() {}\nfn other() {}\n";
+        let mut budget = Budget::new(Some(Duration::ZERO));
+        let lines = highlight_code(code, "rust", &Theme::dark(), &mut budget);
+        assert_eq!(lines.len(), 2);
+        assert!(is_plain(&lines));
+        assert_eq!(budget.bytes, MAX_HIGHLIGHT_DOC_BYTES, "nothing used");
+        let mut budget = Budget::new(Some(Duration::from_secs(3600)));
+        let lines = highlight_code(code, "rust", &Theme::dark(), &mut budget);
+        assert!(!is_plain(&lines));
+        // without a deadline there is no time limit
+        let mut budget = Budget::new(None);
+        assert!(!is_plain(&highlight_code(
+            code,
+            "rust",
+            &Theme::dark(),
+            &mut budget
+        )));
     }
 }
