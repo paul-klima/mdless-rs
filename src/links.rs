@@ -285,7 +285,9 @@ fn normalize_host(host: &str) -> String {
 /// The normalized host a link target leads to: `None` without a host, or
 /// for a `mailto:` URL whose recipients are not all on one host.
 pub fn target_host(url: &str) -> Option<String> {
-    let mut hosts = raw_hosts(url.trim()).into_iter().map(|h| normalize_host(&h));
+    let mut hosts = raw_hosts(url.trim())
+        .into_iter()
+        .map(|h| normalize_host(&h));
     let first = hosts.next().filter(|h| !h.is_empty())?;
     hosts.all(|h| h == first).then_some(first)
 }
@@ -493,10 +495,18 @@ fn truncate_middle(s: &str, max: usize) -> String {
 }
 
 /// A link target for the status bar, at most `max` cells wide if its
-/// `scheme://host:port` fits: that part is never cut, userinfo is left out,
-/// a non-ASCII host is shown as punycode, the path is cut in the middle.
-/// Userinfo, non-ASCII and percent-encoded hosts are flagged in front.
+/// `scheme://host:port` (or every `mailto:` recipient) fits: that part is
+/// never cut, userinfo is left out, a non-ASCII host is shown as punycode,
+/// the path is cut in the middle. Userinfo, non-ASCII, percent-encoded and
+/// invalid hosts are flagged in front.
+#[cfg(test)]
 pub fn describe_target(url: &str, max: usize) -> String {
+    describe_target_kept(url, max).0
+}
+
+/// [`describe_target`], and the width of its start that must stay
+/// visible (the flags and the host part).
+pub fn describe_target_kept(url: &str, max: usize) -> (String, usize) {
     let url = url.trim();
     let mut flags = Vec::new();
     let (head, path) = if let Some((scheme, auth)) = authority(url) {
@@ -568,7 +578,8 @@ pub fn describe_target(url: &str, max: usize) -> String {
         .saturating_sub(width::width(&prefix) + width::width(&head))
         .max(1);
     let path = truncate_middle(&path, room);
-    format!("{prefix}{head}{path}")
+    let keep = width::width(&prefix) + width::width(&head);
+    (format!("{prefix}{head}{path}"), keep)
 }
 
 fn is_markdown(path: &Path) -> bool {
@@ -826,7 +837,10 @@ mod tests {
             ("mailto:a@bank.example?bcc=x%40evil.example", None),
             ("mailto:x@evil.example,a@bank.example", None),
             ("mailto:?to=a@bank.example&CC=x@evil.example", None),
-            ("mailto:a@bank.example?subject=x@evil.example", Some("bank.example")),
+            (
+                "mailto:a@bank.example?subject=x@evil.example",
+                Some("bank.example"),
+            ),
             ("mailto:a@bank.example?to=local", None),
             ("file:///etc/passwd", None),
             ("notes.md", None),
@@ -926,7 +940,11 @@ mod tests {
             ("\"https://bank.example\"", "https://evil.example/a", true),
             ("(bank.example)", "https://evil.example/b", true),
             ("<bank.example>", "https://evil.example/", true),
-            ("\u{2039}bank.example\u{203a}", "https://evil.example/e", true),
+            (
+                "\u{2039}bank.example\u{203a}",
+                "https://evil.example/e",
+                true,
+            ),
             ("bank\u{3002}example", "https://evil.example/d", true),
             ("bank\u{3002}example", "https://bank.example/", false),
             ("127.0.0.1", "https://evil.example/g", true),
@@ -954,7 +972,10 @@ mod tests {
             Some("xn--bnk-6cd.example")
         );
         // No DNS host is longer than 253 bytes or has a label over 63.
-        assert_eq!(ascii_host(&format!("{}.example", "\u{fc}".repeat(64))), None);
+        assert_eq!(
+            ascii_host(&format!("{}.example", "\u{fc}".repeat(64))),
+            None
+        );
         assert_eq!(ascii_host(&"\u{fc}.".repeat(130)), None);
     }
 
@@ -968,7 +989,10 @@ mod tests {
         let start = std::time::Instant::now();
         let got = describe_target(&url, 60);
         assert!(start.elapsed().as_millis() < 1000, "{:?}", start.elapsed());
-        assert!(got.starts_with("(non-ASCII host, invalid host) https://"), "{got}");
+        assert!(
+            got.starts_with("(non-ASCII host, invalid host) https://"),
+            "{got}"
+        );
         assert!(crate::width::width(&got) <= 80, "{got}");
         let long_ascii = format!("https://{}.example/", "a".repeat(300));
         let got = describe_target(&long_ascii, 60);
@@ -1038,6 +1062,12 @@ mod tests {
             describe_target("mailto:x@evil.example,a@bank.example?subject=Hi", 60),
             "mailto:x@evil.example, a@bank.example?subject=Hi"
         );
+        // The recipient's domain is never cut, only the other fields.
+        let long = "mailto:help@evil.example?subject=Your%20account%20needs%20verification";
+        let (got, keep) = describe_target_kept(long, 30);
+        assert!(got.starts_with("mailto:help@evil.example?"), "{got}");
+        assert!(got.contains('…'), "{got}");
+        assert_eq!(keep, "mailto:help@evil.example".len());
         // Never longer than `max` when the host fits.
         for max in 22..80 {
             let got = describe_target(&long_path, max);

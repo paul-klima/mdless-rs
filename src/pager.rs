@@ -111,30 +111,65 @@ fn compose_status(
     show_hint: bool,
     width: usize,
 ) -> StatusLine {
-    let avail = width.saturating_sub(1);
-    let min_left = width::width(left).min(MIN_NAME_CELLS);
+    compose_status_keeping(left, left_is_message, search, position, show_hint, width, 0)
+}
 
-    let mut candidates: Vec<(Option<&str>, bool)> = Vec::with_capacity(3);
+/// [`compose_status`], keeping the first `keep` cells of a message (the
+/// host of a Tab message) visible: the hint, the search info and then the
+/// position are dropped before the message is cut into them.
+fn compose_status_keeping(
+    left: &str,
+    left_is_message: bool,
+    search: Option<&str>,
+    position: &str,
+    show_hint: bool,
+    width: usize,
+    keep: usize,
+) -> StatusLine {
+    let avail = width.saturating_sub(1);
+    let left_width = width::width(left);
+    // The kept part, and a cell for `…` if the rest is cut.
+    let kept = if keep < left_width {
+        keep + 1
+    } else {
+        left_width
+    };
+    let min_left = left_width.min(MIN_NAME_CELLS).max(kept);
+
+    // (search info, hint, position)
+    let mut candidates: Vec<(Option<&str>, bool, bool)> = Vec::with_capacity(4);
     if search.is_some() {
         if show_hint {
-            candidates.push((search, true));
+            candidates.push((search, true, true));
         }
-        candidates.push((search, false));
+        candidates.push((search, false, true));
     } else if show_hint {
-        candidates.push((None, true));
+        candidates.push((None, true, true));
     }
-    candidates.push((None, false));
+    candidates.push((None, false, true));
+    if keep > 0 {
+        candidates.push((None, false, false));
+    }
 
     let mut chosen = (String::new(), String::new());
-    for (i, &(search_part, with_hint)) in candidates.iter().enumerate() {
-        let right =
-            search_part.map_or_else(|| format!("{position} "), |s| format!("{s}  {position} "));
+    for (i, &(search_part, with_hint, with_position)) in candidates.iter().enumerate() {
+        let right = match (search_part, with_position) {
+            (_, false) => String::new(),
+            (None, true) => format!("{position} "),
+            (Some(s), true) => format!("{s}  {position} "),
+        };
         let hint = if with_hint {
             format!(" {} ", "h:help")
         } else {
             String::new()
         };
-        let need = 1 + min_left + 2 + width::width(&right) + width::width(&hint);
+        // Two spaces between the left text and what follows, if anything.
+        let gap = if right.is_empty() && hint.is_empty() {
+            0
+        } else {
+            2
+        };
+        let need = 1 + min_left + gap + width::width(&right) + width::width(&hint);
         chosen = (right, hint);
         if need <= avail || i + 1 == candidates.len() {
             break;
@@ -142,7 +177,12 @@ fn compose_status(
     }
     let (right, hint) = chosen;
 
-    let left_space = avail.saturating_sub(1 + 2 + width::width(&right) + width::width(&hint));
+    let gap = if right.is_empty() && hint.is_empty() {
+        0
+    } else {
+        2
+    };
+    let left_space = avail.saturating_sub(1 + gap + width::width(&right) + width::width(&hint));
     let left_text = if left_is_message {
         truncate_with_ellipsis(left, left_space)
     } else {
@@ -682,12 +722,10 @@ enum PageSource {
 impl PageSource {
     fn new(path: Option<&Path>, text: String) -> Self {
         match path {
-            Some(path) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => {
-                Self::File {
-                    len: text.len(),
-                    hash: text_hash(&text),
-                }
-            }
+            Some(path) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => Self::File {
+                len: text.len(),
+                hash: text_hash(&text),
+            },
             _ => Self::Text(text),
         }
     }
@@ -742,6 +780,9 @@ pub struct Pager {
     help_scroll: usize,
     count: Option<usize>,
     message: Option<String>,
+    /// The Tab message and how many of its first cells must stay visible
+    /// (the target's host): other status parts are dropped first.
+    link_note: Option<(String, usize)>,
     last_frame: Vec<u8>,
     /// Drops late answers to the start-up colour query (armed only when it
     /// got no answer in time).
@@ -793,6 +834,7 @@ impl Pager {
             help_scroll: 0,
             count: None,
             message: None,
+            link_note: None,
             last_frame: Vec::new(),
             replies: input::ReplyFilter::new(
                 caps.colors == crate::termcaps::ColorQuery::NoAnswer,
@@ -1299,13 +1341,16 @@ impl Pager {
         if let Some(&(line, nav)) = self.links.get(idx) {
             self.selected = Some(nav);
             self.reveal(line);
-            self.set_message(self.link_message(nav));
+            let (message, keep) = self.link_message(nav);
+            self.set_message(message);
+            self.link_note = self.message.clone().map(|m| (m, keep));
         }
     }
 
     /// `→ target  (Enter: follow)`, the target shortened (never its host)
-    /// to fit the status bar next to the position and the help hint.
-    fn link_message(&self, nav: u32) -> String {
+    /// to fit the status bar next to the search, the position and the help
+    /// hint; and the width of its start that must stay visible.
+    fn link_message(&self, nav: u32) -> (String, usize) {
         const ARROW: &str = "→ ";
         const FOLLOW: &str = "  (Enter: follow)";
         let position = position_text(
@@ -1313,23 +1358,35 @@ impl Pager {
             self.viewport_height,
             self.document.lines.len(),
         );
-        // compose_status: 1 cell kept free, ` ` + text + 2 spaces, `pos `, hint.
-        let reserved = 1
-            + 1
-            + 2
-            + width::width(&position)
-            + 1
-            + width::width(" h:help ")
-            + width::width(ARROW);
-        let max = self.term_width.saturating_sub(reserved);
+        // compose_status: 1 cell kept free, ` ` + text + 2 spaces, then
+        // `search  `, `pos ` and the hint, dropped in the reverse order
+        // (as compose_status_keeping does) while the host does not fit.
+        let base = 1 + 1 + 2 + width::width(ARROW);
+        let hint = width::width(" h:help ");
+        let search = self.search_part().map_or(0, |s| width::width(&s) + 2);
+        let position = width::width(&position) + 1;
         let url = self.link_label(nav);
+        let host = crate::links::describe_target_kept(&url, usize::MAX).1;
+        let max = [position + search + hint, position + search, position, 0]
+            .into_iter()
+            .map(|parts| self.term_width.saturating_sub(base + parts))
+            .find(|&max| host <= max)
+            .unwrap_or(0);
         // The target comes first: drop the Enter hint before cutting it.
-        let short = crate::links::describe_target(&url, max.saturating_sub(width::width(FOLLOW)));
-        if width::width(&short) + width::width(FOLLOW) <= max {
-            format!("{ARROW}{short}{FOLLOW}")
+        let (short, kept) =
+            crate::links::describe_target_kept(&url, max.saturating_sub(width::width(FOLLOW)));
+        // (A mailto list is shortened to its domains if it does not fit.)
+        let (message, kept) = if kept == host && width::width(&short) + width::width(FOLLOW) <= max
+        {
+            (format!("{ARROW}{short}{FOLLOW}"), kept)
         } else {
-            format!("{ARROW}{}", crate::links::describe_target(&url, max))
-        }
+            let (short, kept) = crate::links::describe_target_kept(&url, max);
+            (format!("{ARROW}{short}"), kept)
+        };
+        // Measured as shown (hidden characters become markers).
+        let head = width::fit_prefix(&message, width::width(ARROW) + kept).0;
+        let keep = width::width(&sanitize::for_display(head));
+        (message, keep)
     }
 
     fn link_label(&self, nav: u32) -> String {
@@ -1675,14 +1732,7 @@ impl Pager {
             self.viewport_height,
             self.document.lines.len(),
         );
-        let search = self.search_state.as_ref().map(|s| {
-            let q =
-                truncate_with_ellipsis(&sanitize::for_display(&s.query), MAX_STATUS_QUERY_CELLS);
-            s.current_match_number().map_or_else(
-                || format!("/{q} [0/0]"),
-                |i| format!("/{q} [{i}/{}]", s.match_count()),
-            )
-        });
+        let search = self.search_part();
         let pending;
         // While markers are off, a reminder that the text has hidden characters.
         let warn = if !self.hidden_markers && self.hidden > 0 {
@@ -1708,7 +1758,32 @@ impl Pager {
                 (pending.as_str(), false)
             }
         };
-        compose_status(left, is_message, search.as_deref(), &position, true, width)
+        // The Tab message keeps the target's host: other parts go first.
+        let keep = match (&self.message, &self.link_note) {
+            (Some(m), Some((note, keep))) if m == note => *keep,
+            _ => 0,
+        };
+        compose_status_keeping(
+            left,
+            is_message,
+            search.as_deref(),
+            &position,
+            true,
+            width,
+            keep,
+        )
+    }
+
+    /// The search info of the status bar: `/query [i/n]`.
+    fn search_part(&self) -> Option<String> {
+        self.search_state.as_ref().map(|s| {
+            let q =
+                truncate_with_ellipsis(&sanitize::for_display(&s.query), MAX_STATUS_QUERY_CELLS);
+            s.current_match_number().map_or_else(
+                || format!("/{q} [0/0]"),
+                |i| format!("/{q} [{i}/{}]", s.match_count()),
+            )
+        })
     }
 
     fn draw_status(&self, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -2294,6 +2369,45 @@ mod tests {
         assert!(s.width() < 80);
     }
 
+    #[test]
+    fn test_link_message_host_survives_search_and_narrow_bars() {
+        let host = "https://www.mybank.com.account-verify.attacker.example/";
+        let mail = "mailto:help@evil.example?subject=Your%20account%20needs%20verification%20please%20reply%20today";
+        let md = format!("[your bank]({host}login)\n\n[Write to us]({mail})\n\nfind me\n");
+        for width in [100, 80, 60, 40] {
+            for search in [false, true] {
+                let mut p = pager(&md, width, 6);
+                if search {
+                    p.search_input = "find me".to_owned();
+                    p.confirm_search();
+                    assert!(p.search_state.is_some());
+                }
+                select_link(&mut p, &format!("{host}login"));
+                let s = p.status_line();
+                // (At 40 columns the host itself does not fit.)
+                if width > 40 {
+                    let host = host.trim_end_matches('/');
+                    assert!(s.text.contains(host), "{width} {search}: {s:?}");
+                }
+                assert!(s.width() < usize::from(width), "{s:?}");
+                select_link(&mut p, mail);
+                let s = p.status_line();
+                assert!(
+                    s.text.contains("mailto:help@evil.example"),
+                    "{width} {search}: {s:?}"
+                );
+                assert!(s.width() < usize::from(width), "{s:?}");
+            }
+        }
+        // Wide enough: the search and the position stay.
+        let mut p = pager(&md, 120, 6);
+        p.search_input = "find me".to_owned();
+        p.confirm_search();
+        select_link(&mut p, &format!("{host}login"));
+        let s = p.status_line();
+        assert!(s.text.contains("/find me [1/1]"), "{s:?}");
+    }
+
     fn select_link(p: &mut Pager, url: &str) {
         for _ in 0..p.links.len() {
             p.handle_action(&Action::NextLink);
@@ -2415,7 +2529,11 @@ mod tests {
         std::fs::write(b.join("tables/index.md"), "# Tables\n\n* [T](u.md#usage)\n").unwrap();
         p.handle_action(&Action::Back);
         assert!(p.markdown.contains("u.md"));
-        assert!(p.message.as_deref().unwrap().contains("changed"), "{:?}", p.message);
+        assert!(
+            p.message.as_deref().unwrap().contains("changed"),
+            "{:?}",
+            p.message
+        );
         assert_eq!(p.selected, None);
     }
 
