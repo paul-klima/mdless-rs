@@ -39,8 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the minimum Rust version when that toolchain is installed.
 - The help overlay's keys are tested against the key bindings and `--help`.
 
+- Much lower memory for very large paragraphs (`yes | mdless-rs`: 4.7 GB →
+  1.1 GB per 20 MB of input) and for code panels in wide terminals: paragraphs
+  are wrapped in one pass and code-panel padding is drawn, not stored.
+- Changing only the terminal's height no longer re-renders the document.
+- The back stack keeps file paths instead of whole documents; a file is read
+  again on `Backspace` (a vanished file is skipped with a message, a changed
+  one is shown as it is now).
+
 ### Fixed
 
+- A soft-wrapped line no longer ends in an underlined or highlighted space
+  after a link or inline code.
 - Text no longer disappears at the right edge of wrapped lines with
   skin-tone or ZWJ emoji (👍🏽, 👩‍💻), and emoji are no longer cut in half.
   Code blocks with VS16 emoji (❤️, ✔️) wrap instead of running past the

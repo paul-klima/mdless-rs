@@ -46,12 +46,12 @@ processor); the OSC 8 heuristic below is enough (no setting); two releases.
 - [x] Show hidden characters as visible markers, warn when a document contains them, and a key to hide the markers
 - [x] OSC 8: show `(url)`/host when the link text looks like a URL or domain with a different host; no OSC 8 for targets with userinfo or a non-ASCII host; the Tab message always shows scheme and host
 - [x] Light/dark decision from the terminal's text colour instead of a 0.5 luminance threshold (mid-grey backgrounds get unreadable code)
-- [ ] Rendered memory is 30–240× the input [robust-4, security-4]; height-only resizes re-render everything [robust-3]; the back stack keeps 100 full documents [pager-2, arch-5]
+- [x] Rendered memory is 30–240× the input [robust-4, security-4]; height-only resizes re-render everything [robust-3]; the back stack keeps 100 full documents [pager-2, arch-5]
 - [x] Footnotes: label case [parser-2]; nested definitions leak into the body [parser-5]
 - [x] HTML `<pre>` whitespace and `<style>`/`<script>` contents [parser-4]
 - [x] Expanded frontmatter links use the raw YAML line as target [parser-3]
 - [x] OKF: bundle detection fails open [okf-1]; symlinked start file [okf-2]; numeric scalars reformatted [okf-3]
-- [ ] Wrapped lines keep a trailing space that carries underline/background [layout-2]
+- [x] Wrapped lines keep a trailing space that carries underline/background [layout-2]
 - [x] Contrast checked against the page, not the role's own background [theme-2]; `--list-themes` "now:" [theme-3]; `--info` reason [theme-4, arch-1]
 - [x] MSRV only checked on `main` [arch-2]; dead panic re-activation path [arch-3]; the Rgb guard test covers 10 of 20 modules [arch-4]; duplicated constants [arch-6]
 
@@ -67,6 +67,9 @@ Not planned: footnote definitions are quadratic inside pulldown-cmark 0.13.1 [ro
 - Cache rendered diagrams across resizes.
 - The scroll position is restored proportionally after a resize instead of
   being tied to a source position, so it drifts.
+- About 47 bytes per inline item remain in pulldown-cmark's parse tree (most
+  of the 1.1 GB for 20 MB of one-word lines); one span per style change in
+  the output.
 
 # Rendering
 
