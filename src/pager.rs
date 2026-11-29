@@ -2,10 +2,10 @@
 //!
 //! Most logic is pure and unit-tested: status-bar layout ([`compose_status`]),
 //! line clipping ([`clip_segments`]), search-highlight overlay
-//! ([`line_segments`]), heading detection ([`heading_lines`]) and the state
-//! machine ([`Pager::handle_action`]). Each frame is built into a `Vec<u8>`
-//! and written with a single flush inside synchronized-output mode
-//! (`CSI ? 2026 h/l`); identical frames are not re-sent. Linked spans are
+//! ([`line_segments`]) and the state machine ([`Pager::handle_action`]).
+//! Each frame is built into a `Vec<u8>` and written with a single flush
+//! inside synchronized-output mode (`CSI ? 2026 h/l`); identical frames are
+//! not re-sent. Linked spans are
 //! wrapped in OSC 8 hyperlinks when the terminal supports them.
 
 use std::io::{self, Write};
@@ -21,13 +21,12 @@ use crossterm::{
     style::{Attribute, ContentStyle, PrintStyledContent, StyledContent},
     terminal::{self, ClearType},
 };
-use pulldown_cmark::{Event as MdEvent, Options, Parser, Tag, TagEnd};
 use unicode_width::UnicodeWidthChar;
 
 use crate::help;
 use crate::input::{self, Action, InputMode};
 use crate::links::{self, Resolved};
-use crate::parser::FrontmatterView;
+use crate::parser::{FrontmatterView, Heading};
 use crate::renderer::DiagramRenderer;
 use crate::search::{Jump, SearchState};
 use crate::style::{Document, Output, SpanStyle, StyledLine};
@@ -411,109 +410,16 @@ fn clip_segments<'a>(segments: &[Segment<'a>], width: usize) -> (Vec<Segment<'a>
 }
 
 // ---------------------------------------------------------------------------
-// Heading detection
+// Headings and links
 // ---------------------------------------------------------------------------
-
-/// The text of each heading, in document order.
-fn heading_texts(markdown: &str) -> Vec<String> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    let mut snippets = Vec::new();
-    let mut current: Option<String> = None;
-    for ev in Parser::new_ext(markdown, options) {
-        match ev {
-            MdEvent::Start(Tag::Heading { .. }) => current = Some(String::new()),
-            MdEvent::End(TagEnd::Heading(_)) => {
-                if let Some(text) = current.take() {
-                    snippets.push(text);
-                }
-            }
-            MdEvent::Text(t) | MdEvent::Code(t) => {
-                if let Some(buf) = current.as_mut() {
-                    buf.push_str(&t);
-                }
-            }
-            MdEvent::SoftBreak | MdEvent::HardBreak => {
-                if let Some(buf) = current.as_mut() {
-                    buf.push(' ');
-                }
-            }
-            _ => {}
-        }
-    }
-    snippets
-}
-
-/// Whether the span covering byte `pos` of the line's plain text is bold.
-fn bold_at(line: &StyledLine, pos: usize) -> bool {
-    let mut start = 0;
-    for span in &line.spans {
-        let end = start + span.text.len();
-        if pos < end {
-            return span.style.bold;
-        }
-        start = end;
-    }
-    false
-}
-
-/// Rendered line indices of headings.
-///
-/// The rendered `Document` carries no heading marker, so this is a
-/// heuristic: the markdown is parsed again for heading texts, and each
-/// heading is located, in order, as the next rendered line that contains the
-/// first word of the heading in a **bold** span (the parser renders all
-/// heading levels bold). A heading that cannot be found is skipped without
-/// advancing. A proper `is_heading`/level field on `StyledLine` set by the
-/// parser would make this exact.
-///
-/// Returns each found heading's line and its full text.
-fn heading_lines(markdown: &str, document: &Document) -> Vec<(usize, String)> {
-    let texts = heading_texts(markdown);
-    if texts.is_empty() {
-        return Vec::new();
-    }
-    let plain: Vec<String> = document.lines.iter().map(StyledLine::plain_text).collect();
-    let mut found = Vec::with_capacity(texts.len());
-    let mut cursor = 0;
-    for text in texts {
-        let snippet: String = text
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(12)
-            .collect();
-        if snippet.is_empty() {
-            continue;
-        }
-        let hit = plain
-            .iter()
-            .enumerate()
-            .skip(cursor)
-            .find(|(i, text)| {
-                text.find(snippet.as_str())
-                    .is_some_and(|pos| document.lines.get(*i).is_some_and(|l| bold_at(l, pos)))
-            })
-            .map(|(i, _)| i);
-        if let Some(i) = hit {
-            found.push((i, text));
-            cursor = i + 1;
-        }
-    }
-    found
-}
 
 /// GitHub-style anchors for headings: the slug, with `-1`, `-2`, … appended
 /// to repeated slugs.
-fn heading_anchors(headings: &[(usize, String)]) -> Vec<(String, usize)> {
+fn heading_anchors(headings: &[Heading]) -> Vec<(String, usize)> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     headings
         .iter()
-        .map(|(line, text)| {
+        .map(|Heading { line, text }| {
             let slug = links::slug(text);
             let n = seen.entry(slug.clone()).or_insert(0);
             let anchor = if *n == 0 { slug } else { format!("{slug}-{n}") };
@@ -897,9 +803,8 @@ impl Pager {
             lines: rendered.lines,
             links: rendered.links,
         };
-        let headings = heading_lines(&self.markdown, &self.document);
-        self.headings = headings.iter().map(|(line, _)| *line).collect();
-        self.anchors = heading_anchors(&headings);
+        self.headings = rendered.headings.iter().map(|h| h.line).collect();
+        self.anchors = heading_anchors(&rendered.headings);
         self.links = link_lines(&self.document);
     }
 
@@ -1945,6 +1850,24 @@ mod tests {
             let text = &p.document.lines[idx].plain_text();
             assert!(text.contains(word), "{text:?}");
         }
+    }
+
+    #[test]
+    fn test_heading_navigation_reaches_h5_and_h6() {
+        let md = format!(
+            "# One\n\n{}##### Five\n\n{}###### Six\n\n{}",
+            long_doc(30),
+            long_doc(30),
+            long_doc(30)
+        );
+        let mut p = pager(&md, 60, 10);
+        assert_eq!(p.headings.len(), 3);
+        for word in ["Five", "Six"] {
+            p.handle_action(&Action::NextHeading);
+            let text = p.document.lines[p.scroll_offset].plain_text();
+            assert!(text.contains(word), "{text:?}");
+        }
+        assert_eq!(p.anchors[2].0, "six");
     }
 
     #[test]
