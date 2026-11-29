@@ -35,6 +35,11 @@ use crate::theme::{ColorDepth, Theme};
 
 /// How long the event loop blocks before re-checking signal flags.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// After SIGHUP the event loop gets this long to restore the terminal and
+/// quit; then the process is ended anyway (a hung-up tty makes crossterm
+/// spin inside `event::poll`, so the loop may never see the flag).
+#[cfg(unix)]
+const HANGUP_GRACE: Duration = Duration::from_millis(500);
 /// Upper bound on events drained in one batch (resize coalescing).
 const MAX_EVENT_BATCH: usize = 4096;
 /// Upper bound for a numeric count prefix.
@@ -575,12 +580,15 @@ impl Drop for PanicHookGuard {
 
 /// Signal flags: SIGTERM/SIGHUP/SIGINT end the pager (after restoring the
 /// terminal), SIGTSTP suspends it, SIGCONT forces a re-setup and redraw.
+/// SIGHUP additionally starts a watchdog that ends the process after
+/// [`HANGUP_GRACE`] if the event loop has not quit by then.
 #[cfg(unix)]
 struct Signals {
     terminate: Arc<std::sync::atomic::AtomicUsize>,
     suspend: Arc<AtomicBool>,
     resumed: Arc<AtomicBool>,
     ids: Vec<signal_hook::SigId>,
+    hangup: signal_hook::iterator::Handle,
 }
 
 #[cfg(unix)]
@@ -589,12 +597,26 @@ impl Signals {
         use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGTSTP};
         use signal_hook::flag;
 
+        let mut hangup = signal_hook::iterator::Signals::new([SIGHUP])?;
         let mut signals = Self {
             terminate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             suspend: Arc::new(AtomicBool::new(false)),
             resumed: Arc::new(AtomicBool::new(false)),
             ids: Vec::new(),
+            hangup: hangup.handle(),
         };
+        // Hangup watchdog: once the terminal is gone the event loop can be
+        // stuck in crossterm (read() = 0 forever), so do not wait for it.
+        // There is nothing left to restore on a dead terminal.
+        std::thread::Builder::new()
+            .name("hangup".to_owned())
+            .spawn(move || {
+                if hangup.forever().next().is_some() {
+                    std::thread::sleep(HANGUP_GRACE);
+                    let _ = signal_hook::low_level::emulate_default_handler(SIGHUP);
+                    std::process::exit(128 + SIGHUP);
+                }
+            })?;
         for sig in [SIGTERM, SIGHUP, SIGINT] {
             let value = usize::try_from(sig).unwrap_or(usize::MAX);
             let id = flag::register_usize(sig, Arc::clone(&signals.terminate), value)?;
@@ -629,6 +651,8 @@ impl Drop for Signals {
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
         }
+        // Ends the watchdog thread (its `forever()` returns `None`).
+        self.hangup.close();
     }
 }
 
