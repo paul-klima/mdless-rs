@@ -742,6 +742,8 @@ pub struct Pager {
     count: Option<usize>,
     message: Option<String>,
     last_frame: Vec<u8>,
+    /// Drops late answers to the start-up colour query.
+    replies: input::ReplyFilter,
 }
 
 impl Pager {
@@ -785,6 +787,7 @@ impl Pager {
             count: None,
             message: None,
             last_frame: Vec::new(),
+            replies: input::ReplyFilter::default(),
         };
         pager.rebuild();
         pager
@@ -946,6 +949,9 @@ impl Pager {
     // -- state machine ------------------------------------------------------
 
     fn handle_event(&mut self, ev: &Event) -> Flow {
+        if self.replies.discard(ev) {
+            return Flow::Continue;
+        }
         if let Event::Key(key) = ev {
             if key.kind == KeyEventKind::Release {
                 return Flow::Continue;
@@ -2149,6 +2155,32 @@ mod tests {
         assert!(p.search_state.is_none());
         p.handle_action(&Action::NextMatch);
         assert_eq!(p.message.as_deref(), Some("No previous search"));
+    }
+
+    #[test]
+    fn test_late_colour_reply_is_not_typed() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let mut p = pager(&long_doc(200), 60, 11);
+        p.scroll_offset = 50;
+        // ESC ] 11;rgb:ffff/ffff/ffff ESC \ as crossterm reports it.
+        let mut events = vec![key(KeyCode::Char(']'), KeyModifiers::ALT)];
+        events.extend(
+            "11;rgb:ffff/ffff/ffff"
+                .chars()
+                .map(|c| key(KeyCode::Char(c), KeyModifiers::NONE)),
+        );
+        events.push(key(KeyCode::Char('\\'), KeyModifiers::ALT));
+        for e in &events {
+            assert_eq!(p.handle_event(e), Flow::Continue);
+        }
+        assert_eq!(p.mode, InputMode::Normal);
+        assert_eq!(p.scroll_offset, 50);
+        assert_eq!(p.count, None);
+        assert_eq!(
+            p.handle_event(&key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            Flow::Quit
+        );
     }
 
     #[test]
