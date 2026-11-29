@@ -671,8 +671,9 @@ enum Flow {
 /// Where a page on the back stack gets its text from.
 enum PageSource {
     /// Read again from the page's path on Back, so the stack holds paths,
-    /// not whole documents; `len` is the text's size when it was shown.
-    File { len: usize },
+    /// not whole documents; `len` and `hash` identify the text that was
+    /// shown.
+    File { len: usize, hash: u64 },
     /// Kept in memory: stdin, or a path that is not a regular file (a FIFO
     /// cannot be read twice).
     Text(String),
@@ -682,11 +683,22 @@ impl PageSource {
     fn new(path: Option<&Path>, text: String) -> Self {
         match path {
             Some(path) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => {
-                Self::File { len: text.len() }
+                Self::File {
+                    len: text.len(),
+                    hash: text_hash(&text),
+                }
             }
             _ => Self::Text(text),
         }
     }
+}
+
+/// A hash of a document's text, to tell whether it changed.
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct Page {
@@ -1424,7 +1436,7 @@ impl Pager {
         let mut message = None;
         let (markdown, changed) = match page.source {
             PageSource::Text(text) => (text, false),
-            PageSource::File { len } => {
+            PageSource::File { len, hash } => {
                 // Checked again as when following a link: the path may now
                 // lead elsewhere (a symlink out of the bundle).
                 let read = page
@@ -1438,7 +1450,7 @@ impl Pager {
                     .and_then(|real| crate::source::read_document(&real));
                 match read {
                     Ok(source) => {
-                        let changed = source.text.len() != len;
+                        let changed = source.text.len() != len || text_hash(&source.text) != hash;
                         if source.truncated {
                             message = Some(crate::source::truncated_warning());
                         } else if changed {
@@ -2390,6 +2402,20 @@ mod tests {
         assert!(p.markdown.contains("Short now."));
         assert!(p.message.as_deref().unwrap().contains("changed"));
         assert!(p.scroll_offset <= p.max_scroll());
+        assert_eq!(p.selected, None);
+    }
+
+    #[test]
+    fn test_back_to_same_size_edit_says_so() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("tables/index.md"), 60, 10);
+        select_link(&mut p, "t.md#usage");
+        p.handle_action(&Action::FollowLink);
+        // Same length, another target.
+        std::fs::write(b.join("tables/index.md"), "# Tables\n\n* [T](u.md#usage)\n").unwrap();
+        p.handle_action(&Action::Back);
+        assert!(p.markdown.contains("u.md"));
+        assert!(p.message.as_deref().unwrap().contains("changed"), "{:?}", p.message);
         assert_eq!(p.selected, None);
     }
 
