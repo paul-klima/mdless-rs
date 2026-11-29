@@ -88,11 +88,13 @@ const fn source_text(source: &ThemeSource) -> &'static str {
     }
 }
 
-/// What a theme resolved to, e.g. `auto (derived from the terminal's colours)`.
+/// What a theme resolved to, e.g. `auto (dark, derived from the terminal's
+/// colours)`. The light/dark side decides the syntax-highlighting palette.
 fn resolved_text(choice: ThemeName, theme: &Theme) -> String {
     match (choice, theme.name) {
         (ThemeName::Auto, ThemeName::Auto) => {
-            "auto (derived from the terminal's colours)".to_owned()
+            let side = if theme.dark { "dark" } else { "light" };
+            format!("auto ({side}, derived from the terminal's colours)")
         }
         (ThemeName::Auto, other) => format!("auto → {other}"),
         (chosen, other) if chosen == other => other.to_string(),
@@ -305,7 +307,19 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Foreground:         #ffffff (OSC 10)"));
-        assert!(text.contains("auto (derived from the terminal's colours) (from default)"));
+        assert!(
+            text.contains("auto (dark, derived from the terminal's colours) (from default)"),
+            "{text}"
+        );
+        let light = crate::theme::Theme::derived(
+            ThemeName::Auto,
+            crate::theme::Rgb::new(0x80, 0x80, 0x80),
+            crate::theme::Rgb::new(0, 0, 0),
+        );
+        assert_eq!(
+            resolved_text(ThemeName::Auto, &light),
+            "auto (light, derived from the terminal's colours)"
+        );
         assert!(text.contains("Hyperlinks (OSC 8): yes"));
         assert!(text.contains("Styled underlines:  no"));
         assert!(text.contains("Colour depth:       truecolor"));
