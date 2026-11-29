@@ -57,8 +57,9 @@ fn plain_lines(code: &str) -> Vec<StyledLine> {
 /// background colours are ignored; the code panel provides the background.
 ///
 /// A block larger than what is left of `budget` is returned unhighlighted
-/// (and does not use the budget); otherwise its size is taken from it. Lines
-/// longer than [`MAX_HIGHLIGHT_LINE_BYTES`] are always left unhighlighted.
+/// (and does not use the budget); otherwise its size is taken from it. A
+/// line longer than [`MAX_HIGHLIGHT_LINE_BYTES`] and the rest of its block
+/// are left unhighlighted.
 pub fn highlight_code(
     code: &str,
     lang: &str,
@@ -91,12 +92,17 @@ pub fn highlight_code(
     // The `newlines` syntax set requires each line to keep its trailing `\n`;
     // otherwise scopes that end at end-of-line (line comments, some strings)
     // never close and bleed into the following lines.
+    let mut rest = code;
     for line in LinesWithEndings::from(code) {
         let content = line.strip_suffix('\n').unwrap_or(line);
         if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
-            lines.push(StyledLine::new(vec![StyledSpan::plain(content)]));
-            continue;
+            // syntect never sees this line, so its parse state (an open
+            // string or comment) is unknown from here on: the rest of the
+            // block stays plain.
+            lines.extend(plain_lines(rest));
+            break;
         }
+        rest = rest.get(line.len()..).unwrap_or("");
         // On a highlighter error keep the text rather than dropping it.
         let spans: Vec<StyledSpan> = h.highlight_line(line, syntax_set).map_or_else(
             |_| vec![StyledSpan::plain(content)],
@@ -367,7 +373,23 @@ mod tests {
         assert!(!is_plain(&lines[..1]));
         assert!(is_plain(&lines[1..2]));
         assert_eq!(lines[1].spans[0].text, long);
-        assert!(!is_plain(&lines[2..]));
+        // syntect never saw the long line, so its state is unknown after it
+        assert!(is_plain(&lines[2..]));
+        assert_eq!(lines[2].spans[0].text, "fn f() {}");
+    }
+
+    /// Review 2.1.1 render-1: a skipped long line that opens a multi-line
+    /// string must not leave the rest of the block coloured as code (or
+    /// code coloured as a string): the rest of the block is plain.
+    #[test]
+    fn test_long_line_opening_string_ends_highlighting() {
+        let long = format!("s = \"\"\"{}", "x".repeat(MAX_HIGHLIGHT_LINE_BYTES));
+        let code = format!("x = 1\n{long}\nstill inside the string\n\"\"\"\ndef f(): return 1\n");
+        let lines = highlight_code(&code, "python", &Theme::dark(), &mut Budget::default());
+        assert_eq!(lines.len(), 5);
+        assert!(!is_plain(&lines[..1]));
+        assert!(is_plain(&lines[1..]));
+        assert_eq!(lines[4].plain_text(), "def f(): return 1");
     }
 
     #[test]
