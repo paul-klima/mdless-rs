@@ -1281,7 +1281,7 @@ impl Pager {
 
     /// Open `path` as a new document; the current one goes on the back stack.
     fn open(&mut self, path: &Path, fragment: Option<&str>) {
-        let source = match crate::source::read_file(path) {
+        let source = match crate::source::read_document(path) {
             Ok(source) => source,
             Err(err) => {
                 self.set_message(format!("{err:#}"));
