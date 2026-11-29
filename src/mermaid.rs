@@ -32,6 +32,10 @@ pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
 /// Largest mermaid / arrow-flow source (lines) that is rendered as a diagram.
 pub const MAX_SOURCE_LINES: usize = 2000;
 
+/// Largest figurehead output (rows × widest row) that is classified cell
+/// by cell; bigger output is shown as raw code.
+const MAX_GRID_CELLS: usize = 4_000_000;
+
 /// Is `source` small enough to render as a diagram?
 fn within_budget(source: &str) -> bool {
     source.len() <= MAX_SOURCE_BYTES && source.lines().nth(MAX_SOURCE_LINES).is_none()
@@ -61,6 +65,19 @@ pub fn render_mermaid(
     let rendered = catch_silently(|| figurehead::render(&prepared.source))?.ok()?;
 
     if !flowchart_complete(&prepared, &rendered) {
+        return None;
+    }
+
+    // Reject a too-wide or huge output before the per-cell grid is built
+    // (review mermaid-2 / security-3). Overlays only ever add columns (a
+    // note right of the last lifeline can widen a row), so this never
+    // rejects a diagram that would fit; the check below stays for them.
+    let raw_widest = rendered
+        .lines()
+        .map(|l| unicode_display_width(l.trim_end()))
+        .max()
+        .unwrap_or(0);
+    if raw_widest > width || rendered.lines().count().saturating_mul(raw_widest) > MAX_GRID_CELLS {
         return None;
     }
 
@@ -3049,6 +3066,26 @@ mod perf_tests {
         let (r, t) = timed(|| render_mermaid(&ampersand_product(200), 200, &test_styles()));
         assert!(r.is_none());
         assert!(t < BUDGET, "{t:?}");
+    }
+
+    /// A too-wide diagram is rejected right after figurehead, before the
+    /// cell grid is built (review mermaid-2 / security-3): post-processing
+    /// must cost little next to figurehead itself.
+    #[test]
+    fn too_wide_sequence_is_rejected_before_classifying() {
+        let mut src = String::from("sequenceDiagram\n");
+        for i in 0..400 {
+            writeln!(src, "    P{i}->>P{}: m", i + 1).unwrap();
+        }
+        let prepared = preprocess_mermaid(&src);
+        let (raw, t_fig) = timed(|| figurehead::render(&prepared.source).unwrap());
+        assert!(raw.lines().count() > 800);
+        let (r, t_all) = timed(|| render_mermaid(&src, 200, &test_styles()));
+        assert!(r.is_none(), "too wide: raw code");
+        assert!(
+            t_all < t_fig * 3 + Duration::from_millis(100),
+            "figurehead {t_fig:?}, total {t_all:?}"
+        );
     }
 
     #[test]
