@@ -130,6 +130,68 @@ impl Meta {
     }
 }
 
+/// How deep [`field_values`] looks into nested mappings and lists.
+const MAX_FIELD_DEPTH: usize = 32;
+
+/// A scalar value of one of `keys`, found anywhere in a frontmatter block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldValue {
+    /// The line (0-based, in the block) where the key is written.
+    pub line: usize,
+    pub key: String,
+    /// The parsed value (quotes, escapes, comments and block scalars resolved).
+    pub value: String,
+}
+
+/// The scalar values of `keys` at any depth of a frontmatter block, in
+/// document order; empty if the block does not parse as a mapping.
+pub fn field_values(raw: &str, keys: &[&str]) -> Vec<FieldValue> {
+    fn walk(
+        src: &Source<'_>,
+        node: &Node<'_>,
+        keys: &[&str],
+        depth: usize,
+        out: &mut Vec<FieldValue>,
+    ) {
+        // Bounded recursion: `- - - - …` nests a level per two characters.
+        let Some(depth) = depth.checked_sub(1) else {
+            return;
+        };
+        match &untag(node).data {
+            YamlData::Mapping(map) => {
+                for (key, value) in map {
+                    let name = match &untag(key).data {
+                        YamlData::Value(Scalar::String(s)) => Some(s.as_ref()),
+                        _ => None,
+                    };
+                    if let Some(name) = name.filter(|n| keys.contains(n))
+                        && !is_empty(value)
+                        && let Some(text) = src.scalar_text(value)
+                    {
+                        out.push(FieldValue {
+                            line: key.span.start.line().saturating_sub(1),
+                            key: name.to_owned(),
+                            value: text,
+                        });
+                    }
+                    walk(src, value, keys, depth, out);
+                }
+            }
+            YamlData::Sequence(seq) => {
+                for item in seq {
+                    walk(src, item, keys, depth, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(root) = load_mapping(raw) {
+        walk(&Source::new(raw), &root, keys, MAX_FIELD_DEPTH, &mut out);
+    }
+    out
+}
+
 /// The trust tier: only events at or after the last meaningful change count.
 /// Without a `generated.at` there is no change to be older than, so every
 /// event counts; an unreadable `generated.at` makes no event provably
@@ -498,6 +560,24 @@ mod tests {
             Some("0.2")
         );
         assert!(parse("okf_version: \"0.3\"").okf);
+    }
+
+    #[test]
+    fn test_field_values() {
+        let raw = "resource: \"a.md\" # c\nsources:\n  - resource: |\n      b.md\n  - { resource: 'c.md' }\nother: { x: 1 }\ncomputation:\n";
+        let found: Vec<(usize, String)> = field_values(raw, &["resource", "computation"])
+            .into_iter()
+            .map(|f| (f.line, f.value))
+            .collect();
+        assert_eq!(
+            found,
+            [(0, "a.md".into()), (2, "b.md".into()), (4, "c.md".into())]
+        );
+        assert!(field_values("resource: [oops", &["resource"]).is_empty());
+        // Deep nesting is cut off, not followed into a stack overflow.
+        let nested = |n: usize| format!("a:\n  {}resource: x\n", "- ".repeat(n));
+        assert_eq!(field_values(&nested(10), &["resource"]).len(), 1);
+        assert!(field_values(&nested(200), &["resource"]).is_empty());
     }
 
     #[test]
