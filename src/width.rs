@@ -33,6 +33,16 @@ pub fn width(text: &str) -> usize {
     clusters(text).map(|(_, w)| w).sum()
 }
 
+/// Whether `text` is wider than `max` cells; stops counting once it is.
+#[cfg(feature = "ascii")]
+pub fn exceeds(text: &str, max: usize) -> bool {
+    let mut used = 0usize;
+    clusters(text).any(|(_, w)| {
+        used += w;
+        used > max
+    })
+}
+
 /// Longest prefix of `text` that fits in `max` cells, and its width. Never
 /// splits a cluster.
 pub fn fit_prefix(text: &str, max: usize) -> (&str, usize) {
@@ -137,6 +147,14 @@ mod tests {
         assert_eq!(clusters("a👩‍💻b").count(), 3);
     }
 
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_exceeds() {
+        assert!(exceeds("a👩‍💻b", 3));
+        assert!(!exceeds("a👩‍💻b", 4));
+        assert!(!exceeds("", 0));
+    }
+
     #[test]
     fn test_fit_prefix_and_suffix_keep_clusters() {
         assert_eq!(fit_prefix("a👍🏽b", 2), ("a", 1));
@@ -166,5 +184,30 @@ mod tests {
         assert_eq!(expand_tabs("\tx", 2), ("  x".to_owned(), 5));
         assert_eq!(expand_tabs("ab\n\tc", 0), ("ab\n    c".to_owned(), 5));
         assert_eq!(expand_tabs("no tabs", 0), ("no tabs".to_owned(), 7));
+    }
+
+    /// Every width goes through this module: `unicode_width` is used
+    /// nowhere else (like theme.rs's guard for `Color::Rgb`).
+    #[test]
+    fn test_unicode_width_only_used_here() {
+        fn visit(dir: &std::path::Path, offenders: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, offenders);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && path.file_name().is_some_and(|n| n != "width.rs")
+                {
+                    let src = std::fs::read_to_string(&path).unwrap();
+                    if src.contains("unicode_width") || src.contains("UnicodeWidth") {
+                        offenders.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let mut offenders = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        visit(&src, &mut offenders);
+        assert!(offenders.is_empty(), "unicode_width used in {offenders:?}");
     }
 }
