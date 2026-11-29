@@ -343,7 +343,8 @@ pub fn find_bundle_root(file: &Path) -> Option<PathBuf> {
 }
 
 fn declares_okf_version(index: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(index) else {
+    // Only regular files: a FIFO or a symlink to /dev/tty would block.
+    let Ok(file) = crate::source::open_regular(index) else {
         return false;
     };
     let mut buf = Vec::new();
@@ -537,5 +538,27 @@ mod tests {
         );
         assert_eq!(find_bundle_root(&dir.join("loose.md")), None);
         assert_eq!(find_bundle_root(&dir.join("missing.md")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_bundle_root_skips_special_index() {
+        // An ancestor index.md that is a FIFO (or a symlink to one, or to a
+        // device) must not be opened: that would block the pager.
+        let dir = crate::source::test_dir("okf-root-fifo");
+        for sub in ["fifo", "link", "dev"] {
+            std::fs::create_dir_all(dir.join("b").join(sub)).unwrap();
+            std::fs::write(dir.join("b").join(sub).join("page.md"), "# page\n").unwrap();
+        }
+        std::fs::write(dir.join("b/index.md"), "---\nokf_version: \"0.3\"\n---\n").unwrap();
+        crate::source::mkfifo(&dir.join("b/fifo/index.md"));
+        std::os::unix::fs::symlink(dir.join("b/fifo/index.md"), dir.join("b/link/index.md"))
+            .unwrap();
+        std::os::unix::fs::symlink("/dev/null", dir.join("b/dev/index.md")).unwrap();
+        for sub in ["fifo", "link", "dev"] {
+            let page = dir.join("b").join(sub).join("page.md");
+            let root = crate::source::within_timeout(move || find_bundle_root(&page));
+            assert_eq!(root, Some(dir.join("b")), "{sub}");
+        }
     }
 }
