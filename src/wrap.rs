@@ -1,51 +1,83 @@
 use crate::style::{StyledLine, StyledSpan};
 use crate::width;
 
-/// A piece of a word: one cluster with the span it came from (for the
-/// style and link).
-struct Piece<'a> {
-    text: &'a str,
-    width: usize,
-    span: &'a StyledSpan,
+/// Formats [`Runs::push`] looks back through before adding a new one.
+const FORMAT_LOOKBACK: usize = 8;
+
+/// Inline text waiting to be wrapped, stored compactly: one string, and for
+/// each run of equally formatted text its end offset and an index into a
+/// small table of formats (style and link, with empty text). A paragraph
+/// that alternates styles (`*a* *a* …`) costs a few bytes per run instead
+/// of a whole [`StyledSpan`] with its own allocation.
+#[derive(Default)]
+pub struct Runs {
+    text: String,
+    /// `(end byte offset into text, index into formats)`, in order.
+    ends: Vec<(usize, usize)>,
+    formats: Vec<StyledSpan>,
 }
 
-enum Token<'a> {
-    /// A run of non-whitespace clusters, possibly spanning several styled spans.
-    Word(Vec<Piece<'a>>),
-    Space(&'a StyledSpan),
-    Newline,
-}
+impl Runs {
+    pub const fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
 
-fn tokenize(spans: &[StyledSpan]) -> Vec<Token<'_>> {
-    let mut tokens = Vec::new();
-    let mut word: Vec<Piece<'_>> = Vec::new();
-    for span in spans {
-        for (cluster, width) in width::clusters(&span.text) {
-            match cluster {
-                " " | "\t" => {
-                    if !word.is_empty() {
-                        tokens.push(Token::Word(std::mem::take(&mut word)));
-                    }
-                    tokens.push(Token::Space(span));
-                }
-                "\n" => {
-                    if !word.is_empty() {
-                        tokens.push(Token::Word(std::mem::take(&mut word)));
-                    }
-                    tokens.push(Token::Newline);
-                }
-                _ => word.push(Piece {
-                    text: cluster,
-                    width,
-                    span,
-                }),
-            }
+    /// Append a span, merging it into the last run if the format matches.
+    pub fn push(&mut self, span: &StyledSpan) {
+        self.text.push_str(&span.text);
+        let end = self.text.len();
+        if let Some(last) = self.ends.last_mut()
+            && self
+                .formats
+                .get(last.1)
+                .is_some_and(|f| f.same_format(span))
+        {
+            last.0 = end;
+            return;
         }
+        let known = self
+            .formats
+            .iter()
+            .enumerate()
+            .rev()
+            .take(FORMAT_LOOKBACK)
+            .find(|(_, f)| f.same_format(span))
+            .map(|(i, _)| i);
+        let format = known.unwrap_or_else(|| {
+            self.formats.push(span.with_text(String::new()));
+            self.formats.len() - 1
+        });
+        self.ends.push((end, format));
     }
-    if !word.is_empty() {
-        tokens.push(Token::Word(word));
+
+    /// The runs as `(text, format)` pairs.
+    fn pieces(&self) -> impl Iterator<Item = (&str, &StyledSpan)> {
+        let mut start = 0;
+        self.ends.iter().filter_map(move |&(end, format)| {
+            let text = self.text.get(start..end);
+            start = end;
+            Some((text?, self.formats.get(format)?))
+        })
     }
-    tokens
+
+    /// The runs as spans (for tests).
+    #[cfg(test)]
+    pub fn to_spans(&self) -> Vec<StyledSpan> {
+        self.pieces().map(|(t, f)| f.with_text(t)).collect()
+    }
+}
+
+/// The part of a word that lies in one piece of input: a byte range of the
+/// piece's text and its display width. A word keeps one part per piece it
+/// touches (not one entry per cluster), so wrapping a paragraph needs
+/// memory for the current word only, however long the paragraph is.
+struct WordPart<'a> {
+    piece: usize,
+    text: &'a str,
+    src: &'a StyledSpan,
+    start: usize,
+    end: usize,
+    width: usize,
 }
 
 /// Accumulates output lines, merging adjacent text with identical style.
@@ -68,9 +100,85 @@ impl LineBuilder {
     }
 
     fn break_line(&mut self) {
-        self.lines
-            .push(StyledLine::new(std::mem::take(&mut self.spans)));
+        let mut spans = std::mem::take(&mut self.spans);
+        // Lines live as long as the document: drop the growth slack.
+        spans.shrink_to_fit();
+        self.lines.push(StyledLine::new(spans));
         self.width = self.cont_indent;
+    }
+
+    /// End the line at a soft wrap: the spaces before the break are
+    /// dropped, so a link underline or code background does not run past
+    /// the last word.
+    fn soft_break(&mut self) {
+        while let Some(last) = self.spans.last_mut() {
+            let kept = last.text.trim_end_matches(' ').len();
+            last.text.truncate(kept);
+            if !last.text.is_empty() {
+                break;
+            }
+            self.spans.pop();
+        }
+        self.break_line();
+    }
+}
+
+/// The wrapping state machine, fed one token (space, newline, word) at a time.
+struct Wrapper {
+    out: LineBuilder,
+    max_width: usize,
+    cont_indent: usize,
+    /// True right after a soft wrap: leading spaces on the new line are dropped.
+    after_soft_wrap: bool,
+}
+
+impl Wrapper {
+    fn newline(&mut self) {
+        self.out.break_line();
+        self.after_soft_wrap = false;
+    }
+
+    fn space(&mut self, src: &StyledSpan) {
+        if self.after_soft_wrap {
+            return;
+        }
+        if self.out.width.saturating_add(1) <= self.max_width {
+            self.out.push(" ", 1, src);
+        } else if !self.out.spans.is_empty() {
+            self.out.soft_break();
+            self.after_soft_wrap = true;
+        }
+    }
+
+    fn word(&mut self, parts: &[WordPart<'_>], word_width: usize) {
+        let max_width = self.max_width;
+        // A word that fits on a fresh line moves there; a word too wide for
+        // any line starts right here so no short orphan line is left behind.
+        let fits_fresh_line = self.cont_indent.saturating_add(word_width) <= max_width;
+        if self.out.width.saturating_add(word_width) > max_width
+            && fits_fresh_line
+            && !self.out.spans.is_empty()
+        {
+            self.out.soft_break();
+        }
+        self.after_soft_wrap = false;
+        let fits = self.out.width.saturating_add(word_width) <= max_width;
+        for part in parts {
+            let Some(text) = part.text.get(part.start..part.end) else {
+                continue;
+            };
+            if fits {
+                self.out.push(text, part.width, part.src);
+                continue;
+            }
+            // Force-break the word between clusters.
+            for (cluster, w) in width::clusters(text) {
+                if self.out.width.saturating_add(w) > max_width && !self.out.spans.is_empty() {
+                    self.out.soft_break();
+                }
+                self.out.push(cluster, w, part.src);
+            }
+        }
     }
 }
 
@@ -94,62 +202,88 @@ pub fn word_wrap(
     first_indent: usize,
     cont_indent: usize,
 ) -> Vec<StyledLine> {
+    wrap_pieces(
+        spans.iter().map(|s| (s.text.as_str(), s)),
+        max_width,
+        first_indent,
+        cont_indent,
+    )
+}
+
+/// [`word_wrap`] for text collected in [`Runs`].
+pub fn wrap_runs(runs: &Runs, max_width: usize) -> Vec<StyledLine> {
+    wrap_pieces(runs.pieces(), max_width, 0, 0)
+}
+
+/// The wrapping itself. The input is scanned once and only the current
+/// word is buffered (as byte ranges), so the extra memory does not grow
+/// with the paragraph.
+fn wrap_pieces<'a>(
+    pieces: impl Iterator<Item = (&'a str, &'a StyledSpan)>,
+    max_width: usize,
+    first_indent: usize,
+    cont_indent: usize,
+) -> Vec<StyledLine> {
     let max_width = if max_width == 0 {
         usize::MAX
     } else {
         max_width
     };
 
-    let mut out = LineBuilder {
-        lines: Vec::new(),
-        spans: Vec::new(),
-        width: first_indent,
+    let mut wrapper = Wrapper {
+        out: LineBuilder {
+            lines: Vec::new(),
+            spans: Vec::new(),
+            width: first_indent,
+            cont_indent,
+        },
+        max_width,
         cont_indent,
+        after_soft_wrap: false,
     };
-    // True right after a soft wrap: leading spaces on the new line are dropped.
-    let mut after_soft_wrap = false;
+    let mut word: Vec<WordPart<'a>> = Vec::new();
+    let mut word_width = 0usize;
 
-    for token in tokenize(spans) {
-        match token {
-            Token::Newline => {
-                out.break_line();
-                after_soft_wrap = false;
+    for (index, (text, src)) in pieces.enumerate() {
+        let mut pos = 0;
+        for (cluster, w) in width::clusters(text) {
+            let start = pos;
+            pos += cluster.len();
+            if matches!(cluster, " " | "\t" | "\n") {
+                if !word.is_empty() {
+                    wrapper.word(&word, word_width);
+                    word.clear();
+                    word_width = 0;
+                }
+                if cluster == "\n" {
+                    wrapper.newline();
+                } else {
+                    wrapper.space(src);
+                }
+                continue;
             }
-            Token::Space(src) => {
-                if after_soft_wrap {
-                    continue;
+            match word.last_mut() {
+                Some(part) if part.piece == index && part.end == start => {
+                    part.end = pos;
+                    part.width += w;
                 }
-                if out.width.saturating_add(1) <= max_width {
-                    out.push(" ", 1, src);
-                } else if !out.spans.is_empty() {
-                    out.break_line();
-                    after_soft_wrap = true;
-                }
+                _ => word.push(WordPart {
+                    piece: index,
+                    text,
+                    src,
+                    start,
+                    end: pos,
+                    width: w,
+                }),
             }
-            Token::Word(pieces) => {
-                let word_width: usize = pieces.iter().map(|p| p.width).sum();
-                // A word that fits on a fresh line moves there; a word too wide for
-                // any line starts right here so no short orphan line is left behind.
-                let fits_fresh_line = cont_indent.saturating_add(word_width) <= max_width;
-                if out.width.saturating_add(word_width) > max_width
-                    && fits_fresh_line
-                    && !out.spans.is_empty()
-                {
-                    out.break_line();
-                }
-                after_soft_wrap = false;
-                // When the word fits, no check below triggers. Otherwise it is
-                // force-broken between clusters.
-                for p in &pieces {
-                    if out.width.saturating_add(p.width) > max_width && !out.spans.is_empty() {
-                        out.break_line();
-                    }
-                    out.push(p.text, p.width, p.span);
-                }
-            }
+            word_width = word_width.saturating_add(w);
         }
     }
+    if !word.is_empty() {
+        wrapper.word(&word, word_width);
+    }
 
+    let mut out = wrapper.out;
     if !out.spans.is_empty() {
         out.break_line();
     }
@@ -183,6 +317,100 @@ mod tests {
     }
 
     #[test]
+    fn test_runs_merge_and_share_formats() {
+        use crate::style::SpanStyle;
+        let italic = SpanStyle {
+            italic: true,
+            ..Default::default()
+        };
+        let mut runs = Runs::default();
+        let mut spans = Vec::new();
+        for _ in 0..1000 {
+            for span in [
+                StyledSpan::plain("y"),
+                StyledSpan::plain(" "),
+                StyledSpan::new("a", italic),
+                StyledSpan::plain(" "),
+            ] {
+                runs.push(&span);
+                spans.push(span);
+            }
+        }
+        // "y " merges with the following plain text; the two formats are
+        // stored once, not once per run.
+        assert_eq!(runs.ends.len(), 2001);
+        assert_eq!(runs.formats.len(), 2);
+        assert_eq!(runs.text.len(), 4000);
+        let a: Vec<String> = wrap_runs(&runs, 13).iter().map(line_text).collect();
+        let b: Vec<String> = word_wrap(&spans, 13, 0, 0).iter().map(line_text).collect();
+        assert_eq!(a, b);
+        assert_eq!(runs.to_spans().len(), 2001);
+    }
+
+    #[test]
+    fn test_runs_keep_empty_input() {
+        let mut runs = Runs::default();
+        runs.push(&StyledSpan::plain(""));
+        assert!(!runs.is_empty());
+        assert_eq!(wrap_runs(&runs, 80).len(), 1);
+    }
+
+    #[test]
+    fn test_force_broken_word_across_spans() {
+        use crate::style::SpanStyle;
+        let bold = SpanStyle {
+            bold: true,
+            ..Default::default()
+        };
+        let spans = vec![
+            StyledSpan::plain("ab "),
+            StyledSpan::plain("cdef"),
+            StyledSpan::new("ghij", bold),
+            StyledSpan::plain("kl"),
+        ];
+        let lines: Vec<String> = word_wrap(&spans, 4, 0, 0).iter().map(line_text).collect();
+        assert_eq!(lines, ["ab c", "defg", "hijk", "l"]);
+    }
+
+    #[test]
+    fn test_soft_wrap_drops_trailing_space() {
+        use crate::style::SpanStyle;
+        // The space before a soft wrap would carry the link underline or
+        // the inline-code background past the last word.
+        let mut link = StyledSpan::plain("the quick brown fox jumps over");
+        link.link = crate::style::hyperlink_target("https://example.com");
+        let code = StyledSpan::new(
+            " some inline code ",
+            SpanStyle {
+                bold: true,
+                ..Default::default()
+            },
+        );
+        let spans = vec![
+            StyledSpan::plain("See "),
+            link,
+            StyledSpan::plain(" and"),
+            code,
+        ];
+        let lines = word_wrap(&spans, 20, 0, 0);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            texts,
+            [
+                "See the quick brown",
+                "fox jumps over and",
+                "some inline code "
+            ]
+        );
+        for line in &lines {
+            assert!(line.spans.iter().all(|s| !s.text.is_empty()), "{line:?}");
+        }
+        // Hard newlines keep a trailing space.
+        let lines = word_wrap(&[StyledSpan::plain("a \nb")], 20, 0, 0);
+        assert_eq!(line_text(&lines[0]), "a ");
+    }
+
+    #[test]
     fn test_no_wrap_needed() {
         let spans = vec![StyledSpan::plain("hello world")];
         let lines = word_wrap(&spans, 80, 0, 0);
@@ -195,7 +423,7 @@ mod tests {
         let spans = vec![StyledSpan::plain("hello world foo")];
         let lines = word_wrap(&spans, 12, 0, 0);
         assert_eq!(lines.len(), 2);
-        assert_eq!(line_text(&lines[0]), "hello world ");
+        assert_eq!(line_text(&lines[0]), "hello world");
         assert_eq!(line_text(&lines[1]), "foo");
     }
 
