@@ -241,7 +241,7 @@ Try it with the sample bundle: `mdless-rs samples/okf`.
 
 | Theme | Description |
 |-------|-------------|
-| `auto` (default) | Asks the terminal for its background and foreground (OSC 11/10, about 100 ms timeout, only when stdin and stdout are terminals) and derives the palette from them. If the terminal does not answer: `COLORFGBG`, then dark. On a 16-colour terminal: `ansi`. |
+| `auto` (default) | Asks the terminal for its background and foreground (OSC 11/10, up to 400 ms, when stdout is a terminal — stdin may be piped; late answers are ignored) and derives the palette from them. If the terminal does not answer: `COLORFGBG`, then dark. On a 16-colour terminal: `ansi`. |
 | `dark` | Calm palette for dark backgrounds |
 | `light` | Calm palette for light backgrounds |
 | `ansi` | Only the 16 ANSI colours, so it follows your terminal's own colour scheme |
