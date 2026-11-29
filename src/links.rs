@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::source::DIRECTORY_DOCUMENTS;
+use crate::width;
 
 /// A link target collected while rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,33 +344,16 @@ fn ascii_host(host: &str) -> Option<String> {
         .map(|labels| labels.join("."))
 }
 
-fn str_width(s: &str) -> usize {
-    unicode_width::UnicodeWidthStr::width(s)
-}
-
 /// `s` shortened to `max` cells by replacing its middle with `…`.
 #[allow(clippy::integer_division)]
 fn truncate_middle(s: &str, max: usize) -> String {
-    use unicode_width::UnicodeWidthChar;
-    if str_width(s) <= max {
+    if width::width(s) <= max {
         return s.to_owned();
     }
     let room = max.saturating_sub(1);
     let tail_room = room / 2;
-    let fit = |chars: &mut dyn Iterator<Item = char>, room: usize| {
-        let mut used = 0;
-        chars
-            .take_while(|c| {
-                used += c.width().unwrap_or(0);
-                used <= room
-            })
-            .collect::<Vec<char>>()
-    };
-    let head: String = fit(&mut s.chars(), room - tail_room).into_iter().collect();
-    let tail: String = fit(&mut s.chars().rev(), tail_room)
-        .into_iter()
-        .rev()
-        .collect();
+    let (head, _) = width::fit_prefix(s, room - tail_room);
+    let (tail, _) = width::fit_suffix(s, tail_room);
     format!("{head}…{tail}")
 }
 
@@ -411,7 +395,7 @@ pub fn describe_target(url: &str, max: usize) -> String {
     };
     // At least one cell: `/` or `…` after a host that already fills `max`.
     let room = max
-        .saturating_sub(str_width(&prefix) + str_width(&head))
+        .saturating_sub(width::width(&prefix) + width::width(&head))
         .max(1);
     let path = truncate_middle(path, room);
     format!("{prefix}{head}{path}")
@@ -798,10 +782,7 @@ mod tests {
         for max in 22..80 {
             let got = describe_target(&long_path, max);
             assert!(got.starts_with("https://evil.example/"), "{got}");
-            assert!(
-                unicode_width::UnicodeWidthStr::width(got.as_str()) <= max,
-                "{max}: {got}"
-            );
+            assert!(crate::width::width(&got) <= max, "{max}: {got}");
         }
     }
 }

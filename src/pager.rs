@@ -1235,13 +1235,18 @@ impl Pager {
             self.document.lines.len(),
         );
         // compose_status: 1 cell kept free, ` ` + text + 2 spaces, `pos `, hint.
-        let reserved =
-            1 + 1 + 2 + str_width(&position) + 1 + str_width(" h:help ") + str_width(ARROW);
+        let reserved = 1
+            + 1
+            + 2
+            + width::width(&position)
+            + 1
+            + width::width(" h:help ")
+            + width::width(ARROW);
         let max = self.term_width.saturating_sub(reserved);
         let url = self.link_label(nav);
         // The target comes first: drop the Enter hint before cutting it.
-        let short = crate::links::describe_target(&url, max.saturating_sub(str_width(FOLLOW)));
-        if str_width(&short) + str_width(FOLLOW) <= max {
+        let short = crate::links::describe_target(&url, max.saturating_sub(width::width(FOLLOW)));
+        if width::width(&short) + width::width(FOLLOW) <= max {
             format!("{ARROW}{short}{FOLLOW}")
         } else {
             format!("{ARROW}{}", crate::links::describe_target(&url, max))
