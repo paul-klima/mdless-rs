@@ -35,6 +35,8 @@ pub enum Action {
     Back,
     /// `m`: collapse or expand the frontmatter.
     ToggleFrontmatter,
+    /// `i`: show or hide the markers for hidden characters.
+    ToggleHiddenMarkers,
     /// Open help (normal mode) or close it (help mode).
     ToggleHelp,
     /// Esc in normal mode: clear search highlight, count and message.
@@ -132,6 +134,7 @@ const fn map_normal(key: Key) -> Action {
         Key::Char('[') => Action::PrevHeading,
         Key::Char('h' | 'H' | '?') => Action::ToggleHelp,
         Key::Char('m') => Action::ToggleFrontmatter,
+        Key::Char('i') => Action::ToggleHiddenMarkers,
         Key::Other(KeyCode::Tab) => Action::NextLink,
         Key::Other(KeyCode::BackTab) => Action::PrevLink,
         Key::Other(KeyCode::Enter) => Action::FollowLink,
@@ -449,6 +452,7 @@ mod tests {
         assert_eq!(normal(&key(KeyCode::Enter)), Action::FollowLink);
         assert_eq!(normal(&key(KeyCode::Backspace)), Action::Back);
         assert_eq!(normal(&ch('m')), Action::ToggleFrontmatter);
+        assert_eq!(normal(&ch('i')), Action::ToggleHiddenMarkers);
         // In help, Enter still scrolls and the link keys do nothing.
         assert_eq!(
             map_event(&key(KeyCode::Enter), InputMode::Help),

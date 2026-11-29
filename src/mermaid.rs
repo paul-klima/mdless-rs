@@ -12,7 +12,6 @@ mod classify;
 
 pub use classify::{Kind, Role};
 
-use crate::parser::sanitize_control_chars;
 use crate::style::{StyledLine, StyledSpan};
 use crate::theme::DiagramStyles;
 use crate::width;
@@ -119,7 +118,7 @@ pub fn render_mermaid(
         let last = row.len().saturating_sub(1);
         for (i, (text, role)) in row.into_iter().enumerate() {
             let text = if i == last { text.trim_end() } else { &text };
-            let clean = sanitize_control_chars(text);
+            let clean = crate::sanitize::strip(text);
             let (clean, w) = width::fit_prefix(&clean, remaining);
             remaining = remaining.saturating_sub(w);
             if !clean.is_empty() {
@@ -1834,17 +1833,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_sanitize_strips_control_chars() {
-        assert_eq!(sanitize_control_chars("hello\x1bworld"), "helloworld");
-    }
-
-    #[test]
-    fn test_sanitize_preserves_normal_text() {
-        let clean = "normal box ┌─┐";
-        assert_eq!(sanitize_control_chars(clean), clean);
     }
 
     #[test]
