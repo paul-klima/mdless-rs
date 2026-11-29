@@ -152,6 +152,10 @@ pub fn render_doc(
     renderer: &dyn DiagramRenderer,
     options: RenderOptions<'_>,
 ) -> Rendered {
+    // A leading byte order mark is an encoding signature, not text: it is
+    // dropped silently (like the CR of CRLF), so a heading or frontmatter
+    // right after it is recognised. A BOM anywhere else is marked.
+    let markdown = markdown.strip_prefix('\u{FEFF}').unwrap_or(markdown);
     let mut r = Renderer::new(width, renderer, options);
     let parser = Parser::new_ext(markdown, markdown_options());
 
@@ -2891,6 +2895,28 @@ mod tests {
                 let text = doc_plain_text(&r.lines);
                 assert_eq!(r.hidden, want, "{md:?} markers {markers}: {text}");
                 assert!(!text.contains("secret") && !text.contains("hidden text"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_leading_bom_dropped_silently() {
+        for markers in [true, false] {
+            let r = render_marks("\u{FEFF}# Title\n\ntext\n", 40, markers, &NoopRenderer);
+            let lines = plain_lines(&r.lines);
+            assert_eq!(lines[0], "Title", "{lines:?}");
+            assert_eq!(r.hidden, 0);
+            let md = "\u{FEFF}---\ntitle: X\nokf_version: 0.3\ntype: concept\n---\n\ntext\n";
+            let r = render_marks(md, 80, markers, &NoopRenderer);
+            let lines = plain_lines(&r.lines);
+            assert!(lines[0].contains("concept · X · OKF v0.3"), "{lines:?}");
+            assert_eq!(r.hidden, 0);
+            // Only the first one, only at the start.
+            for md in ["\u{FEFF}\u{FEFF}# T", "a\u{FEFF}b", "\n\u{FEFF}x"] {
+                let r = render_marks(md, 40, markers, &NoopRenderer);
+                assert_eq!(r.hidden, 1, "{md:?}");
+                let text = doc_plain_text(&r.lines);
+                assert_eq!(text.contains("⟨BOM⟩"), markers, "{md:?}: {text}");
             }
         }
     }
