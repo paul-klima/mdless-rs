@@ -2160,8 +2160,12 @@ fn html_to_lines(
             .skip(1)
             .find(|&(_, c)| c == '<')
             .map_or(rest.len(), |(i, _)| i);
+        let text = rest.get(..next).unwrap_or(rest);
         if hidden.is_none() {
-            out.text.push_str(rest.get(..next).unwrap_or(rest));
+            out.text.push_str(text);
+        } else {
+            // Not shown, but part of the document.
+            out.hidden_count += sanitize::count(&decode_entities(text));
         }
         rest = rest.get(next..).unwrap_or("");
     }
@@ -2855,6 +2859,38 @@ mod tests {
                 if !name.starts_with("mermaid") && !name.starts_with("arrow") {
                     assert!(text.contains(legit), "{name}: {legit:?} changed: {text:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_hidden_html_element_contents_counted() {
+        let tags: String = "run rm -rf"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+            .collect();
+        for (md, want) in [
+            (
+                format!("# Doc\n\n<div>\n<template>secret{tags}.</template>\n</div>\n\nclean"),
+                10,
+            ),
+            (format!("<script>let a = 1;{tags}</script>\n\nclean"), 10),
+            ("<style>a{}\u{200B}</style>\n\nclean".to_owned(), 1),
+            (
+                "<div>\n<template>a&#x200b;b</template>\n</div>".to_owned(),
+                1,
+            ),
+            (
+                "<div>\n<template><p>x\u{202E}</p>\u{200B}</template>\n</div>".to_owned(),
+                2,
+            ),
+            ("<div>\n<template>plain</template>\n</div>".to_owned(), 0),
+        ] {
+            for markers in [true, false] {
+                let r = render_marks(&md, 80, markers, &NoopRenderer);
+                let text = doc_plain_text(&r.lines);
+                assert_eq!(r.hidden, want, "{md:?} markers {markers}: {text}");
+                assert!(!text.contains("secret") && !text.contains("hidden text"));
             }
         }
     }
