@@ -1512,6 +1512,10 @@ fn html_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Longest entity name we decode, in bytes, without `&` and `;`
+/// (e.g. `#x10FFFF` or `#1114111`).
+const MAX_ENTITY_LEN: usize = 10;
+
 /// Decode the most common HTML entities. The result must be sanitized again.
 fn decode_entities(text: &str) -> String {
     if !text.contains('&') {
@@ -1522,24 +1526,31 @@ fn decode_entities(text: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
-        let decoded = after.find(';').filter(|&end| end <= 10).and_then(|end| {
-            let entity = &after[..end];
-            let ch = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" | "#39" => Some('\''),
-                "nbsp" => Some(' '),
-                _ => entity.strip_prefix('#').and_then(|num| {
-                    let code = num
-                        .strip_prefix(['x', 'X'])
-                        .map_or_else(|| num.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok());
-                    code.and_then(char::from_u32)
-                }),
-            };
-            ch.map(|c| (c, end))
-        });
+        // Entities are short: look for ';' only within the longest one, so
+        // a run of '&' without ';' does not rescan the rest of the text.
+        let decoded = after
+            .bytes()
+            .take(MAX_ENTITY_LEN + 1)
+            .position(|b| b == b';')
+            .and_then(|end| {
+                let entity = &after[..end];
+                let ch = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => entity.strip_prefix('#').and_then(|num| {
+                        let code = num.strip_prefix(['x', 'X']).map_or_else(
+                            || num.parse().ok(),
+                            |hex| u32::from_str_radix(hex, 16).ok(),
+                        );
+                        code.and_then(char::from_u32)
+                    }),
+                };
+                ch.map(|c| (c, end))
+            });
         if let Some((c, end)) = decoded {
             out.push(c);
             rest = &after[end + 1..];
@@ -1623,14 +1634,24 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
     let mut line: Vec<StyledSpan> = Vec::new();
     let mut text = String::new();
     let mut rest = html;
+    // Byte offset in `html` of the last '>' found, and whether none is left.
+    // Remembered so that a run of '<' without a matching '>' does not rescan
+    // the rest of the block at every '<' (each byte is searched once).
+    let mut gt: Option<usize> = None;
+    let mut no_gt_left = false;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("<!--") {
             rest = after.find("-->").map_or("", |i| &after[i + 3..]);
             continue;
         }
+        let pos = html.len() - rest.len();
+        if rest.starts_with('<') && !no_gt_left && gt.is_none_or(|g| g < pos) {
+            gt = rest.find('>').map(|i| pos + i);
+            no_gt_left = gt.is_none();
+        }
         if rest.starts_with('<')
-            && let Some(end) = rest.find('>')
-            && let Some(tag) = parse_html_tag(&rest[..=end])
+            && let Some(end) = gt.and_then(|g| g.checked_sub(pos))
+            && let Some(tag) = rest.get(..=end).and_then(parse_html_tag)
         {
             rest = &rest[end + 1..];
             flush_text(&mut text, &mut line, html_text);
@@ -2213,6 +2234,40 @@ mod tests {
     fn test_deep_list_nesting_bounded() {
         assert_bounded(&format!("{}x\n", "- ".repeat(100_000)), 80);
         assert_bounded(&format!("{}x\n", "1. ".repeat(50_000)), 80);
+    }
+
+    /// Render `md` and fail when it takes longer than `secs` (linear-time check).
+    fn assert_fast(md: &str, secs: u64) {
+        let start = Instant::now();
+        let lines = render_plain(md, 80);
+        let elapsed = start.elapsed();
+        assert!(!lines.is_empty());
+        assert!(elapsed < Duration::from_secs(secs), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn test_html_block_lone_brackets_bounded() {
+        // Each '<' without a closing '>' must not rescan the rest of the block.
+        assert_fast(&format!("<div>\n{}\n", "<".repeat(2_000_000)), 10);
+        assert_fast(&format!("<div>\n{}>\n", "< x ".repeat(500_000)), 10);
+        assert_bounded(&format!("<div>\n{}\n", "<a".repeat(200_000)), 80);
+    }
+
+    #[test]
+    fn test_html_block_lone_ampersands_bounded() {
+        // Each '&' must not search the whole rest of the text for ';'.
+        assert_fast(&format!("<div>\n{}\n", "&".repeat(2_000_000)), 10);
+        assert_fast(&format!("<div>\n{};\n", "&amp".repeat(500_000)), 10);
+    }
+
+    #[test]
+    fn test_html_tag_after_bracket_text_still_parsed() {
+        let lines = html_to_lines("a < b <br> c <x <kbd>k</kbd> 1<2", &Theme::dark());
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        assert_eq!(text, vec!["a < b".to_owned(), "c k 1<2".to_owned()]);
     }
 
     #[test]
