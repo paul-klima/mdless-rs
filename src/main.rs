@@ -173,14 +173,26 @@ fn piped_width(columns: Option<&str>, terminal_width: impl FnOnce() -> Option<us
 /// Write the document as plain text (no escape sequences).
 fn write_plain(lines: &[style::StyledLine]) -> io::Result<()> {
     let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
-    for dl in lines {
-        let line = dl;
+    write_lines(&mut out, lines)?;
+    out.flush()
+}
+
+/// Write lines as plain text, the padding as spaces.
+fn write_lines(out: &mut impl Write, lines: &[style::StyledLine]) -> io::Result<()> {
+    const SPACES: &[u8] = &[b' '; 64];
+    for line in lines {
         for span in &line.spans {
             out.write_all(span.text.as_bytes())?;
         }
+        let mut pad = line.pad_width();
+        while pad > 0 {
+            let n = pad.min(SPACES.len());
+            out.write_all(SPACES.get(..n).unwrap_or_default())?;
+            pad -= n;
+        }
         out.write_all(b"\n")?;
     }
-    out.flush()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -197,6 +209,18 @@ mod tests {
         assert_eq!(piped_width(None, || None), 80);
         assert_eq!(piped_width(Some("5"), || None), 20);
         assert_eq!(piped_width(Some("1000000000"), || None), 1000);
+    }
+
+    #[test]
+    fn test_write_lines_expands_padding() {
+        let mut line = style::StyledLine::new(vec![style::StyledSpan::plain(" code")]);
+        line.pad = style::Pad::new(70, crossterm::style::Color::Blue);
+        let mut out = Vec::new();
+        write_lines(&mut out, &[line, style::StyledLine::empty()]).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(" code{}\n\n", " ".repeat(70))
+        );
     }
 
     #[test]

@@ -1456,7 +1456,12 @@ impl Pager {
         matches: &[(usize, usize, bool)],
         selected: Option<u32>,
     ) -> io::Result<usize> {
-        let segments = line_segments(line, matches, selected, self.look);
+        // The padding is drawn as one run of spaces after the spans.
+        let pad_text = " ".repeat(line.pad_width().min(self.term_width));
+        let mut segments = line_segments(line, matches, selected, self.look);
+        if let Some(pad) = line.pad.filter(|_| !pad_text.is_empty()) {
+            segments.push((&pad_text, pad.style().to_content_style(self.look.out), None));
+        }
         let (clipped, used) = clip_segments(&segments, self.term_width);
         // Hyperlinks are opened and closed around linked runs and always
         // closed before the end of the (clipped) line.
@@ -1770,6 +1775,17 @@ mod tests {
                 strip_escapes(&String::from_utf8(buf).unwrap())
             })
             .collect()
+    }
+
+    #[test]
+    fn test_code_panel_padding_drawn_to_full_width() {
+        let p = pager("```\nx = 1\n```\n", 50, 10);
+        let line = p.document.lines.iter().find(|l| l.pad.is_some()).unwrap();
+        let mut buf = Vec::new();
+        let used = p.draw_line(&mut buf, line, &[], None).unwrap();
+        assert_eq!(used, 50);
+        let row = strip_escapes(&String::from_utf8(buf).unwrap());
+        assert_eq!(row, format!(" x = 1{}", " ".repeat(44)));
     }
 
     #[test]
