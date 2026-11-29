@@ -148,11 +148,20 @@ const IDEAL_CONTRAST: f64 = 5.0;
 /// at least 4.5:1 and as close to 5:1 as possible (searching the lightness).
 /// If no lightness reaches 4.5:1, the one with the highest contrast is used.
 pub fn readable(bg: Rgb, hue: f64, sat: f64) -> Rgb {
+    readable_on(&[bg], hue, sat)
+}
+
+/// Like [`readable`], for a colour drawn on several backgrounds (e.g. the
+/// page and the inline-code background): the weakest contrast counts.
+pub fn readable_on(bgs: &[Rgb], hue: f64, sat: f64) -> Rgb {
     let mut best: Option<(f64, Rgb)> = None; // (distance from ideal, colour)
     let mut strongest = (0.0, Rgb::new(0, 0, 0));
     for step in 0..=400u16 {
         let c = hsl(hue, sat, f64::from(step) / 400.0);
-        let cr = contrast(c, bg);
+        let cr = bgs
+            .iter()
+            .map(|&bg| contrast(c, bg))
+            .fold(f64::INFINITY, f64::min);
         if cr > strongest.0 {
             strongest = (cr, c);
         }
@@ -376,6 +385,23 @@ pub struct Syntax {
 pub const CODE_TOKEN_CONTRAST: f64 = 3.0;
 
 impl Syntax {
+    /// Highlighting for a derived theme: a syntect theme for the dark or
+    /// light side, token colours muted toward the text colour and kept
+    /// readable on the code panel.
+    const fn derived(dark: bool, text_fg: Rgb, code_bg: Rgb) -> Self {
+        Self {
+            theme: if dark {
+                "base16-ocean.dark"
+            } else {
+                "InspiredGitHub"
+            },
+            mode: SyntaxMode::Rgb,
+            mute: 0.35,
+            toward: Some(text_fg),
+            panel: Some(code_bg),
+        }
+    }
+
     /// The colour of a syntect token colour in [`SyntaxMode::Rgb`]: muted
     /// toward the text colour, then raised to the contrast floor.
     pub fn token_color(&self, token: Rgb) -> Rgb {
@@ -534,6 +560,25 @@ fn is_dark(bg: Rgb, text_fg: Rgb) -> bool {
     }
 }
 
+/// Search matches keep the text colour on their tinted background unless
+/// that makes the text less readable than 4.5:1 (or than on the page, if
+/// the text colour itself is weaker); then black or white, whichever reads
+/// better, is used.
+fn search_match_style(bg: Rgb, text_fg: Rgb, match_bg: Rgb) -> SpanStyle {
+    let target = MIN_CONTRAST.min(contrast(text_fg, bg));
+    if contrast(text_fg, match_bg) >= target {
+        return PLAIN.on(match_bg.color());
+    }
+    let black = Rgb::new(0, 0, 0);
+    let white = Rgb::new(255, 255, 255);
+    let text = if contrast(black, match_bg) >= contrast(white, match_bg) {
+        black
+    } else {
+        white
+    };
+    fg(text).on(match_bg.color())
+}
+
 impl Theme {
     /// The calm palette derived from a background and foreground colour.
     pub fn derived(name: ThemeName, bg: Rgb, text_fg: Rgb) -> Self {
@@ -548,7 +593,12 @@ impl Theme {
         let inline_bg = mix(bg, text_fg, 0.10);
         let status_bg = mix(bg, text_fg, 0.08);
         let accent = readable(bg, 212.0, 0.38);
-        let warm = readable(bg, 35.0, 0.35);
+        // Inline code draws `warm` on `inline_bg`, everything else on `bg`.
+        let warm = readable_on(&[bg, inline_bg], 35.0, 0.35);
+        // Muted/subtle tones derived from the status bar's own background.
+        let on_status =
+            |t, min| fg(mix_with_contrast(status_bg, text_fg, t, min)).on(status_bg.color());
+        let match_s = search_match_style(bg, text_fg, mix(bg, warm, 0.28));
         let alert = |hue: f64| fg(readable(bg, hue, 0.35));
 
         let accent_s = fg(accent);
@@ -607,12 +657,12 @@ impl Theme {
                 alert(40.0),
                 alert(0.0),
             ],
-            search_match: PLAIN.on(mix(bg, warm, 0.28).color()),
+            search_match: match_s,
             search_current: fg(bg).on(warm.color()),
             link_selected: fg(bg).on(accent.color()),
-            status_bar: muted_s.on(status_bg.color()),
+            status_bar: on_status(0.62, MIN_CONTRAST),
             status_name: PLAIN.on(status_bg.color()),
-            status_dim: subtle_s.on(status_bg.color()),
+            status_dim: on_status(0.30, 1.8),
             help_title: PLAIN.bold(),
             help_key: accent_s,
             help_text: PLAIN,
@@ -627,17 +677,7 @@ impl Theme {
                 note_text: fg(warm),
                 caption: subtle_s,
             },
-            syntax: Syntax {
-                theme: if dark {
-                    "base16-ocean.dark"
-                } else {
-                    "InspiredGitHub"
-                },
-                mode: SyntaxMode::Rgb,
-                mute: 0.35,
-                toward: Some(text_fg),
-                panel: Some(code_bg),
-            },
+            syntax: Syntax::derived(dark, text_fg, code_bg),
         }
     }
 
@@ -1096,6 +1136,53 @@ mod tests {
         if theme.name != ThemeName::Classic {
             let url = rgb_of(theme.link_url).expect("link_url has a colour");
             assert!(contrast(url, bg) >= 3.0, "{}: link_url", theme.name);
+        }
+    }
+
+    /// Roles drawn on their own background (inline code, kbd, status bar,
+    /// search, selected link) are checked against that background: 4.5:1
+    /// (structure 1.8:1), or the text colour's own contrast there if lower.
+    /// Search and selection highlights must stay as readable as the text on
+    /// the page.
+    fn assert_role_backgrounds(theme: &Theme) {
+        let page = theme.bg.expect("rgb theme has a bg");
+        let text = theme.fg.expect("rgb theme has a fg");
+        for (name, style, min, on_page) in [
+            ("inline_code", theme.inline_code, MIN_CONTRAST, false),
+            ("kbd", theme.kbd, MIN_CONTRAST, false),
+            ("search_match", theme.search_match, MIN_CONTRAST, true),
+            ("search_current", theme.search_current, MIN_CONTRAST, true),
+            ("link_selected", theme.link_selected, MIN_CONTRAST, true),
+            ("status_bar", theme.status_bar, MIN_CONTRAST, false),
+            ("status_name", theme.status_name, MIN_CONTRAST, false),
+            ("status_dim", theme.status_dim, 1.8, false),
+        ] {
+            let bg = style.bg.and_then(Rgb::from_color).expect(name);
+            let c = rgb_of(style).unwrap_or(text);
+            let min = min.min(contrast(text, if on_page { page } else { bg }));
+            let cr = contrast(c, bg);
+            assert!(
+                cr >= min - 1e-9,
+                "{}: {name} {c} on {bg} = {cr:.2}",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_roles_contrast_on_their_own_background() {
+        assert_role_backgrounds(&Theme::dark());
+        assert_role_backgrounds(&Theme::light());
+        for (bg, fg) in [
+            (BLACK, WHITE),
+            (WHITE, BLACK),
+            (MID_GREY, BLACK),
+            (MID_GREY, WHITE),
+            (Rgb::new(0x00, 0x2b, 0x36), Rgb::new(0x83, 0x94, 0x96)), // solarized dark
+            (Rgb::new(0xfd, 0xf6, 0xe3), Rgb::new(0x65, 0x7b, 0x83)), // solarized light
+            (Rgb::new(0x28, 0x28, 0x28), Rgb::new(0xeb, 0xdb, 0xb2)), // gruvbox dark
+        ] {
+            assert_role_backgrounds(&Theme::derived(ThemeName::Auto, bg, fg));
         }
     }
 
