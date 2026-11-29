@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-11-29
+* **Update**: [backlog](backlog.md) — follow-ups left open by 2.2.0; [themes](design/themes.md) — the `hidden` role and its derivation.
 * **Creation**: [Hidden characters are shown, not silently removed](decisions/hidden-characters.md) — the user's decision on the 2026-11-29 review.
 * **Update**: [backlog](backlog.md) — 2.2.0 items ticked as they were merged; new items on HTML comments and diagram markers.
 
