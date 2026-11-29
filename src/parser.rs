@@ -62,7 +62,8 @@ impl FrontmatterView {
 #[derive(Clone, Copy)]
 pub struct RenderOptions<'t> {
     pub theme: &'t Theme,
-    /// Links become OSC 8 hyperlinks, so their `(url)` suffix is hidden.
+    /// Links become OSC 8 hyperlinks, so their `(url)` suffix is hidden
+    /// (unless the text claims another host, see `links::text_misleads`).
     pub hyperlinks: bool,
     /// Local links can be followed in the pager, so their `(path)` suffix
     /// is hidden too (the status bar shows the target of a selected link).
@@ -281,7 +282,10 @@ struct Renderer<'a> {
     // Footnotes: numbered by first reference (or definition).
     footnote_numbers: HashMap<String, usize>,
     footnotes: Vec<(usize, Vec<StyledLine>)>,
-    saved_flow: Option<(Flow, usize)>,
+    /// The flows interrupted by the footnote definitions being rendered, with
+    /// their numbers. A stack: definitions can nest (e.g. in a list item of
+    /// another footnote), and each one becomes its own entry.
+    saved_flow: Vec<(Flow, usize)>,
 }
 
 impl<'a> Renderer<'a> {
@@ -316,7 +320,7 @@ impl<'a> Renderer<'a> {
             image_depth: 0,
             footnote_numbers: HashMap::new(),
             footnotes: Vec::new(),
-            saved_flow: None,
+            saved_flow: Vec::new(),
         }
     }
 
@@ -501,7 +505,7 @@ impl<'a> Renderer<'a> {
         let next = self.footnote_numbers.len() + 1;
         *self
             .footnote_numbers
-            .entry(label.to_owned())
+            .entry(footnote_key(label))
             .or_insert(next)
     }
 
@@ -679,7 +683,7 @@ impl<'a> Renderer<'a> {
                 self.flush_line();
                 // Footnote definitions are rendered into their own flow and
                 // moved to the end, so their line numbers would be wrong.
-                if self.saved_flow.is_none() {
+                if self.saved_flow.is_empty() {
                     self.heading = Some(Heading {
                         line: self.flow.lines.len(),
                         text: String::new(),
@@ -794,13 +798,15 @@ impl<'a> Renderer<'a> {
             }
             Tag::TableCell => self.table_cell_spans.clear(),
             Tag::FootnoteDefinition(label) => {
-                if self.saved_flow.is_some() {
-                    return;
+                // A nested definition interrupts the enclosing footnote: its
+                // flow (with any half-built line) is saved as is and restored
+                // at the end, so the outer footnote continues where it was.
+                if self.saved_flow.is_empty() {
+                    self.flush_line();
                 }
-                self.flush_line();
                 let n = self.footnote_number(&label);
                 let saved = std::mem::take(&mut self.flow);
-                self.saved_flow = Some((saved, n));
+                self.saved_flow.push((saved, n));
                 let marker = format!("[{n}] ");
                 let width = width::width(&marker);
                 self.push_seg(
@@ -964,9 +970,12 @@ impl<'a> Renderer<'a> {
                         || text == link.url
                         || link.url.strip_prefix("mailto:") == Some(text);
                     // A clickable link (OSC 8) does not need its URL spelled
-                    // out, nor does a local link the pager can follow.
+                    // out, nor does a local link the pager can follow, unless
+                    // its text claims an address on another host.
                     let followable = self.navigable && !crate::links::has_scheme(&link.url);
-                    if !redundant && link.target.is_none() && !followable {
+                    let hidden =
+                        link.target.is_some() && !crate::links::text_misleads(text, &link.url);
+                    if !redundant && !hidden && !followable {
                         let url = format!(" ({})", link.url);
                         self.push_span(StyledSpan::new(url, self.theme.link_url));
                     }
@@ -1003,7 +1012,7 @@ impl<'a> Renderer<'a> {
                 }
             }
             TagEnd::FootnoteDefinition => {
-                if let Some((saved, n)) = self.saved_flow.take() {
+                if let Some((saved, n)) = self.saved_flow.pop() {
                     self.flush_line();
                     self.flush_pending_marker();
                     let mut lines = std::mem::replace(&mut self.flow, saved).lines;
@@ -1127,7 +1136,12 @@ impl<'a> Renderer<'a> {
             return;
         }
         for line in lines {
-            self.emit_wrapped(&line);
+            if line.spans.is_empty() {
+                // A blank line inside <pre>.
+                self.emit_line(Vec::new());
+            } else {
+                self.emit_wrapped(&line.spans);
+            }
         }
         self.push_blank_line();
     }
@@ -1561,6 +1575,28 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+/// The key under which a footnote label is numbered. pulldown-cmark matches
+/// labels case-insensitively (Unicode case folding) after collapsing runs of
+/// whitespace, but reports them as written; normalize the same way so a
+/// reference and its definition share one number.
+fn footnote_key(label: &str) -> String {
+    let mut key = String::with_capacity(label.len());
+    let mut in_space = false;
+    for c in label.chars() {
+        if c.is_ascii_whitespace() {
+            if !in_space {
+                key.push(' ');
+            }
+            in_space = true;
+        } else {
+            key.push(c);
+            in_space = false;
+        }
+    }
+    // Lower, upper, lower approximates full case folding (ß/ẞ -> ss, ς -> σ).
+    key.to_lowercase().to_uppercase().to_lowercase()
+}
+
 /// Tags that start a new line when they open or close.
 fn is_block_tag(name: &str) -> bool {
     matches!(
@@ -1599,12 +1635,81 @@ fn is_block_tag(name: &str) -> bool {
     )
 }
 
-/// Convert a block of HTML into text lines: tags are stripped, text is kept,
-/// `<br>` and block tags break lines, `<img>` becomes an image placeholder.
-fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
-    fn flush_text(text: &mut String, line: &mut Vec<StyledSpan>, style: SpanStyle) {
-        let decoded = sanitize_inline(&decode_entities(text));
-        text.clear();
+/// One output line of an HTML block. Lines from inside `<pre>` keep their
+/// spaces and are kept when blank.
+struct HtmlLine {
+    spans: Vec<StyledSpan>,
+    pre: bool,
+}
+
+/// Elements whose content is not document text (CSS, scripts, inert
+/// templates); it is skipped up to the matching closing tag.
+fn hidden_tag(name: &str) -> Option<&'static str> {
+    match name {
+        "style" => Some("style"),
+        "script" => Some("script"),
+        "template" => Some("template"),
+        _ => None,
+    }
+}
+
+/// Track a tag seen inside a hidden element: its closing tag ends it, and
+/// a nested `<template>` must be closed first.
+fn update_hidden(hidden: &mut Option<(&'static str, usize)>, tag: &HtmlTag) {
+    let Some((name, depth)) = hidden else {
+        return;
+    };
+    if tag.name != *name {
+        return;
+    }
+    if !tag.closing && *name == "template" {
+        *depth += 1;
+    } else if tag.closing {
+        match depth.checked_sub(1) {
+            Some(d) => *depth = d,
+            None => *hidden = None,
+        }
+    }
+}
+
+/// Collects the lines of an HTML block.
+struct HtmlLines {
+    style: SpanStyle,
+    lines: Vec<HtmlLine>,
+    line: Vec<StyledSpan>,
+    /// The current line holds `<pre>` content.
+    line_pre: bool,
+    /// Display width of the current line (for tab stops in `<pre>`).
+    col: usize,
+    text: String,
+}
+
+impl HtmlLines {
+    fn push(&mut self, span: StyledSpan) {
+        self.col += width::width(&span.text);
+        self.line.push(span);
+    }
+
+    /// End the current line; empty lines are dropped unless they are `<pre>`
+    /// lines (blank lines of preformatted text).
+    fn break_line(&mut self) {
+        self.col = 0;
+        let pre = std::mem::take(&mut self.line_pre);
+        if !self.line.is_empty() || pre {
+            self.lines.push(HtmlLine {
+                spans: std::mem::take(&mut self.line),
+                pre,
+            });
+        }
+    }
+
+    /// Flush collected text with whitespace collapsed (normal flow).
+    fn flush_text(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        let decoded = sanitize_inline(&decode_entities(&self.text));
+        self.text.clear();
         let mut collapsed = String::new();
         for word in decoded.split_whitespace() {
             if !collapsed.is_empty() {
@@ -1616,21 +1721,80 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
             return;
         }
         let needs_space = decoded.starts_with(char::is_whitespace)
-            && line.last().is_some_and(|s| !s.text.ends_with(' '));
+            && self.line.last().is_some_and(|s| !s.text.ends_with(' '));
         if needs_space {
             collapsed.insert(0, ' ');
         }
         if decoded.ends_with(char::is_whitespace) {
             collapsed.push(' ');
         }
-        line.push(StyledSpan::new(collapsed, style));
+        self.push(StyledSpan::new(collapsed, self.style));
     }
 
+    /// Flush collected `<pre>` text: line breaks and spaces are kept, tabs
+    /// are expanded from the column the text starts at. A newline right
+    /// after `<pre>` is dropped (`skip_newline`), as browsers do.
+    fn flush_pre(&mut self, skip_newline: &mut bool) {
+        if self.text.is_empty() {
+            return;
+        }
+        let decoded = decode_entities(&self.text);
+        self.text.clear();
+        let mut body = decoded.as_str();
+        if std::mem::take(skip_newline) {
+            body = body
+                .strip_prefix("\r\n")
+                .or_else(|| body.strip_prefix('\n'))
+                .unwrap_or(body);
+        }
+        for (i, part) in body.split('\n').enumerate() {
+            if i > 0 {
+                self.line_pre = true;
+                self.break_line();
+            }
+            if part.is_empty() {
+                continue;
+            }
+            let expanded = sanitize_inline(&width::expand_tabs(part, self.col).0);
+            if !expanded.is_empty() {
+                self.push(StyledSpan::new(expanded, self.style));
+                self.line_pre = true;
+            }
+        }
+    }
+
+    /// Flush collected text the way the current context needs it.
+    fn flush(&mut self, in_pre: bool, pre_start: &mut bool) {
+        if in_pre {
+            self.flush_pre(pre_start);
+        } else {
+            self.flush_text();
+        }
+    }
+}
+
+/// Convert a block of HTML into text lines: tags are stripped, text is kept,
+/// `<br>` and block tags break lines, `<img>` becomes an image placeholder,
+/// `<pre>` keeps its line breaks and spaces, and the content of `<style>`,
+/// `<script>` and `<template>` is dropped.
+fn html_to_lines(html: &str, theme: &Theme) -> Vec<HtmlLine> {
     let html_text = theme.html;
 
-    let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
-    let mut line: Vec<StyledSpan> = Vec::new();
-    let mut text = String::new();
+    let mut out = HtmlLines {
+        style: html_text,
+        lines: Vec::new(),
+        line: Vec::new(),
+        line_pre: false,
+        col: 0,
+        text: String::new(),
+    };
+    // Open `<pre>` elements, and whether the next pre text starts right
+    // after the `<pre>` tag.
+    let mut pre_depth = 0usize;
+    let mut pre_start = false;
+    // Inside a hidden element: its name and how many of the same are nested
+    // in it (only `<template>` nests; style and script are raw text).
+    let mut hidden: Option<(&'static str, usize)> = None;
     let mut rest = html;
     // Byte offset in `html` of the last '>' found, and whether none is left.
     // Remembered so that a run of '<' without a matching '>' does not rescan
@@ -1638,7 +1802,10 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
     let mut gt: Option<usize> = None;
     let mut no_gt_left = false;
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("<!--") {
+        // Comments do not exist in the raw text of style and script.
+        if hidden.is_none()
+            && let Some(after) = rest.strip_prefix("<!--")
+        {
             rest = after.find("-->").map_or("", |i| &after[i + 3..]);
             continue;
         }
@@ -1651,16 +1818,30 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
             && let Some(end) = gt.and_then(|g| g.checked_sub(pos))
             && let Some(tag) = rest.get(..=end).and_then(parse_html_tag)
         {
-            rest = &rest[end + 1..];
-            flush_text(&mut text, &mut line, html_text);
-            if tag.name == "br" || is_block_tag(&tag.name) {
-                if !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
+            rest = rest.get(end + 1..).unwrap_or("");
+            if hidden.is_some() {
+                update_hidden(&mut hidden, &tag);
+                continue;
+            }
+            out.flush(pre_depth > 0, &mut pre_start);
+            if !tag.closing
+                && let Some(name) = hidden_tag(&tag.name)
+            {
+                hidden = Some((name, 0));
+            } else if tag.name == "br" || is_block_tag(&tag.name) {
+                if tag.name == "pre" {
+                    if tag.closing {
+                        pre_depth = pre_depth.saturating_sub(1);
+                    } else {
+                        pre_depth += 1;
+                        pre_start = true;
+                    }
                 }
+                out.break_line();
                 if !tag.closing {
                     match tag.name.as_str() {
-                        "summary" => line.push(StyledSpan::new("▸ ", html_text)),
-                        "li" => line.push(StyledSpan::new("• ", html_text)),
+                        "summary" => out.push(StyledSpan::new("▸ ", html_text)),
+                        "li" => out.push(StyledSpan::new("• ", html_text)),
                         _ => {}
                     }
                 }
@@ -1671,7 +1852,7 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
                 } else {
                     format!("[img: {}]", alt.trim())
                 };
-                line.push(StyledSpan::new(label, theme.image));
+                out.push(StyledSpan::new(label, theme.image));
             }
             continue;
         }
@@ -1681,23 +1862,24 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
             .skip(1)
             .find(|&(_, c)| c == '<')
             .map_or(rest.len(), |(i, _)| i);
-        text.push_str(&rest[..next]);
-        rest = &rest[next..];
-    }
-    flush_text(&mut text, &mut line, html_text);
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    for l in &mut lines {
-        while l.last().is_some_and(|s| s.text.trim().is_empty()) {
-            l.pop();
+        if hidden.is_none() {
+            out.text.push_str(rest.get(..next).unwrap_or(rest));
         }
-        if let Some(last) = l.last_mut() {
+        rest = rest.get(next..).unwrap_or("");
+    }
+    out.flush(pre_depth > 0, &mut pre_start);
+    out.break_line();
+    let mut lines = out.lines;
+    for l in &mut lines {
+        while l.spans.last().is_some_and(|s| s.text.trim().is_empty()) {
+            l.spans.pop();
+        }
+        if let Some(last) = l.spans.last_mut() {
             let trimmed = last.text.trim_end().len();
             last.text.truncate(trimmed);
         }
     }
-    lines.retain(|l| !l.is_empty());
+    lines.retain(|l| l.pre || !l.spans.is_empty());
     lines
 }
 
@@ -2361,7 +2543,7 @@ mod tests {
         let lines = html_to_lines("a < b <br> c <x <kbd>k</kbd> 1<2", &Theme::dark());
         let text: Vec<String> = lines
             .iter()
-            .map(|l| l.iter().map(|s| s.text.as_str()).collect())
+            .map(|l| l.spans.iter().map(|s| s.text.as_str()).collect())
             .collect();
         assert_eq!(text, vec!["a < b".to_owned(), "c k 1<2".to_owned()]);
     }
@@ -2586,6 +2768,51 @@ mod tests {
     }
 
     #[test]
+    fn test_html_pre_keeps_lines_and_spaces() {
+        let md = "<pre>\n+-----+\n| box |\n+-----+\n  indented\n\n\tx &lt; <b>y</b>  z\n</pre>\n\nafter\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(
+            lines,
+            [
+                "+-----+",
+                "| box |",
+                "+-----+",
+                "  indented",
+                "",
+                "    x < y  z",
+                "",
+                "after"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_html_pre_ends_with_its_tag() {
+        let md = "<div><pre>a  b</pre>c   d</div>\n";
+        assert_eq!(render_plain(md, 60), ["a  b", "c d"]);
+    }
+
+    #[test]
+    fn test_html_style_script_template_skipped() {
+        let md = "<style>\n.x { color: red; }\n</style>\n\n<script type=\"x\">\nif (a<b) { s = \"</div>\"; }\n</script>\n\n<div>\nshown<template><p>tpl</p><template>inner</template>tpl2</template> too\n</div>\n\nafter\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(lines, ["shown too", "", "after"], "{lines:?}");
+    }
+
+    #[test]
+    fn test_html_pre_and_skip_bounded() {
+        assert_fast(&format!("<pre>\n{}</pre>\n", "\t<\n".repeat(500_000)), 10);
+        assert_fast(&format!("<script>\n{}\n", "</".repeat(1_000_000)), 10);
+        assert_fast(&format!("<script>\n{}\n", "</x ".repeat(500_000)), 10);
+        assert_fast(
+            &format!("<div><template>{}x\n", "<template>".repeat(200_000)),
+            10,
+        );
+        assert_fast(&format!("<pre>\n{}</pre>\n", "\tx<b>".repeat(200_000)), 10);
+        assert_bounded(&format!("<pre>\n{}</pre>\n", "<a\n".repeat(100_000)), 80);
+    }
+
+    #[test]
     fn test_html_comment_dropped() {
         let lines = render_plain("<!-- secret -->\n\nVisible", 80);
         assert!(!lines.join("\n").contains("secret"));
@@ -2609,6 +2836,56 @@ mod tests {
         assert!(lines.iter().any(|l| l == "[1] Named."), "{lines:?}");
         assert!(lines.iter().any(|l| l == "[2] One."), "{lines:?}");
         assert!(!lines.join("\n").contains("[^"));
+    }
+
+    #[test]
+    fn test_footnote_labels_match_case_insensitively() {
+        let md = "One[^Note] two[^other].\n\n[^note]: the note\n[^Other]: other\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(lines[0], "One[1] two[2].");
+        assert!(lines.iter().any(|l| l == "[1] the note"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "[2] other"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("[3]")), "{lines:?}");
+    }
+
+    #[test]
+    fn test_footnote_key_normalized() {
+        assert_eq!(footnote_key("Big  Note"), footnote_key("big\tnote"));
+        assert_eq!(footnote_key("ẞ"), footnote_key("SS"));
+        assert_ne!(footnote_key("a b"), footnote_key("ab"));
+    }
+
+    #[test]
+    fn test_nested_footnote_definition_stays_in_footnotes() {
+        let md = "- item[^a] one\n- two\n\n[^a]: - fn list\n    - [^b]: nested?\n    - after nested\n\n[^b]: b def\n\nEnd.\n";
+        let lines = render_plain(md, 40);
+        let end = lines.iter().position(|l| l == "End.");
+        let after = lines.iter().position(|l| l.contains("after nested"));
+        let fn_list = lines.iter().position(|l| l.contains("fn list"));
+        let nested = lines.iter().position(|l| l.contains("nested?"));
+        assert!(end.is_some() && after > end && fn_list > end, "{lines:?}");
+        assert!(nested > end, "{lines:?}");
+        // Only the two list items and the paragraph are in the body.
+        let body: Vec<&String> = lines.iter().take_while(|l| *l != "End.").collect();
+        assert_eq!(body, ["• item[1] one", "• two", ""], "{lines:?}");
+        // The rest of footnote [1] keeps its list indentation.
+        assert_eq!(
+            line_with(&lines, "after nested").trim_start(),
+            "• after nested"
+        );
+    }
+
+    #[test]
+    fn test_nested_footnote_definition_does_not_touch_body_containers() {
+        let md = "> quote[^a]\n\n[^a]: > x\n    > [^b]: inner\n    >\n    > y\n\nplain\n";
+        let lines = render_plain(md, 40);
+        let body: Vec<&String> = lines.iter().take_while(|l| !l.starts_with('─')).collect();
+        assert_eq!(body, ["▏ quote[1]", "", "plain", ""], "{lines:?}");
+        // `y` follows `x` in footnote [1], still inside its quote.
+        let x = lines.iter().position(|l| l == "[1] ▏ x");
+        let y = lines.iter().position(|l| l == "    ▏ y");
+        assert!(x.is_some() && y > x, "{lines:?}");
+        assert!(lines.iter().any(|l| l == "[2] inner"), "{lines:?}");
     }
 
     #[test]
@@ -2739,6 +3016,58 @@ mod tests {
         let off = render_theme(md, 80, &theme, false);
         assert!(plain_lines(&off)[0].contains("the docs (https://example.com/docs)"));
         assert!(off[0].spans.iter().all(|s| s.link.is_none()));
+    }
+
+    #[test]
+    fn test_hyperlinks_show_url_when_text_claims_another_host() {
+        let theme = Theme::dark();
+        for (md, shown) in [
+            (
+                "[https://bank.example](https://evil.example/login)",
+                Some("https://bank.example (https://evil.example/login)"),
+            ),
+            (
+                "[bank.example](https://evil.example/)",
+                Some("bank.example (https://evil.example/)"),
+            ),
+            (
+                "[support@bank.example](mailto:attacker@evil.example)",
+                Some("support@bank.example (mailto:attacker@evil.example)"),
+            ),
+            (
+                "[https://bank.example][r]\n\n[r]: https://evil.example/ref",
+                Some("https://bank.example (https://evil.example/ref)"),
+            ),
+            ("[your bank](https://evil.example/)", None),
+            ("[https://same.example](https://same.example)", None),
+            ("[same.example](https://www.same.example/other/path)", None),
+            ("[docs](file:///etc/passwd)", None),
+        ] {
+            let text = plain_lines(&render_theme(md, 100, &theme, true))[0].clone();
+            match shown {
+                Some(expected) => assert_eq!(text, expected, "{md}"),
+                None => assert!(!text.contains(" ("), "{md}: {text}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_deceptive_targets_are_not_hyperlinks() {
+        let theme = Theme::dark();
+        for (md, shown) in [
+            (
+                "[Login](https://bank.example:x@evil.example/)",
+                "Login (https://bank.example:x@evil.example/)",
+            ),
+            (
+                "[https://bank.example](https://b\u{430}nk.example/)",
+                "https://bank.example (https://b\u{430}nk.example/)",
+            ),
+        ] {
+            let doc = render_theme(md, 100, &theme, true);
+            assert_eq!(plain_lines(&doc)[0], shown);
+            assert!(doc[0].spans.iter().all(|s| s.link.is_none()), "{md}");
+        }
     }
 
     #[test]
