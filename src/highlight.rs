@@ -153,12 +153,7 @@ fn token_style(style: Style, syntax: Syntax) -> SpanStyle {
     let token = Rgb::new(style.foreground.r, style.foreground.g, style.foreground.b);
     let italic = style.font_style.contains(FontStyle::ITALIC);
     let fg = match syntax.mode {
-        SyntaxMode::Rgb => Some(
-            syntax
-                .toward
-                .map_or(token, |t| theme::mix(token, t, syntax.mute))
-                .color(),
-        ),
+        SyntaxMode::Rgb => Some(syntax.token_color(token).color()),
         SyntaxMode::Ansi => ansi_for(token),
         SyntaxMode::Mono => {
             return SpanStyle {

@@ -365,6 +365,35 @@ pub struct Syntax {
     pub mute: f64,
     /// The text colour token colours are muted toward.
     pub toward: Option<Rgb>,
+    /// The code panel colour. When set (with `toward`), a token is pulled
+    /// further toward `toward` until it reaches [`CODE_TOKEN_CONTRAST`]
+    /// against it.
+    pub panel: Option<Rgb>,
+}
+
+/// Minimum contrast of a syntax token against the code panel. Higher floors
+/// collapse all tokens into the text colour on mid-grey backgrounds.
+pub const CODE_TOKEN_CONTRAST: f64 = 3.0;
+
+impl Syntax {
+    /// The colour of a syntect token colour in [`SyntaxMode::Rgb`]: muted
+    /// toward the text colour, then raised to the contrast floor.
+    pub fn token_color(&self, token: Rgb) -> Rgb {
+        let Some(toward) = self.toward else {
+            return token;
+        };
+        let mut t = self.mute;
+        loop {
+            let c = mix(token, toward, t);
+            let enough = self
+                .panel
+                .is_none_or(|panel| contrast(c, panel) >= CODE_TOKEN_CONTRAST);
+            if enough || t >= 1.0 {
+                return c;
+            }
+            t = (t + 0.01).min(1.0);
+        }
+    }
 }
 
 /// Styles of the parts of a rendered diagram (Mermaid, arrow-flow).
@@ -607,6 +636,7 @@ impl Theme {
                 mode: SyntaxMode::Rgb,
                 mute: 0.35,
                 toward: Some(text_fg),
+                panel: Some(code_bg),
             },
         }
     }
@@ -705,6 +735,7 @@ impl Theme {
                 mode: SyntaxMode::Ansi,
                 mute: 0.0,
                 toward: None,
+                panel: None,
             },
         }
     }
@@ -786,6 +817,7 @@ impl Theme {
                 mode: SyntaxMode::Mono,
                 mute: 0.0,
                 toward: None,
+                panel: None,
             },
         }
     }
@@ -877,6 +909,7 @@ impl Theme {
                 mode: SyntaxMode::Rgb,
                 mute: 0.0,
                 toward: None,
+                panel: None,
             },
         }
     }
@@ -1142,6 +1175,66 @@ mod tests {
             let theme = Theme::derived(ThemeName::Auto, bg, fg);
             let (plain, _) = code_contrast(&theme);
             assert!(plain >= min, "{bg}/{fg}: plain code {plain:.2}");
+        }
+    }
+
+    /// Every syntax token reaches 3:1 against the code panel when the text
+    /// colour allows it, on any background.
+    #[test]
+    fn test_derived_code_tokens_have_contrast_floor() {
+        for (bg, fg) in [
+            (MID_GREY, BLACK),
+            (MID_GREY, WHITE),
+            (Rgb::new(0xff, 0x8c, 0xd9), Rgb::new(0x0b, 0x0b, 0x0b)),
+            (Rgb::new(0xaa, 0xaa, 0xaa), BLACK),
+            (Rgb::new(0x92, 0x92, 0x92), BLACK),
+            (Rgb::new(0xfd, 0xf6, 0xe3), Rgb::new(0x65, 0x7b, 0x83)), // solarized light
+            (BLACK, WHITE),
+            (WHITE, BLACK),
+        ] {
+            let theme = Theme::derived(ThemeName::Auto, bg, fg);
+            let (_, min) = code_contrast(&theme);
+            assert!(min >= 3.0, "{bg}/{fg}: weakest token {min:.2}");
+        }
+    }
+
+    /// The floor does not touch tokens that already pass: `dark` and
+    /// `light` highlight valid code exactly as without it. (syntect's
+    /// "invalid" scope, e.g. Rust code tagged `json`, is below 3:1 and is
+    /// lifted.)
+    #[test]
+    fn test_code_floor_keeps_builtin_output() {
+        use crate::highlight::{Budget, highlight_code};
+        let samples = [
+            (
+                "rust",
+                "// sum\nfn add(a: u32) -> u32 {\n    let s = \"x\";\n    a * 2\n}\n",
+            ),
+            (
+                "python",
+                "# sum\ndef add(a, b=2):\n    return f\"{a}\" + str(b)\n",
+            ),
+            ("sh", "# run\nfor f in *.md; do echo \"$f\" | wc -l; done\n"),
+            ("json", "{\"a\": [1, true, null, \"x\"]}\n"),
+        ];
+        for theme in [Theme::dark(), Theme::light()] {
+            let mut unfloored = theme.clone();
+            unfloored.syntax.panel = None;
+            let spans = |t: &Theme, lang: &str, code: &str| -> Vec<(String, SpanStyle)> {
+                highlight_code(code, lang, t, &mut Budget::default())
+                    .into_iter()
+                    .flat_map(|l| l.spans)
+                    .map(|s| (s.text, s.style))
+                    .collect()
+            };
+            for (lang, code) in samples {
+                assert_eq!(
+                    spans(&theme, lang, code),
+                    spans(&unfloored, lang, code),
+                    "{} {lang}",
+                    theme.name
+                );
+            }
         }
     }
 
