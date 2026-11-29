@@ -53,11 +53,6 @@ const MAX_STATUS_QUERY_CELLS: usize = 24;
 /// Documents kept on the back stack.
 const MAX_HISTORY: usize = 100;
 
-/// Set by the panic hook after it restored the terminal. A panic that is
-/// later caught (e.g. by `catch_unwind` around a diagram renderer) leaves the
-/// pager running on a restored terminal, so the loop re-enters raw mode.
-static PANIC_RESTORED: AtomicBool = AtomicBool::new(false);
-
 // ---------------------------------------------------------------------------
 // Text helpers (pure)
 // ---------------------------------------------------------------------------
@@ -548,9 +543,15 @@ impl Drop for TerminalGuard {
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
 
-/// Installs a panic hook that restores the terminal; the previous hook is
-/// reinstalled on drop. (Kept in addition to [`TerminalGuard`] because with
-/// `panic = "abort"` destructors would not run.)
+/// Installs a panic hook that restores the terminal before the previous hook
+/// prints the panic message, so the message lands on the normal screen and
+/// not in the alternate screen in raw mode ([`TerminalGuard`] only runs
+/// later, while unwinding). The previous hook is reinstalled on drop.
+///
+/// A panic that reaches this hook ends the pager: nothing in the pager
+/// catches it. The only caught panics are the diagram renderer's
+/// (`mermaid::catch_silently`), which swaps in a silent hook first, so this
+/// hook never runs for them and the terminal stays set up.
 struct PanicHookGuard {
     original: Arc<PanicHook>,
 }
@@ -561,7 +562,6 @@ impl PanicHookGuard {
         let chained = Arc::clone(&original);
         std::panic::set_hook(Box::new(move |info| {
             restore_terminal();
-            PANIC_RESTORED.store(true, Ordering::SeqCst);
             chained(info);
         }));
         Self { original }
@@ -892,10 +892,6 @@ impl Pager {
                 }
             }
 
-            if PANIC_RESTORED.swap(false, Ordering::SeqCst) {
-                guard.activate()?;
-                force = true;
-            }
             if dirty || force {
                 self.present(out, force)?;
             }
