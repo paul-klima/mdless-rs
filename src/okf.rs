@@ -7,6 +7,7 @@
 //! unparseable block yields `Meta { parsed: false, .. }` and the raw text is
 //! shown instead. Also finds the root of the bundle a file belongs to.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
@@ -271,11 +272,27 @@ fn is_empty(value: &Node<'_>) -> bool {
 /// The frontmatter text the nodes were loaded from.
 struct Source<'s> {
     text: &'s str,
+    /// Character-to-byte index, built on first use.
+    index: OnceCell<CharIndex>,
 }
+
+/// How [`Source::byte`] finds the byte offset of a character index.
+enum CharIndex {
+    /// ASCII text: characters are bytes.
+    Ascii,
+    /// The byte offset of every [`CHECKPOINT`]th character (and of the end).
+    Checkpoints(Vec<usize>),
+}
+
+/// Characters between two entries of [`CharIndex::Checkpoints`].
+const CHECKPOINT: usize = 64;
 
 impl<'s> Source<'s> {
     const fn new(text: &'s str) -> Self {
-        Self { text }
+        Self {
+            text,
+            index: OnceCell::new(),
+        }
     }
 
     /// A scalar as text; `None` for collections and null. Numbers and
@@ -301,15 +318,42 @@ impl<'s> Source<'s> {
 
     /// The source text of a node (spans count characters, not bytes).
     fn written(&self, node: &Node<'_>) -> Option<&'s str> {
-        let byte = |chars: usize| {
-            self.text
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain(std::iter::once(self.text.len()))
-                .nth(chars)
-        };
-        let (start, end) = (byte(node.span.start.index())?, byte(node.span.end.index())?);
+        let start = self.byte(node.span.start.index())?;
+        let end = self.byte(node.span.end.index())?;
         self.text.get(start..end).map(str::trim)
+    }
+
+    /// The byte offset of character `chars` (the text length just past the
+    /// last one). Walks at most [`CHECKPOINT`] characters, so reading every
+    /// scalar of a large block stays linear.
+    #[allow(clippy::integer_division)]
+    fn byte(&self, chars: usize) -> Option<usize> {
+        let index = self.index.get_or_init(|| {
+            if self.text.is_ascii() {
+                CharIndex::Ascii
+            } else {
+                CharIndex::Checkpoints(
+                    self.text
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(self.text.len()))
+                        .step_by(CHECKPOINT)
+                        .collect(),
+                )
+            }
+        });
+        match index {
+            CharIndex::Ascii => (chars <= self.text.len()).then_some(chars),
+            CharIndex::Checkpoints(offsets) => {
+                let from = *offsets.get(chars / CHECKPOINT)?;
+                let rest = self.text.get(from..)?;
+                rest.char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(rest.len()))
+                    .nth(chars % CHECKPOINT)
+                    .map(|i| from + i)
+            }
+        }
     }
 }
 
@@ -593,9 +637,31 @@ mod tests {
         // Non-ASCII before the value (spans count characters, not bytes).
         let m = parse("x-note: ünïcödé\ntitle: 007");
         assert_eq!(m.title.as_deref(), Some("007"));
+        for pad in 0..150 {
+            let m = parse(&format!("x-note: {}\ntitle: 007", "ü".repeat(pad)));
+            assert_eq!(m.title.as_deref(), Some("007"), "{pad}");
+            let m = parse(&format!("x-note: {}\ntitle: 1.50", "ü".repeat(pad)));
+            assert_eq!(m.title.as_deref(), Some("1.50"), "{pad}");
+        }
         // An alias shows its value (aliases have no source text of their own).
         let m = parse("x: &v 0.50\ntitle: *v");
         assert_eq!(m.title.as_deref(), Some("0.5"));
+    }
+
+    #[test]
+    fn test_many_scalars_are_linear() {
+        // Every numeric scalar maps its span to bytes; that must not rescan
+        // the block from the start (quadratic on large frontmatter).
+        let mut raw = String::from("okf_version: \"0.3\"\nx-note: ünï\nverified:\n");
+        for _ in 0..40_000 {
+            raw.push_str("  - by: 1\n    at: 1\n");
+        }
+        raw.push_str("title: 007\n");
+        let start = std::time::Instant::now();
+        let m = parse(&raw);
+        assert_eq!(m.title.as_deref(), Some("007"));
+        assert_eq!(m.trust, Some(Trust::Unverified));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
