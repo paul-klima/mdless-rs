@@ -411,8 +411,9 @@ pub struct Prepared {
     /// figurehead draws nothing for (sequence control blocks), so the
     /// diagram would silently lose it.
     pub unreadable: bool,
-    /// The rewritten source would exceed [`MAX_SOURCE_LINES`] (`&` groups
-    /// expand to one line per edge); preprocessing stopped early.
+    /// The rewritten source would exceed [`MAX_SOURCE_LINES`] or
+    /// [`MAX_SOURCE_BYTES`] (`&` groups expand to one line per edge, each
+    /// repeating the node texts and the label); preprocessing stopped early.
     pub over_budget: bool,
 }
 
@@ -1172,6 +1173,8 @@ fn preprocess_class_diagram(source: &str) -> String {
 fn preprocess_flowchart(source: &str) -> Prepared {
     let mut prepared = Prepared::default();
     let mut out: Vec<String> = Vec::new();
+    // bytes of `out` once joined (each line plus a newline)
+    let mut out_bytes: usize = 0;
     // (id, displayed text) in first-mention order; a label wins over the id
     let mut nodes: Vec<(String, String)> = Vec::new();
     let mut subgraph_depth: usize = 0;
@@ -1213,8 +1216,13 @@ fn preprocess_flowchart(source: &str) -> Prepared {
                 continue;
             }
             let parsed = parse_flow_statement(statement);
-            let count = parsed.as_ref().map_or(1, flow_statement_line_count);
-            if out.len().saturating_add(count) > MAX_SOURCE_LINES {
+            let (count, bytes) = parsed.as_ref().map_or_else(
+                || (1, statement.len().saturating_add(FLOW_LINE_OVERHEAD)),
+                flow_statement_size,
+            );
+            if out.len().saturating_add(count) > MAX_SOURCE_LINES
+                || out_bytes.saturating_add(bytes) > MAX_SOURCE_BYTES
+            {
                 prepared.over_budget = true;
                 prepared.source = out.join("\n");
                 return prepared;
@@ -1239,7 +1247,9 @@ fn preprocess_flowchart(source: &str) -> Prepared {
                 vec![statement.to_owned()]
             };
             for line in lines {
-                out.push(format!("    {}", line.replace('"', "")));
+                let line = format!("    {}", line.replace('"', ""));
+                out_bytes = out_bytes.saturating_add(line.len() + 1);
+                out.push(line);
             }
         }
     }
@@ -1365,18 +1375,48 @@ fn convert_edge_labels(statement: &str) -> Vec<String> {
         .map_or_else(|| vec![statement.to_owned()], |p| flow_statement_lines(&p))
 }
 
-/// How many lines [`flow_statement_lines`] emits for `parsed` (computed
-/// without building them, saturating).
-fn flow_statement_line_count(parsed: &FlowStatement<'_>) -> usize {
+/// Extra bytes per emitted line besides the node texts, connector and
+/// label: the indent, two spaces, `|…|` and the newline.
+const FLOW_LINE_OVERHEAD: usize = 4 + 2 + 2 + 1;
+
+/// How many lines [`flow_statement_lines`] emits for `parsed`, and an upper
+/// bound of their bytes once indented (computed without building them,
+/// saturating).
+fn flow_statement_size(parsed: &FlowStatement<'_>) -> (usize, usize) {
+    let text_bytes = |g: &[FlowNode<'_>]| {
+        g.iter()
+            .map(|n| n.text.len())
+            .fold(0, usize::saturating_add)
+    };
     if parsed.edges.is_empty() {
-        return parsed.groups.iter().map(Vec::len).sum();
+        let lines = parsed.groups.iter().map(Vec::len).sum::<usize>();
+        let bytes = parsed.groups.iter().map(|g| text_bytes(g)).fold(
+            lines.saturating_mul(FLOW_LINE_OVERHEAD),
+            usize::saturating_add,
+        );
+        return (lines, bytes);
     }
-    (0..parsed.edges.len())
-        .map(|i| {
-            let len = |g: Option<&Vec<FlowNode<'_>>>| g.map_or(0, Vec::len);
-            len(parsed.groups.get(i)).saturating_mul(len(parsed.groups.get(i + 1)))
-        })
-        .fold(0, usize::saturating_add)
+    let mut lines: usize = 0;
+    let mut bytes: usize = 0;
+    for (i, edge) in parsed.edges.iter().enumerate() {
+        let (Some(from), Some(to)) = (parsed.groups.get(i), parsed.groups.get(i + 1)) else {
+            continue;
+        };
+        let edges = from.len().saturating_mul(to.len());
+        let per_edge = edge
+            .label
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(edge.connector.len() + FLOW_LINE_OVERHEAD);
+        // every `from` text appears `to.len()` times and vice versa
+        let edge_bytes = text_bytes(from)
+            .saturating_mul(to.len())
+            .saturating_add(text_bytes(to).saturating_mul(from.len()))
+            .saturating_add(edges.saturating_mul(per_edge));
+        lines = lines.saturating_add(edges);
+        bytes = bytes.saturating_add(edge_bytes);
+    }
+    (lines, bytes)
 }
 
 /// Emit a parsed statement as one `from connector|label| to` line per edge
@@ -3318,6 +3358,38 @@ mod perf_tests {
         let prepared = preprocess_mermaid(&ampersand_product(3));
         assert!(!prepared.over_budget);
         assert_eq!(prepared.source.lines().count(), 1 + 9);
+    }
+
+    /// One huge label repeated on every edge of an `&` group stays under
+    /// the line budget but not the byte budget: the expansion must not be
+    /// built (review 2.1.1 mermaid-1).
+    #[test]
+    fn ampersand_expansion_counts_bytes() {
+        let targets = (0..999).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        let src = format!(
+            "graph TD\n    A[\"{}\"] & B --> {}",
+            "x".repeat(55_000),
+            targets.join("&")
+        );
+        assert!(src.len() < MAX_SOURCE_BYTES);
+        let prepared = preprocess_mermaid(&src);
+        assert!(prepared.over_budget, "~110 MB expansion: over the budget");
+        assert!(prepared.source.len() <= MAX_SOURCE_BYTES);
+        let label = "y".repeat(60_000);
+        let group = |p: char| {
+            (0..44)
+                .map(|i| format!("{p}{i}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let src = format!(
+            "graph TD\n    {} -- \"{label}\" --> {}",
+            group('a'),
+            group('b')
+        );
+        let prepared = preprocess_mermaid(&src);
+        assert!(prepared.over_budget, "edge label repeated 1936 times");
+        assert!(prepared.source.len() <= MAX_SOURCE_BYTES);
     }
 
     #[test]
