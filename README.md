@@ -150,11 +150,13 @@ Known limitations:
 
 A **fenced** code block without a language tag that looks like a step list is
 drawn as a vertical chain of boxes (indented code blocks always stay code). It
-needs a title line followed by at least three lines that start with an arrow
-(`→`, `->`, `=>`, `==>` or `-->`). Any other line must be a continuation,
-indented deeper than the arrow line above it. No line may contain `{`, `}` or
-`;`, and a title that looks like code or a prompt (`::`, `$`, `#`, `irb>`,
-`>>`, …) is left alone, so irb transcripts and type signatures stay code:
+needs a title (lines before the first arrow are joined into it) followed by at
+least three lines that start with an arrow (`→`, `->`, `=>`, `==>` or `-->`).
+After the first arrow, any other line must be a continuation, indented deeper
+than the arrow line above it. Step lines must not contain `{`, `}` or `;`. A
+title that looks like code or a prompt (a spaced ` :: ` as in `name :: Type`,
+or a first word such as `$`, `#`, `irb>`, `>>`) is left alone, so irb
+transcripts and type signatures stay code; `Auth::login flow` is fine:
 
 ````markdown
 ```
