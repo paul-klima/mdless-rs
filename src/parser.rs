@@ -2168,7 +2168,10 @@ fn html_to_lines(
         if let Some((name, _)) = hidden
             && name != "template"
         {
-            rest = split_raw_text(rest, name).1;
+            let (skipped, after) = split_raw_text(rest, name);
+            // Not shown, but part of the document.
+            out.hidden_count += sanitize::count(skipped);
+            rest = after;
             hidden = None;
             continue;
         }
@@ -2241,7 +2244,13 @@ fn html_to_lines(
     out.break_line();
     *hidden_count += out.hidden_count;
     let mut lines = out.lines;
-    for l in &mut lines {
+    trim_html_lines(&mut lines);
+    lines
+}
+
+/// Drop trailing blanks from each HTML line, and empty lines outside `<pre>`.
+fn trim_html_lines(lines: &mut Vec<HtmlLine>) {
+    for l in lines.iter_mut() {
         while l.spans.last().is_some_and(|s| s.text.trim().is_empty()) {
             l.spans.pop();
         }
@@ -2251,7 +2260,6 @@ fn html_to_lines(
         }
     }
     lines.retain(|l| l.pre || !l.spans.is_empty());
-    lines
 }
 
 const fn heading_number(level: HeadingLevel) -> usize {
