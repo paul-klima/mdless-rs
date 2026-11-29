@@ -7,13 +7,9 @@
 //! unparseable block yields `Meta { parsed: false, .. }` and the raw text is
 //! shown instead. Also finds the root of the bundle a file belongs to.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use saphyr::{LoadableYamlNode, Scalar, Yaml};
-
-/// How much of an `index.md` is read to find its `okf_version`.
-const INDEX_PROBE_BYTES: u64 = 64 * 1024;
+use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 
 /// A concept's `status` (absent means stable).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,11 +88,12 @@ impl Meta {
         let Some(root) = load_mapping(raw) else {
             return meta;
         };
-        let Yaml::Mapping(map) = &root else {
+        let YamlData::Mapping(map) = &root.data else {
             return meta;
         };
-        let get = |key: &str| root.as_mapping_get(key).filter(|v| !is_empty(v));
-        let text = |key: &str| get(key).and_then(scalar_text);
+        let src = Source::new(raw);
+        let get = |key: &str| root.data.as_mapping_get(key).filter(|v| !is_empty(v));
+        let text = |key: &str| get(key).and_then(|v| src.scalar_text(v));
 
         meta.parsed = true;
         meta.key_count = map.len();
@@ -112,31 +109,94 @@ impl Meta {
             Some(other) => Status::Other(other.to_owned()),
         };
         meta.superseded_by = text("superseded_by");
-        meta.stale = get("stale_after").map(|v| match scalar_text(v).and_then(|s| timestamp(&s)) {
-            Some(t) if now >= t => Staleness::Stale,
-            Some(_) => Staleness::Fresh,
-            None => Staleness::Malformed,
-        });
+        meta.stale =
+            get("stale_after").map(|v| match src.scalar_text(v).and_then(|s| timestamp(&s)) {
+                Some(t) if now >= t => Staleness::Stale,
+                Some(_) => Staleness::Fresh,
+                None => Staleness::Malformed,
+            });
 
         // v0.2+: `generated.at`; v0.1: `timestamp`.
         let generated = get("generated");
         let generated_at = generated
-            .and_then(|g| g.as_mapping_get("at"))
+            .and_then(|g| untag(g).data.as_mapping_get("at"))
             .or_else(|| get("timestamp"))
-            .and_then(scalar_text);
+            .and_then(|v| src.scalar_text(v));
         let verified = get("verified");
         if generated.is_some() || verified.is_some() {
-            meta.trust = Some(trust(generated_at.as_deref(), verified));
+            meta.trust = Some(trust(&src, generated_at.as_deref(), verified));
         }
         meta
     }
+}
+
+/// How deep [`field_values`] looks into nested mappings and lists.
+const MAX_FIELD_DEPTH: usize = 32;
+
+/// A scalar value of one of `keys`, found anywhere in a frontmatter block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldValue {
+    /// The line (0-based, in the block) where the key is written.
+    pub line: usize,
+    pub key: String,
+    /// The parsed value (quotes, escapes, comments and block scalars resolved).
+    pub value: String,
+}
+
+/// The scalar values of `keys` at any depth of a frontmatter block, in
+/// document order; empty if the block does not parse as a mapping.
+pub fn field_values(raw: &str, keys: &[&str]) -> Vec<FieldValue> {
+    fn walk(
+        src: &Source<'_>,
+        node: &Node<'_>,
+        keys: &[&str],
+        depth: usize,
+        out: &mut Vec<FieldValue>,
+    ) {
+        // Bounded recursion: `- - - - …` nests a level per two characters.
+        let Some(depth) = depth.checked_sub(1) else {
+            return;
+        };
+        match &untag(node).data {
+            YamlData::Mapping(map) => {
+                for (key, value) in map {
+                    let name = match &untag(key).data {
+                        YamlData::Value(Scalar::String(s)) => Some(s.as_ref()),
+                        _ => None,
+                    };
+                    if let Some(name) = name.filter(|n| keys.contains(n))
+                        && !is_empty(value)
+                        && let Some(text) = src.scalar_text(value)
+                    {
+                        out.push(FieldValue {
+                            line: key.span.start.line().saturating_sub(1),
+                            key: name.to_owned(),
+                            value: text,
+                        });
+                    }
+                    walk(src, value, keys, depth, out);
+                }
+            }
+            YamlData::Sequence(seq) => {
+                for item in seq {
+                    walk(src, item, keys, depth, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(root) = load_mapping(raw) {
+        walk(&Source::new(raw), &root, keys, MAX_FIELD_DEPTH, &mut out);
+    }
+    out
 }
 
 /// The trust tier: only events at or after the last meaningful change count.
 /// Without a `generated.at` there is no change to be older than, so every
 /// event counts; an unreadable `generated.at` makes no event provably
 /// current.
-fn trust(generated_at: Option<&str>, verified: Option<&Yaml<'_>>) -> Trust {
+fn trust(src: &Source<'_>, generated_at: Option<&str>, verified: Option<&Node<'_>>) -> Trust {
     let since = match generated_at {
         None => None,
         Some(s) => match timestamp(s) {
@@ -146,11 +206,14 @@ fn trust(generated_at: Option<&str>, verified: Option<&Yaml<'_>>) -> Trust {
     };
     let mut tier = Trust::Unverified;
     for event in items(verified) {
-        let by = event.as_mapping_get("by").and_then(scalar_text);
-        let at = event
-            .as_mapping_get("at")
-            .and_then(scalar_text)
-            .and_then(|s| timestamp(&s));
+        let field = |key: &str| {
+            event
+                .data
+                .as_mapping_get(key)
+                .and_then(|v| src.scalar_text(v))
+        };
+        let by = field("by");
+        let at = field("at").and_then(|s| timestamp(&s));
         let (Some(by), Some(at)) = (by, at) else {
             continue;
         };
@@ -165,51 +228,99 @@ fn trust(generated_at: Option<&str>, verified: Option<&Yaml<'_>>) -> Trust {
     tier
 }
 
+/// A YAML node with its position in the frontmatter source.
+type Node<'y> = MarkedYaml<'y>;
+
 /// The items of a list field; a single value is a one-item list.
-fn items<'a, 'y>(value: Option<&'a Yaml<'y>>) -> Vec<&'a Yaml<'y>> {
+fn items<'a, 'y>(value: Option<&'a Node<'y>>) -> Vec<&'a Node<'y>> {
     match value.map(untag) {
         None => Vec::new(),
-        Some(Yaml::Sequence(seq)) => seq.iter().map(untag).collect(),
+        Some(Node {
+            data: YamlData::Sequence(seq),
+            ..
+        }) => seq.iter().map(untag).collect(),
         Some(other) => vec![other],
     }
 }
 
 /// Parse the first YAML document; `None` unless it is a mapping.
-fn load_mapping(raw: &str) -> Option<Yaml<'_>> {
-    let docs = Yaml::load_from_str(raw).ok()?;
+fn load_mapping(raw: &str) -> Option<Node<'_>> {
+    let docs = Node::load_from_str(raw).ok()?;
     let doc = docs.into_iter().next()?;
-    matches!(doc, Yaml::Mapping(_)).then_some(doc)
+    matches!(doc.data, YamlData::Mapping(_)).then_some(doc)
 }
 
-fn untag<'a, 'y>(value: &'a Yaml<'y>) -> &'a Yaml<'y> {
-    match value {
-        Yaml::Tagged(_, inner) => untag(inner),
-        other => other,
+fn untag<'a, 'y>(value: &'a Node<'y>) -> &'a Node<'y> {
+    match &value.data {
+        YamlData::Tagged(_, inner) => untag(inner),
+        _ => value,
     }
 }
 
 /// Null and empty values count as absent.
-fn is_empty(value: &Yaml<'_>) -> bool {
-    match untag(value) {
-        Yaml::Value(Scalar::Null) => true,
-        Yaml::Value(Scalar::String(s)) => s.trim().is_empty(),
-        Yaml::Sequence(seq) => seq.is_empty(),
-        Yaml::Mapping(map) => map.is_empty(),
+fn is_empty(value: &Node<'_>) -> bool {
+    match &untag(value).data {
+        YamlData::Value(Scalar::Null) => true,
+        YamlData::Value(Scalar::String(s)) => s.trim().is_empty(),
+        YamlData::Sequence(seq) => seq.is_empty(),
+        YamlData::Mapping(map) => map.is_empty(),
         _ => false,
     }
 }
 
-/// A scalar as text (`0.3` → "0.3"); `None` for collections and null.
-fn scalar_text(value: &Yaml<'_>) -> Option<String> {
-    let text = match untag(value) {
-        Yaml::Value(Scalar::String(s)) | Yaml::Representation(s, ..) => s.to_string(),
-        Yaml::Value(Scalar::Integer(i)) => i.to_string(),
-        Yaml::Value(Scalar::FloatingPoint(f)) => f.to_string(),
-        Yaml::Value(Scalar::Boolean(b)) => b.to_string(),
-        _ => return None,
-    };
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+/// The frontmatter text the nodes were loaded from.
+struct Source<'s> {
+    text: &'s str,
+}
+
+impl<'s> Source<'s> {
+    const fn new(text: &'s str) -> Self {
+        Self { text }
+    }
+
+    /// A scalar as text; `None` for collections and null. Numbers and
+    /// booleans are shown as written (`007`, `1.0`, `True`), not as
+    /// re-formatted values.
+    fn scalar_text(&self, value: &Node<'_>) -> Option<String> {
+        let value = untag(value);
+        let text = match &value.data {
+            YamlData::Value(Scalar::String(s)) | YamlData::Representation(s, ..) => s.to_string(),
+            YamlData::Value(
+                scalar @ (Scalar::Integer(_) | Scalar::FloatingPoint(_) | Scalar::Boolean(_)),
+            ) => self
+                .written(value)
+                // The source text, if it still reads as this value (an alias
+                // has the span of `*name`, not of the value).
+                .filter(|w| Scalar::parse_from_cow((*w).into()) == *scalar)
+                .map_or_else(|| scalar_to_string(scalar), str::to_owned),
+            _ => return None,
+        };
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// The source text of a node (spans count characters, not bytes).
+    fn written(&self, node: &Node<'_>) -> Option<&'s str> {
+        let byte = |chars: usize| {
+            self.text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(self.text.len()))
+                .nth(chars)
+        };
+        let (start, end) = (byte(node.span.start.index())?, byte(node.span.end.index())?);
+        self.text.get(start..end).map(str::trim)
+    }
+}
+
+fn scalar_to_string(scalar: &Scalar<'_>) -> String {
+    match scalar {
+        Scalar::Integer(i) => i.to_string(),
+        Scalar::FloatingPoint(f) => f.to_string(),
+        Scalar::Boolean(b) => b.to_string(),
+        Scalar::String(s) => s.to_string(),
+        Scalar::Null => String::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -315,25 +426,12 @@ fn date_days(s: &str) -> Option<i64> {
 // Bundles
 // ---------------------------------------------------------------------------
 
-/// The frontmatter block of a markdown text (between a leading `---` line
-/// and the next `---` or `...` line), without the fences.
-pub fn frontmatter(text: &str) -> Option<&str> {
-    let body = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))?;
-    let mut pos = 0;
-    for line in body.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\n', '\r']).trim_end();
-        if trimmed == "---" || trimmed == "..." {
-            return body.get(..pos);
-        }
-        pos += line.len();
-    }
-    None
-}
-
 /// The root of the OKF bundle containing `file`: the nearest ancestor
-/// directory whose `index.md` frontmatter declares `okf_version`.
+/// directory whose `index.md` declares `okf_version`.
+///
+/// Fails closed: an `index.md` that might declare it (too large or
+/// unreadable) also marks a root, so link following never leaves a bundle
+/// because detection could not tell.
 pub fn find_bundle_root(file: &Path) -> Option<PathBuf> {
     let file = file.canonicalize().ok()?;
     file.ancestors()
@@ -343,19 +441,50 @@ pub fn find_bundle_root(file: &Path) -> Option<PathBuf> {
 }
 
 fn declares_okf_version(index: &Path) -> bool {
-    // Only regular files: a FIFO or a symlink to /dev/tty would block.
+    // Only regular files: a FIFO or a symlink to /dev/tty would block (and
+    // the pager does not open them through links either).
     let Ok(file) = crate::source::open_regular(index) else {
         return false;
     };
-    let mut buf = Vec::new();
-    if file.take(INDEX_PROBE_BYTES).read_to_end(&mut buf).is_err() {
-        return false;
+    match crate::source::read_limited(file) {
+        Ok((text, false)) => text_declares_okf_version(&text),
+        // Too large to read whole, or unreadable: undecidable.
+        Ok((_, true)) | Err(_) => true,
     }
-    let text = String::from_utf8_lossy(&buf);
-    frontmatter(&text)
-        .and_then(load_mapping)
-        .and_then(|root| root.as_mapping_get("okf_version").and_then(scalar_text))
-        .is_some()
+}
+
+/// Whether a metadata block of `text`, found exactly as the renderer finds
+/// frontmatter (pulldown-cmark with the renderer's options), declares
+/// `okf_version`.
+fn text_declares_okf_version(text: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let mut block: Option<String> = None;
+    for event in Parser::new_ext(text, crate::parser::markdown_options()) {
+        match event {
+            Event::Start(Tag::MetadataBlock(_)) => block = Some(String::new()),
+            Event::Text(t) => {
+                if let Some(block) = block.as_mut() {
+                    block.push_str(&t);
+                }
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                let declares = block.take().is_some_and(|raw| {
+                    load_mapping(&raw).is_some_and(|root| {
+                        root.data
+                            .as_mapping_get("okf_version")
+                            .and_then(|v| Source::new(&raw).scalar_text(v))
+                            .is_some()
+                    })
+                });
+                if declares {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -434,6 +563,42 @@ mod tests {
     }
 
     #[test]
+    fn test_field_values() {
+        let raw = "resource: \"a.md\" # c\nsources:\n  - resource: |\n      b.md\n  - { resource: 'c.md' }\nother: { x: 1 }\ncomputation:\n";
+        let found: Vec<(usize, String)> = field_values(raw, &["resource", "computation"])
+            .into_iter()
+            .map(|f| (f.line, f.value))
+            .collect();
+        assert_eq!(
+            found,
+            [(0, "a.md".into()), (2, "b.md".into()), (4, "c.md".into())]
+        );
+        assert!(field_values("resource: [oops", &["resource"]).is_empty());
+        // Deep nesting is cut off, not followed into a stack overflow.
+        let nested = |n: usize| format!("a:\n  {}resource: x\n", "- ".repeat(n));
+        assert_eq!(field_values(&nested(10), &["resource"]).len(), 1);
+        assert!(field_values(&nested(200), &["resource"]).is_empty());
+    }
+
+    #[test]
+    fn test_scalars_shown_as_written() {
+        let m = parse("type: X\ntitle: 007\nokf_version: 1.0\ndescription: 0x10 ");
+        assert_eq!(m.title.as_deref(), Some("007"));
+        assert_eq!(m.okf_version.as_deref(), Some("1.0"));
+        assert_eq!(m.description.as_deref(), Some("0x10"));
+        let m = parse("okf_version: 0.10 # comment\ntitle: True\ntype: 1e3");
+        assert_eq!(m.okf_version.as_deref(), Some("0.10"));
+        assert_eq!(m.title.as_deref(), Some("True"));
+        assert_eq!(m.kind.as_deref(), Some("1e3"));
+        // Non-ASCII before the value (spans count characters, not bytes).
+        let m = parse("x-note: ünïcödé\ntitle: 007");
+        assert_eq!(m.title.as_deref(), Some("007"));
+        // An alias shows its value (aliases have no source text of their own).
+        let m = parse("x: &v 0.50\ntitle: *v");
+        assert_eq!(m.title.as_deref(), Some("0.5"));
+    }
+
+    #[test]
     fn test_status() {
         assert_eq!(parse("type: X\nstatus: draft").status, Status::Draft);
         assert_eq!(parse("type: X\nstatus:").status, Status::Stable);
@@ -509,11 +674,24 @@ mod tests {
     }
 
     #[test]
-    fn test_frontmatter_extraction() {
-        assert_eq!(frontmatter("---\na: 1\n---\n# x"), Some("a: 1\n"));
-        assert_eq!(frontmatter("---\r\na: 1\r\n...\r\n"), Some("a: 1\r\n"));
-        assert_eq!(frontmatter("# no\n---\na: 1\n---\n"), None);
-        assert_eq!(frontmatter("---\nunclosed\n"), None);
+    fn test_declares_okf_version_like_the_parser() {
+        let yes = |text: &str| assert!(text_declares_okf_version(text), "{text:?}");
+        let no = |text: &str| assert!(!text_declares_okf_version(text), "{text:?}");
+        yes("---\nokf_version: \"0.3\"\n---\n# x");
+        yes("---\r\nokf_version: 0.3\r\n...\r\n");
+        // pulldown-cmark accepts trailing whitespace on the opening fence.
+        yes("--- \nokf_version: \"0.3\"\n---\n# Root\n");
+        yes("---\t\nokf_version: \"0.3\"\n---\n# Root\n");
+        // ... and a metadata block further down, which the parser shows too.
+        yes("# Root\n\n---\nokf_version: \"0.3\"\n---\n");
+        // No size cap: a long block still counts.
+        yes(&format!(
+            "---\ndescription: {}\nokf_version: \"0.3\"\n---\n",
+            "x".repeat(70_000)
+        ));
+        no("---\nunclosed\nokf_version: 1\n");
+        no("---\ntitle: x\n---\n");
+        no("# Root\n");
     }
 
     #[test]
@@ -538,6 +716,32 @@ mod tests {
         );
         assert_eq!(find_bundle_root(&dir.join("loose.md")), None);
         assert_eq!(find_bundle_root(&dir.join("missing.md")), None);
+    }
+
+    #[test]
+    fn test_find_bundle_root_agrees_with_the_parser() {
+        // Fences and sizes the parser accepts must mark a bundle root too,
+        // or links could leave a bundle the user sees as one.
+        let dir = crate::source::test_dir("okf-root-lenient");
+        let long = format!(
+            "---\ndescription: {}\nokf_version: \"0.3\"\n---\n",
+            "x".repeat(70_000)
+        );
+        for (name, index) in [
+            ("space", "--- \nokf_version: \"0.3\"\n---\n# Root\n"),
+            ("tab", "---\t\nokf_version: \"0.3\"\n---\n# Root\n"),
+            ("long", long.as_str()),
+        ] {
+            let root = dir.join(name);
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join("index.md"), index).unwrap();
+            std::fs::write(root.join("sub/x.md"), "# X\n").unwrap();
+            assert_eq!(
+                find_bundle_root(&root.join("sub/x.md")),
+                Some(root.clone()),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(unix)]

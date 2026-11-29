@@ -145,19 +145,25 @@ pub fn render_doc(
     options: RenderOptions<'_>,
 ) -> Rendered {
     let mut r = Renderer::new(width, renderer, options);
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_GFM;
-    let parser = Parser::new_ext(markdown, options);
+    let parser = Parser::new_ext(markdown, markdown_options());
 
     for event in parser {
         r.process_event(event);
     }
 
     r.finish()
+}
+
+/// The markdown extensions the renderer enables. Shared with
+/// [`crate::okf`], so a bundle root is recognised by the same frontmatter
+/// rules the renderer uses to show one.
+pub fn markdown_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_GFM
 }
 
 /// A block container that may contribute to the line prefix.
@@ -1239,8 +1245,14 @@ impl<'a> Renderer<'a> {
     }
 
     /// Render YAML frontmatter as dimmed `key: value` lines behind a thin bar.
-    /// Values of path fields (`superseded_by`, `resource`, …) are links.
+    /// Values of path fields (`superseded_by`, `resource`, …) are links to
+    /// their parsed value; the raw line is only what is displayed.
     fn render_metadata(&mut self, meta: &str) {
+        let targets: HashMap<(usize, String), String> =
+            crate::okf::field_values(meta, &PATH_FIELDS)
+                .into_iter()
+                .map(|f| ((f.line, f.key), f.value))
+                .collect();
         let pushed = self.push_seg(
             SegKind::Gutter {
                 text: "│ ",
@@ -1249,7 +1261,7 @@ impl<'a> Renderer<'a> {
             2,
             false,
         );
-        for raw in meta.lines() {
+        for (index, raw) in meta.lines().enumerate() {
             if raw.trim().is_empty() {
                 continue;
             }
@@ -1264,8 +1276,7 @@ impl<'a> Renderer<'a> {
                         vec![StyledSpan::new(line.clone(), self.theme.meta_value)]
                     } else {
                         let mut value_span = StyledSpan::new(value, self.theme.meta_value);
-                        let target = value.trim().trim_matches(['"', '\'']);
-                        if PATH_FIELDS.contains(&name) && !target.is_empty() {
+                        if let Some(target) = targets.get(&(index, name.to_owned())) {
                             value_span.style = self.theme.link;
                             value_span.nav = self.add_link(target, true);
                         }
@@ -2449,6 +2460,34 @@ mod tests {
                 .iter()
                 .any(|s| s.nav.is_some() && s.text.contains("customers_v2"))
         );
+    }
+
+    #[test]
+    fn test_frontmatter_expanded_link_targets_are_parsed() {
+        let md = "---\ntype: X\nstatus: deprecated\nsuperseded_by: \"next.md\"  # moved\nresource: >-\n  data.md\ncomputation: 'it''s.md'\nsources:\n  - id: a\n    resource: src.md # note\nx-other: \"resource: no.md\"\n---\n\nbody\n";
+        let r = render_fm(md, FrontmatterView::Expanded);
+        let urls: Vec<&str> = r.links.iter().map(|l| l.url.as_str()).collect();
+        // The summary's superseded_by, then the key lines in order.
+        assert_eq!(
+            urls,
+            ["next.md", "next.md", "data.md", "it's.md", "src.md"],
+            "{:?}",
+            plain_lines(&r.lines)
+        );
+        assert!(r.links.iter().all(|l| l.field));
+        // The raw line is still what is displayed.
+        let lines = plain_lines(&r.lines);
+        assert!(line_with(&lines, "superseded_by:").contains("\"next.md\"  # moved"));
+        assert!(line_with(&lines, "resource: >-").contains(">-"));
+    }
+
+    #[test]
+    fn test_frontmatter_summary_shows_scalars_as_written() {
+        let r = render_fm(
+            "---\ntype: X\ntitle: 007\nokf_version: 1.0\n---\n\nbody\n",
+            FrontmatterView::Collapsed,
+        );
+        assert_eq!(plain_lines(&r.lines)[0], "▸ X · 007 · OKF v1.0");
     }
 
     #[test]

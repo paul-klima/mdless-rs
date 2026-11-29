@@ -1,7 +1,8 @@
 //! Resolving link targets to local documents (OKF v0.3 §6 rules).
 //!
 //! A target with a URI scheme is external. `/x` resolves from the bundle
-//! root, anything else from the directory of the current file. Inside an
+//! root, anything else from the directory of the current file (where a
+//! symlink to it points, like the bundle root). Inside an
 //! OKF bundle nothing outside the bundle root is opened (also not through
 //! `..` or symlinks); outside a bundle every local markdown file may be
 //! opened. Broken links are not errors, they resolve to [`Resolved::Missing`].
@@ -77,6 +78,12 @@ fn resolve_url(current: Option<&Path>, url: &str, root: Option<&Path>) -> Resolv
             None => return Resolved::Outside,
         }
     } else {
+        // From the real location of the current file (as `find_bundle_root`
+        // uses it): a document opened through a symlink belongs where its
+        // target is, and its links are written relative to that.
+        let current = current
+            .canonicalize()
+            .unwrap_or_else(|_| current.to_path_buf());
         let dir = current.parent().unwrap_or_else(|| Path::new("."));
         dir.join(&decoded)
     };
@@ -284,6 +291,32 @@ mod tests {
         assert_eq!(
             resolve(Some(&loose), &link("/a.md"), None),
             Resolved::Outside
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinked_current_file_resolves_from_its_target() {
+        // A document opened through a symlink belongs to the bundle of its
+        // target, so its relative links resolve from the target's directory,
+        // the same location the bundle root is found from.
+        let (dir, b) = bundle();
+        std::fs::write(b.join("index.md"), "---\nokf_version: \"0.3\"\n---\n").unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        let cur = dir.join("notes/t.md");
+        std::os::unix::fs::symlink(b.join("tables/t.md"), &cur).unwrap();
+        // A decoy next to the symlink must not be picked up.
+        std::fs::write(dir.join("notes/index.md"), "x").unwrap();
+        let root = crate::okf::find_bundle_root(&cur);
+        assert_eq!(root.as_deref(), Some(b.as_path()));
+        let root = root.as_deref();
+        assert_eq!(
+            resolve(Some(&cur), &link("../a.md"), root),
+            doc(b.join("a.md"), None)
+        );
+        assert_eq!(
+            resolve(Some(&cur), &link("index.md"), root),
+            doc(b.join("tables/index.md"), None)
         );
     }
 
