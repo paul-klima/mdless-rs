@@ -209,7 +209,7 @@ pub fn deceptive_host(url: &str) -> bool {
 
 /// Lowercase, without a trailing dot and a leading `www.`.
 fn normalize_host(host: &str) -> String {
-    let lower = host.to_lowercase();
+    let lower = with_dots(host).to_lowercase();
     let trimmed = lower.strip_suffix('.').unwrap_or(&lower);
     trimmed.strip_prefix("www.").unwrap_or(trimmed).to_owned()
 }
@@ -232,6 +232,27 @@ fn looks_like_domain(host: &str) -> bool {
             .is_some_and(|tld| tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic))
 }
 
+/// Full stops that browsers read as `.` in a host (IDNA) as `.`.
+fn with_dots(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
+            c => c,
+        })
+        .collect()
+}
+
+/// Quotes and brackets around an address in link text, and punctuation
+/// after it: `"…"`, `(…)`, `<…>`, `‹…›`, `….`, `…!`.
+const fn is_wrapping(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '.' | ',' | ';' | ':'
+            | '!' | '?' | '\u{ab}' | '\u{bb}' | '\u{2018}'..='\u{201f}' | '\u{2039}' | '\u{203a}'
+            | '\u{300c}'..='\u{300f}' | '\u{ff08}' | '\u{ff09}' | '\u{ff01}' | '\u{ff0c}'
+    )
+}
+
 /// The host that link text claims as its address: a URL, a `www.` or bare
 /// domain, or an e-mail address. `None` for ordinary text and file names.
 pub fn claimed_host(text: &str) -> Option<String> {
@@ -239,6 +260,15 @@ pub fn claimed_host(text: &str) -> Option<String> {
     if text.is_empty() || text.chars().any(char::is_whitespace) {
         return None;
     }
+    let text = with_dots(text);
+    // (`::1` starts with what is otherwise punctuation.)
+    if let Ok(ip) = text
+        .trim_matches(|c| c != ':' && is_wrapping(c))
+        .parse::<std::net::Ipv6Addr>()
+    {
+        return Some(format!("[{ip}]"));
+    }
+    let text = text.trim_matches(is_wrapping);
     if text.contains("://") || mailto_domain(text).is_some() {
         return raw_host(text).map(normalize_host);
     }
@@ -250,11 +280,13 @@ pub fn claimed_host(text: &str) -> Option<String> {
         .find(['/', '?', '#', ':', '\\'])
         .unwrap_or(domain.len());
     let host = domain.get(..end)?;
-    if !looks_like_domain(host) {
+    let ip = host.parse::<std::net::Ipv4Addr>().is_ok();
+    if !ip && !looks_like_domain(host) {
         return None;
     }
     let host = normalize_host(host);
     let explicit = email
+        || ip
         || text
             .get(..4)
             .is_some_and(|p| p.eq_ignore_ascii_case("www."));
@@ -690,6 +722,27 @@ mod tests {
             ("mailto:support@bank.example", Some("bank.example")),
             ("http://localhost:8080", Some("localhost")),
             ("b\u{430}nk.example", Some("b\u{430}nk.example")),
+            // Wrapped in quotes, brackets or punctuation.
+            ("\"https://bank.example\"", Some("bank.example")),
+            ("(bank.example)", Some("bank.example")),
+            ("<bank.example>", Some("bank.example")),
+            ("\u{2039}bank.example\u{203a}", Some("bank.example")),
+            ("\u{201c}www.bank.example\u{201d}", Some("bank.example")),
+            ("bank.example.", Some("bank.example")),
+            ("bank.example!", Some("bank.example")),
+            ("(www.bank.example)", Some("bank.example")),
+            ("[support@bank.example];", Some("bank.example")),
+            ("'mailto:support@bank.example'", Some("bank.example")),
+            // Full stops that browsers read as dots.
+            ("bank\u{3002}example", Some("bank.example")),
+            ("bank\u{ff0e}example", Some("bank.example")),
+            // IP literals.
+            ("127.0.0.1", Some("127.0.0.1")),
+            ("(10.0.0.1)", Some("10.0.0.1")),
+            ("[::1]", Some("[::1]")),
+            ("(README.md)", None),
+            ("\"docs\"", None),
+            ("1.2.3", None),
             ("your bank", None),
             ("Visit bank.example", None),
             ("docs", None),
@@ -724,6 +777,17 @@ mod tests {
             ("support@bank.example", "mailto:help@bank.example", false),
             ("bank.example", "file:///etc/passwd", true),
             ("docs", "file:///etc/passwd", false),
+            ("\"https://bank.example\"", "https://evil.example/a", true),
+            ("(bank.example)", "https://evil.example/b", true),
+            ("<bank.example>", "https://evil.example/", true),
+            ("\u{2039}bank.example\u{203a}", "https://evil.example/e", true),
+            ("bank\u{3002}example", "https://evil.example/d", true),
+            ("bank\u{3002}example", "https://bank.example/", false),
+            ("127.0.0.1", "https://evil.example/g", true),
+            ("127.0.0.1", "http://127.0.0.1:8080/", false),
+            ("[::1]", "http://[::1]/", false),
+            ("(www.bank.example)", "https://bank.example/", false),
+            ("bank.example.", "https://www.bank.example/", false),
         ] {
             assert_eq!(text_misleads(text, url), misleads, "{text:?} -> {url}");
         }
