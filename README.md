@@ -326,7 +326,12 @@ under `nice -n 10`; use `make NICE= <target>` to run at normal priority.
 
 ## Security
 
-The current security, robustness and performance review is [docs/review/05-security-robustness-performance.md](docs/review/05-security-robustness-performance.md). The original v0.1 audit is kept in [docs/security/](docs/security/2026-03-14-security-audit-v0.1.md).
+Documents are untrusted input. Control, bidi and zero-width characters are
+stripped before anything reaches the terminal; OSC 8 hyperlinks only carry
+`http`, `https`, `mailto`, `ftp` and `file` targets; links are followed only
+inside the document's OKF bundle (`..` and symlinks are resolved first); input
+is capped at 100 MiB and Mermaid sources at 64 KiB / 2000 lines. Open security
+work is tracked in the [backlog](docs/backlog.md).
 
 ## License
 
