@@ -1682,7 +1682,7 @@ struct HtmlLines {
 
 impl HtmlLines {
     fn push(&mut self, span: StyledSpan) {
-        self.col += span.text.width();
+        self.col += width::width(&span.text);
         self.line.push(span);
     }
 
@@ -1751,7 +1751,7 @@ impl HtmlLines {
             if part.is_empty() {
                 continue;
             }
-            let expanded = sanitize_inline(&expand_tabs_from(part, self.col));
+            let expanded = sanitize_inline(&width::expand_tabs(part, self.col).0);
             if !expanded.is_empty() {
                 self.push(StyledSpan::new(expanded, self.style));
                 self.line_pre = true;
@@ -1767,22 +1767,6 @@ impl HtmlLines {
             self.flush_text();
         }
     }
-}
-
-/// Expand tabs in one line of text that starts at column `col`.
-fn expand_tabs_from(text: &str, mut col: usize) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == '\t' {
-            let n = TAB_WIDTH - col % TAB_WIDTH;
-            out.extend(std::iter::repeat_n(' ', n));
-            col += n;
-        } else {
-            out.push(ch);
-            col += ch.width().unwrap_or(0);
-        }
-    }
-    out
 }
 
 /// Convert a block of HTML into text lines: tags are stripped, text is kept,
