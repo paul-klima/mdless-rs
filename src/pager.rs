@@ -2,10 +2,10 @@
 //!
 //! Most logic is pure and unit-tested: status-bar layout ([`compose_status`]),
 //! line clipping ([`clip_segments`]), search-highlight overlay
-//! ([`line_segments`]), heading detection ([`heading_lines`]) and the state
-//! machine ([`Pager::handle_action`]). Each frame is built into a `Vec<u8>`
-//! and written with a single flush inside synchronized-output mode
-//! (`CSI ? 2026 h/l`); identical frames are not re-sent. Linked spans are
+//! ([`line_segments`]) and the state machine ([`Pager::handle_action`]).
+//! Each frame is built into a `Vec<u8>` and written with a single flush
+//! inside synchronized-output mode (`CSI ? 2026 h/l`); identical frames are
+//! not re-sent. Linked spans are
 //! wrapped in OSC 8 hyperlinks when the terminal supports them.
 
 use std::io::{self, Write};
@@ -21,13 +21,12 @@ use crossterm::{
     style::{Attribute, ContentStyle, PrintStyledContent, StyledContent},
     terminal::{self, ClearType},
 };
-use pulldown_cmark::{Event as MdEvent, Options, Parser, Tag, TagEnd};
 use unicode_width::UnicodeWidthChar;
 
 use crate::help;
 use crate::input::{self, Action, InputMode};
 use crate::links::{self, Resolved};
-use crate::parser::FrontmatterView;
+use crate::parser::{FrontmatterView, Heading};
 use crate::renderer::DiagramRenderer;
 use crate::search::{Jump, SearchState};
 use crate::style::{Document, Output, SpanStyle, StyledLine};
@@ -36,6 +35,14 @@ use crate::theme::{ColorDepth, Theme};
 
 /// How long the event loop blocks before re-checking signal flags.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// After SIGHUP the event loop gets this long to restore the terminal and
+/// quit; then the process is ended anyway (a hung-up tty makes crossterm
+/// spin inside `event::poll`, so the loop may never see the flag).
+#[cfg(unix)]
+const HANGUP_GRACE: Duration = Duration::from_millis(500);
+/// How long the hangup watchdog waits for its terminal restore.
+#[cfg(unix)]
+const HANGUP_RESTORE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Upper bound on events drained in one batch (resize coalescing).
 const MAX_EVENT_BATCH: usize = 4096;
 /// Upper bound for a numeric count prefix.
@@ -411,109 +418,16 @@ fn clip_segments<'a>(segments: &[Segment<'a>], width: usize) -> (Vec<Segment<'a>
 }
 
 // ---------------------------------------------------------------------------
-// Heading detection
+// Headings and links
 // ---------------------------------------------------------------------------
-
-/// The text of each heading, in document order.
-fn heading_texts(markdown: &str) -> Vec<String> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    let mut snippets = Vec::new();
-    let mut current: Option<String> = None;
-    for ev in Parser::new_ext(markdown, options) {
-        match ev {
-            MdEvent::Start(Tag::Heading { .. }) => current = Some(String::new()),
-            MdEvent::End(TagEnd::Heading(_)) => {
-                if let Some(text) = current.take() {
-                    snippets.push(text);
-                }
-            }
-            MdEvent::Text(t) | MdEvent::Code(t) => {
-                if let Some(buf) = current.as_mut() {
-                    buf.push_str(&t);
-                }
-            }
-            MdEvent::SoftBreak | MdEvent::HardBreak => {
-                if let Some(buf) = current.as_mut() {
-                    buf.push(' ');
-                }
-            }
-            _ => {}
-        }
-    }
-    snippets
-}
-
-/// Whether the span covering byte `pos` of the line's plain text is bold.
-fn bold_at(line: &StyledLine, pos: usize) -> bool {
-    let mut start = 0;
-    for span in &line.spans {
-        let end = start + span.text.len();
-        if pos < end {
-            return span.style.bold;
-        }
-        start = end;
-    }
-    false
-}
-
-/// Rendered line indices of headings.
-///
-/// The rendered `Document` carries no heading marker, so this is a
-/// heuristic: the markdown is parsed again for heading texts, and each
-/// heading is located, in order, as the next rendered line that contains the
-/// first word of the heading in a **bold** span (the parser renders all
-/// heading levels bold). A heading that cannot be found is skipped without
-/// advancing. A proper `is_heading`/level field on `StyledLine` set by the
-/// parser would make this exact.
-///
-/// Returns each found heading's line and its full text.
-fn heading_lines(markdown: &str, document: &Document) -> Vec<(usize, String)> {
-    let texts = heading_texts(markdown);
-    if texts.is_empty() {
-        return Vec::new();
-    }
-    let plain: Vec<String> = document.lines.iter().map(StyledLine::plain_text).collect();
-    let mut found = Vec::with_capacity(texts.len());
-    let mut cursor = 0;
-    for text in texts {
-        let snippet: String = text
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(12)
-            .collect();
-        if snippet.is_empty() {
-            continue;
-        }
-        let hit = plain
-            .iter()
-            .enumerate()
-            .skip(cursor)
-            .find(|(i, text)| {
-                text.find(snippet.as_str())
-                    .is_some_and(|pos| document.lines.get(*i).is_some_and(|l| bold_at(l, pos)))
-            })
-            .map(|(i, _)| i);
-        if let Some(i) = hit {
-            found.push((i, text));
-            cursor = i + 1;
-        }
-    }
-    found
-}
 
 /// GitHub-style anchors for headings: the slug, with `-1`, `-2`, … appended
 /// to repeated slugs.
-fn heading_anchors(headings: &[(usize, String)]) -> Vec<(String, usize)> {
+fn heading_anchors(headings: &[Heading]) -> Vec<(String, usize)> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     headings
         .iter()
-        .map(|(line, text)| {
+        .map(|Heading { line, text }| {
             let slug = links::slug(text);
             let n = seen.entry(slug.clone()).or_insert(0);
             let anchor = if *n == 0 { slug } else { format!("{slug}-{n}") };
@@ -595,6 +509,30 @@ fn restore_terminal() {
     let _ = terminal::disable_raw_mode();
 }
 
+/// Restore the terminal from another thread right before the process ends,
+/// best effort: the restoring thread keeps stdout locked afterwards so the
+/// event loop cannot draw over the restored screen, and a terminal that
+/// does not take the output (stalled, gone) delays the exit by at most
+/// [`HANGUP_RESTORE_TIMEOUT`].
+#[cfg(unix)]
+fn restore_terminal_before_exit() {
+    let (done, finished) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("restore".to_owned())
+        .spawn(move || {
+            let _stdout = io::stdout().lock();
+            restore_terminal();
+            let _ = done.send(());
+            // Hold the lock until the process ends.
+            loop {
+                std::thread::park();
+            }
+        });
+    if spawned.is_ok() {
+        let _ = finished.recv_timeout(HANGUP_RESTORE_TIMEOUT);
+    }
+}
+
 /// Raw mode + alternate screen, restored on drop.
 struct TerminalGuard {
     active: bool,
@@ -669,12 +607,15 @@ impl Drop for PanicHookGuard {
 
 /// Signal flags: SIGTERM/SIGHUP/SIGINT end the pager (after restoring the
 /// terminal), SIGTSTP suspends it, SIGCONT forces a re-setup and redraw.
+/// SIGHUP additionally starts a watchdog that ends the process after
+/// [`HANGUP_GRACE`] if the event loop has not quit by then.
 #[cfg(unix)]
 struct Signals {
     terminate: Arc<std::sync::atomic::AtomicUsize>,
     suspend: Arc<AtomicBool>,
     resumed: Arc<AtomicBool>,
     ids: Vec<signal_hook::SigId>,
+    hangup: signal_hook::iterator::Handle,
 }
 
 #[cfg(unix)]
@@ -683,12 +624,29 @@ impl Signals {
         use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGTSTP};
         use signal_hook::flag;
 
+        let mut hangup = signal_hook::iterator::Signals::new([SIGHUP])?;
         let mut signals = Self {
             terminate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             suspend: Arc::new(AtomicBool::new(false)),
             resumed: Arc::new(AtomicBool::new(false)),
             ids: Vec::new(),
+            hangup: hangup.handle(),
         };
+        // Hangup watchdog: once the terminal is gone the event loop can be
+        // stuck in crossterm (read() = 0 forever), so do not wait for it.
+        // A SIGHUP can also come from `kill -HUP` while the terminal is
+        // alive and the loop is busy (a long re-render), so restore the
+        // terminal first; on a dead terminal that just fails.
+        std::thread::Builder::new()
+            .name("hangup".to_owned())
+            .spawn(move || {
+                if hangup.forever().next().is_some() {
+                    std::thread::sleep(HANGUP_GRACE);
+                    restore_terminal_before_exit();
+                    let _ = signal_hook::low_level::emulate_default_handler(SIGHUP);
+                    std::process::exit(128 + SIGHUP);
+                }
+            })?;
         for sig in [SIGTERM, SIGHUP, SIGINT] {
             let value = usize::try_from(sig).unwrap_or(usize::MAX);
             let id = flag::register_usize(sig, Arc::clone(&signals.terminate), value)?;
@@ -723,6 +681,8 @@ impl Drop for Signals {
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
         }
+        // Ends the watchdog thread (its `forever()` returns `None`).
+        self.hangup.close();
     }
 }
 
@@ -812,6 +772,9 @@ pub struct Pager {
     count: Option<usize>,
     message: Option<String>,
     last_frame: Vec<u8>,
+    /// Drops late answers to the start-up colour query (armed only when it
+    /// got no answer in time).
+    replies: input::ReplyFilter,
 }
 
 impl Pager {
@@ -855,6 +818,10 @@ impl Pager {
             count: None,
             message: None,
             last_frame: Vec::new(),
+            replies: input::ReplyFilter::new(
+                caps.colors == crate::termcaps::ColorQuery::NoAnswer,
+                std::time::Instant::now(),
+            ),
         };
         pager.rebuild();
         pager
@@ -890,6 +857,7 @@ impl Pager {
             navigable: self.path.is_some(),
             frontmatter: self.frontmatter,
             now: crate::okf::now(),
+            highlight_time: Some(crate::highlight::MAX_HIGHLIGHT_TIME),
         };
         let rendered =
             crate::parser::render_doc(&self.markdown, width, self.renderer.as_ref(), options);
@@ -897,9 +865,8 @@ impl Pager {
             lines: rendered.lines,
             links: rendered.links,
         };
-        let headings = heading_lines(&self.markdown, &self.document);
-        self.headings = headings.iter().map(|(line, _)| *line).collect();
-        self.anchors = heading_anchors(&headings);
+        self.headings = rendered.headings.iter().map(|h| h.line).collect();
+        self.anchors = heading_anchors(&rendered.headings);
         self.links = link_lines(&self.document);
     }
 
@@ -1017,6 +984,9 @@ impl Pager {
     // -- state machine ------------------------------------------------------
 
     fn handle_event(&mut self, ev: &Event) -> Flow {
+        if self.replies.discard(ev) {
+            return Flow::Continue;
+        }
         if let Event::Key(key) = ev {
             if key.kind == KeyEventKind::Release {
                 return Flow::Continue;
@@ -1092,10 +1062,14 @@ impl Pager {
             Action::SearchDeleteWord => {
                 let kept = self.search_input.trim_end().len();
                 self.search_input.truncate(kept);
+                // Keep up to and including the last whitespace character;
+                // it may be multi-byte (NBSP, U+3000), so add its full length.
                 let kept = self
                     .search_input
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |i| i + 1);
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| c.is_whitespace())
+                    .map_or(0, |(i, c)| i + c.len_utf8());
                 self.search_input.truncate(kept);
             }
             Action::SearchCancel => {
@@ -1372,7 +1346,7 @@ impl Pager {
 
     /// Open `path` as a new document; the current one goes on the back stack.
     fn open(&mut self, path: &Path, fragment: Option<&str>) {
-        let source = match crate::source::read_file(path) {
+        let source = match crate::source::read_document(path) {
             Ok(source) => source,
             Err(err) => {
                 self.set_message(format!("{err:#}"));
@@ -1948,6 +1922,24 @@ mod tests {
     }
 
     #[test]
+    fn test_heading_navigation_reaches_h5_and_h6() {
+        let md = format!(
+            "# One\n\n{}##### Five\n\n{}###### Six\n\n{}",
+            long_doc(30),
+            long_doc(30),
+            long_doc(30)
+        );
+        let mut p = pager(&md, 60, 10);
+        assert_eq!(p.headings.len(), 3);
+        for word in ["Five", "Six"] {
+            p.handle_action(&Action::NextHeading);
+            let text = p.document.lines[p.scroll_offset].plain_text();
+            assert!(text.contains(word), "{text:?}");
+        }
+        assert_eq!(p.anchors[2].0, "six");
+    }
+
+    #[test]
     fn test_heading_navigation() {
         let mut md = String::from("# One\n\n");
         md.push_str(&long_doc(30));
@@ -2201,6 +2193,34 @@ mod tests {
     }
 
     #[test]
+    fn test_late_colour_reply_is_not_typed() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let mut p = pager(&long_doc(200), 60, 11);
+        p.scroll_offset = 50;
+        // the start-up colour query got no answer in time
+        p.replies = input::ReplyFilter::new(true, std::time::Instant::now());
+        // ESC ] 11;rgb:ffff/ffff/ffff ESC \ as crossterm reports it.
+        let mut events = vec![key(KeyCode::Char(']'), KeyModifiers::ALT)];
+        events.extend(
+            "11;rgb:ffff/ffff/ffff"
+                .chars()
+                .map(|c| key(KeyCode::Char(c), KeyModifiers::NONE)),
+        );
+        events.push(key(KeyCode::Char('\\'), KeyModifiers::ALT));
+        for e in &events {
+            assert_eq!(p.handle_event(e), Flow::Continue);
+        }
+        assert_eq!(p.mode, InputMode::Normal);
+        assert_eq!(p.scroll_offset, 50);
+        assert_eq!(p.count, None);
+        assert_eq!(
+            p.handle_event(&key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            Flow::Quit
+        );
+    }
+
+    #[test]
     fn test_search_prompt_editing() {
         let mut p = pager("x", 60, 11);
         p.handle_action(&Action::StartSearch);
@@ -2215,6 +2235,29 @@ mod tests {
         assert_eq!(p.search_input, "");
         p.handle_action(&Action::SearchBackspace);
         assert_eq!(p.mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn test_search_delete_word_multibyte_whitespace() {
+        // NBSP (2 bytes), U+2003 and U+3000 (3 bytes): Ctrl-W must cut after
+        // the whole whitespace character, not inside it.
+        for (input, expected) in [
+            ("a\u{a0}b", "a\u{a0}"),
+            ("foo\u{3000}bar", "foo\u{3000}"),
+            ("x\u{2003}y\u{2003}", "x\u{2003}"),
+            ("\u{3000}\u{a0}", ""),
+            ("äöü", ""),
+        ] {
+            let mut p = pager("x", 60, 11);
+            p.handle_action(&Action::StartSearch);
+            for c in input.chars() {
+                p.handle_action(&Action::SearchInput(c));
+            }
+            p.handle_action(&Action::SearchDeleteWord);
+            assert_eq!(p.search_input, expected, "input {input:?}");
+            p.handle_action(&Action::SearchBackspace);
+            p.handle_action(&Action::SearchDeleteWord);
+        }
     }
 
     #[test]

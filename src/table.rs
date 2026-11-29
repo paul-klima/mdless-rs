@@ -43,6 +43,9 @@ const MIN_COL_WIDTH: usize = 3;
 /// Tab stops inside table cells.
 const TAB_WIDTH: usize = 4;
 const ELLIPSIS: &str = "…";
+/// The stacked layout stops after this many lines (at a row boundary) and
+/// notes how many rows were left out, so a table cannot grow without bound.
+const MAX_STACKED_LINES: usize = 100_000;
 
 fn default_style() -> SpanStyle {
     SpanStyle::default()
@@ -327,22 +330,46 @@ fn render_stacked(
         return lines;
     }
 
-    for (r, row) in rows.iter().enumerate() {
-        if r > 0 {
-            let rule = "─".repeat(limit.min(20));
-            lines.push(StyledLine::new(vec![StyledSpan::new(rule, st.border)]));
-        }
-        for (key, value) in header.iter().zip(row) {
-            let mut spans: Vec<StyledSpan> = key
+    // The `Header: ` labels, built once. A header wider than the line is
+    // cut (with `…`): it is repeated on every row, so a long header would
+    // otherwise multiply the output by the number of rows.
+    let labels: Vec<Vec<StyledSpan>> = header
+        .iter()
+        .map(|key| {
+            let styled: Vec<StyledSpan> = key
                 .iter()
                 .map(|s| StyledSpan {
                     style: s.style.merge_over(&st.header),
                     ..s.clone()
                 })
                 .collect();
+            let mut label = if cell_width(&styled) > limit {
+                // Leave room for the ": " on the same line.
+                fit_cell(&styled, limit.saturating_sub(2).max(1)).0
+            } else {
+                styled
+            };
             if cell_width(key) > 0 {
-                spans.push(StyledSpan::new(": ", st.header));
+                label.push(StyledSpan::new(": ", st.header));
             }
+            label
+        })
+        .collect();
+
+    for (r, row) in rows.iter().enumerate() {
+        if lines.len() >= MAX_STACKED_LINES {
+            let note = format!("{ELLIPSIS} {} more rows", rows.len() - r);
+            lines.push(StyledLine::new(
+                fit_cell(&[StyledSpan::new(note, st.border)], limit).0,
+            ));
+            break;
+        }
+        if r > 0 {
+            let rule = "─".repeat(limit.min(20));
+            lines.push(StyledLine::new(vec![StyledSpan::new(rule, st.border)]));
+        }
+        for (label, value) in labels.iter().zip(row) {
+            let mut spans = label.clone();
             spans.extend(value.iter().cloned());
             push_wrapped(&spans, &mut lines);
         }
@@ -548,6 +575,46 @@ mod tests {
                 assert!(w == 0 || width(l) <= w, "w={w}: {:?}", text(l));
             }
         }
+    }
+
+    #[test]
+    fn test_stacked_long_headers_bounded() {
+        // Long headers repeated on every row must not explode the output.
+        let head = "h ".repeat(2500);
+        let header: Vec<&str> = vec![head.as_str(); 30];
+        let row: Vec<&str> = vec!["x"; 30];
+        let rows: Vec<&[&str]> = vec![row.as_slice(); 3000];
+        let table = make_table(&header, &rows);
+        let start = std::time::Instant::now();
+        let lines = render_table(&table, 80, &Theme::dark());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "took {elapsed:?}"
+        );
+        let total: usize = lines.iter().map(|l| text(l).len()).sum();
+        assert!(total < 32 * 1024 * 1024, "{total} bytes of output");
+        assert!(
+            lines.len() <= MAX_STACKED_LINES + 200,
+            "{} lines",
+            lines.len()
+        );
+        let last = text(lines.last().unwrap());
+        assert!(last.ends_with("more rows"), "{last:?}");
+        assert!(lines.iter().all(|l| width(l) <= 80));
+    }
+
+    #[test]
+    fn test_stacked_header_label_truncated() {
+        let long = "word ".repeat(40);
+        let table = make_table(
+            &[long.trim_end(), "b", "c", "d", "e", "f"],
+            &[&["v1", "2", "3", "4", "5", "6"]],
+        );
+        let lines = render_table(&table, 12, &Theme::dark());
+        assert_eq!(text(&lines[0]).trim_end(), "word word…:");
+        assert_eq!(text(&lines[1]), "  v1");
+        assert_eq!(text(&lines[2]), "b: 2");
     }
 
     #[test]

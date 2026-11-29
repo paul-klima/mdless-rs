@@ -73,6 +73,9 @@ pub struct RenderOptions<'t> {
     pub frontmatter: FrontmatterView,
     /// Current time in Unix seconds (for OKF `stale_after`).
     pub now: i64,
+    /// Wall-clock budget for syntax highlighting in this render; `None`
+    /// limits only the bytes highlighted (deterministic output).
+    pub highlight_time: Option<std::time::Duration>,
 }
 
 impl<'t> RenderOptions<'t> {
@@ -84,15 +87,27 @@ impl<'t> RenderOptions<'t> {
             navigable: false,
             frontmatter: FrontmatterView::Expanded,
             now: crate::okf::now(),
+            highlight_time: None,
         }
     }
 }
 
-/// Rendered lines plus the targets of the links in them.
+/// Rendered lines plus the targets of the links and the headings in them.
 pub struct Rendered {
     pub lines: Vec<StyledLine>,
     /// Indexed by [`StyledSpan::nav`].
     pub links: Vec<LinkTarget>,
+    /// Every heading of the body, in document order. Headings inside
+    /// footnote definitions are left out (those are moved to the end).
+    pub headings: Vec<Heading>,
+}
+
+/// A heading: the first rendered line it occupies and its plain text
+/// (inline code without back-ticks, line breaks as spaces).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heading {
+    pub line: usize,
+    pub text: String,
 }
 
 /// Render markdown text into document lines for the given terminal width.
@@ -209,6 +224,8 @@ struct Flow {
 struct CodeState {
     buf: String,
     lang: String,
+    /// A fenced block rather than an indented one; only fenced blocks can be diagrams.
+    fenced: bool,
 }
 
 struct LinkState {
@@ -236,7 +253,12 @@ struct Renderer<'a> {
     now: i64,
     /// Targets of the links seen so far (see `StyledSpan::nav`).
     links: Vec<LinkTarget>,
+    /// Headings seen so far, and the one being read: its first line and text.
+    headings: Vec<Heading>,
+    heading: Option<Heading>,
     diagram_renderer: &'a dyn DiagramRenderer,
+    /// What is left of the per-document syntax highlighting budget.
+    highlight_budget: highlight::Budget,
     flow: Flow,
     /// Merged styles: each entry already includes all entries below it.
     style_stack: Vec<SpanStyle>,
@@ -273,7 +295,10 @@ impl<'a> Renderer<'a> {
             frontmatter: options.frontmatter,
             now: options.now,
             links: Vec::new(),
+            headings: Vec::new(),
+            heading: None,
             diagram_renderer,
+            highlight_budget: highlight::Budget::new(options.highlight_time),
             flow: Flow::default(),
             style_stack: Vec::new(),
             html_styles: Vec::new(),
@@ -497,6 +522,9 @@ impl<'a> Renderer<'a> {
             Event::Start(tag) => self.start_tag(tag),
             Event::End(tag) => self.end_tag(tag),
             Event::Text(text) => {
+                if let Some(h) = self.heading.as_mut() {
+                    h.text.push_str(&sanitize_inline(&text));
+                }
                 if self.code.is_some() || self.metadata.is_some() {
                     self.push_text(&sanitize_control_chars(&text));
                 } else {
@@ -505,6 +533,9 @@ impl<'a> Renderer<'a> {
             }
             Event::Code(code) => {
                 let code = sanitize_inline(&code);
+                if let Some(h) = self.heading.as_mut() {
+                    h.text.push_str(&code);
+                }
                 let style = self.theme.inline_code.merge_over(&self.current_style());
                 // With a background the code is padded; without one the
                 // back-ticks stay so it is still recognisable.
@@ -515,8 +546,16 @@ impl<'a> Renderer<'a> {
                 };
                 self.push_span(StyledSpan::new(text, style));
             }
-            Event::SoftBreak => self.push_text(" "),
-            Event::HardBreak => self.hard_break(),
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(h) = self.heading.as_mut() {
+                    h.text.push(' ');
+                }
+                if matches!(event, Event::SoftBreak) {
+                    self.push_text(" ");
+                } else {
+                    self.hard_break();
+                }
+            }
             Event::Rule => {
                 self.flush_line();
                 let hr = "─".repeat(self.content_width());
@@ -635,6 +674,14 @@ impl<'a> Renderer<'a> {
         match tag {
             Tag::Heading { level, .. } => {
                 self.flush_line();
+                // Footnote definitions are rendered into their own flow and
+                // moved to the end, so their line numbers would be wrong.
+                if self.saved_flow.is_none() {
+                    self.heading = Some(Heading {
+                        line: self.flow.lines.len(),
+                        text: String::new(),
+                    });
+                }
                 self.push_style(self.theme.heading(heading_number(level)));
             }
             Tag::BlockQuote(kind) => {
@@ -663,13 +710,14 @@ impl<'a> Renderer<'a> {
             Tag::Item => self.start_item(),
             Tag::CodeBlock(kind) => {
                 self.flush_line();
-                let lang = match kind {
-                    CodeBlockKind::Fenced(info) => fence_language(&info),
-                    CodeBlockKind::Indented => String::new(),
+                let (lang, fenced) = match kind {
+                    CodeBlockKind::Fenced(info) => (fence_language(&info), true),
+                    CodeBlockKind::Indented => (String::new(), false),
                 };
                 self.code = Some(CodeState {
                     buf: String::new(),
                     lang,
+                    fenced,
                 });
             }
             Tag::HtmlBlock => {
@@ -819,6 +867,11 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::Heading(level) => {
                 self.flush_line();
+                if let Some(h) = self.heading.take()
+                    && h.line < self.flow.lines.len()
+                {
+                    self.headings.push(h);
+                }
                 self.style_stack.pop();
                 self.html_styles.clear();
                 let rule = match level {
@@ -970,7 +1023,8 @@ impl<'a> Renderer<'a> {
             let available_width = self.content_width().saturating_sub(2);
             self.diagram_renderer
                 .render_mermaid(&source, available_width, &self.theme.diagram)
-        } else if lang.is_empty() {
+        } else if lang.is_empty() && code.fenced {
+            // Indented code blocks are always code (review mermaid-3).
             let available_width = self.content_width().saturating_sub(2);
             self.diagram_renderer
                 .render_arrow_flow(&source, available_width, &self.theme.diagram)
@@ -990,7 +1044,9 @@ impl<'a> Renderer<'a> {
                 .saturating_sub(CODE_GUTTER_WIDTH)
                 .max(1);
             let gutter_style = self.theme.code_gutter;
-            for hl_line in highlight::highlight_code(&source, lang, self.theme) {
+            for hl_line in
+                highlight::highlight_code(&source, lang, self.theme, &mut self.highlight_budget)
+            {
                 for (i, chunk) in hard_wrap(hl_line.spans, avail).into_iter().enumerate() {
                     let gutter = if i == 0 {
                         CODE_GUTTER
@@ -1017,7 +1073,9 @@ impl<'a> Renderer<'a> {
         let label_style = self.theme.code_label.on(bg);
         let cont_style = self.theme.code_gutter.on(bg);
         let mut label = (!lang.is_empty()).then_some(lang);
-        for hl_line in highlight::highlight_code(source, lang, self.theme) {
+        for hl_line in
+            highlight::highlight_code(source, lang, self.theme, &mut self.highlight_budget)
+        {
             for (i, chunk) in hard_wrap(hl_line.spans, avail).into_iter().enumerate() {
                 let mut spans = Vec::with_capacity(chunk.len() + 4);
                 spans.push(if i == 0 {
@@ -1256,6 +1314,7 @@ impl<'a> Renderer<'a> {
         Rendered {
             lines,
             links: self.links,
+            headings: self.headings,
         }
     }
 }
@@ -1340,10 +1399,13 @@ fn expand_tabs(text: &str) -> String {
 /// whitespace, `,` or `{`), lowercased. "rust ignore", "Rust,ignore" and
 /// "mermaid {theme}" give "rust", "rust" and "mermaid".
 fn fence_language(info: &str) -> String {
-    info.split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+    // The token is shown as the code panel's label, so control, bidi and
+    // zero-width characters are removed before it can reach the terminal.
+    let token = info
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
         .find(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_lowercase()
+        .unwrap_or("");
+    sanitize_control_chars(token).to_lowercase()
 }
 
 const fn alert_title(kind: BlockQuoteKind) -> &'static str {
@@ -1465,6 +1527,10 @@ fn html_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Longest entity name we decode, in bytes, without `&` and `;`
+/// (e.g. `#x10FFFF` or `#1114111`).
+const MAX_ENTITY_LEN: usize = 10;
+
 /// Decode the most common HTML entities. The result must be sanitized again.
 fn decode_entities(text: &str) -> String {
     if !text.contains('&') {
@@ -1475,24 +1541,31 @@ fn decode_entities(text: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
-        let decoded = after.find(';').filter(|&end| end <= 10).and_then(|end| {
-            let entity = &after[..end];
-            let ch = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" | "#39" => Some('\''),
-                "nbsp" => Some(' '),
-                _ => entity.strip_prefix('#').and_then(|num| {
-                    let code = num
-                        .strip_prefix(['x', 'X'])
-                        .map_or_else(|| num.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok());
-                    code.and_then(char::from_u32)
-                }),
-            };
-            ch.map(|c| (c, end))
-        });
+        // Entities are short: look for ';' only within the longest one, so
+        // a run of '&' without ';' does not rescan the rest of the text.
+        let decoded = after
+            .bytes()
+            .take(MAX_ENTITY_LEN + 1)
+            .position(|b| b == b';')
+            .and_then(|end| {
+                let entity = &after[..end];
+                let ch = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => entity.strip_prefix('#').and_then(|num| {
+                        let code = num.strip_prefix(['x', 'X']).map_or_else(
+                            || num.parse().ok(),
+                            |hex| u32::from_str_radix(hex, 16).ok(),
+                        );
+                        code.and_then(char::from_u32)
+                    }),
+                };
+                ch.map(|c| (c, end))
+            });
         if let Some((c, end)) = decoded {
             out.push(c);
             rest = &after[end + 1..];
@@ -1576,14 +1649,24 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
     let mut line: Vec<StyledSpan> = Vec::new();
     let mut text = String::new();
     let mut rest = html;
+    // Byte offset in `html` of the last '>' found, and whether none is left.
+    // Remembered so that a run of '<' without a matching '>' does not rescan
+    // the rest of the block at every '<' (each byte is searched once).
+    let mut gt: Option<usize> = None;
+    let mut no_gt_left = false;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("<!--") {
             rest = after.find("-->").map_or("", |i| &after[i + 3..]);
             continue;
         }
+        let pos = html.len() - rest.len();
+        if rest.starts_with('<') && !no_gt_left && gt.is_none_or(|g| g < pos) {
+            gt = rest.find('>').map(|i| pos + i);
+            no_gt_left = gt.is_none();
+        }
         if rest.starts_with('<')
-            && let Some(end) = rest.find('>')
-            && let Some(tag) = parse_html_tag(&rest[..=end])
+            && let Some(end) = gt.and_then(|g| g.checked_sub(pos))
+            && let Some(tag) = rest.get(..=end).and_then(parse_html_tag)
         {
             rest = &rest[end + 1..];
             flush_text(&mut text, &mut line, html_text);
@@ -1650,7 +1733,7 @@ const fn heading_number(level: HeadingLevel) -> usize {
 mod tests {
     use super::*;
     use crate::renderer::NoopRenderer;
-    use crate::theme::DiagramStyles;
+    use crate::theme::{DiagramStyles, ThemeName};
     use std::time::{Duration, Instant};
 
     /// Helper: extract plain text from `Vec<StyledLine>`.
@@ -1932,12 +2015,54 @@ mod tests {
     }
 
     #[test]
+    fn test_headings_recorded_for_every_level_and_theme() {
+        let md = "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n\
+                  ###### Six\n\n- item\n\n  ## In `list`\n\n> # Quoted\n\n\
+                  # A heading long enough to wrap onto a second line\n\ntext[^n]\n\n\
+                  [^n]: note\n\n    # Footnote heading\n";
+        let texts = [
+            "One",
+            "Two",
+            "Three",
+            "Four",
+            "Five",
+            "Six",
+            "In list",
+            "Quoted",
+            "A heading long enough to wrap onto a second line",
+        ];
+        for name in ThemeName::ALL {
+            let theme = Theme::builtin(name);
+            let r = render_doc(md, 30, &NoopRenderer, RenderOptions::plain(&theme));
+            let lines = plain_lines(&r.lines);
+            let got: Vec<&str> = r.headings.iter().map(|h| h.text.as_str()).collect();
+            assert_eq!(got, texts, "{name:?}");
+            for h in &r.headings {
+                let first = h.text.split_whitespace().next().unwrap_or("");
+                assert!(lines[h.line].contains(first), "{name:?} {h:?}: {lines:?}");
+            }
+        }
+    }
+
+    #[test]
     fn test_fence_language_token() {
         assert_eq!(fence_language("rust ignore"), "rust");
         assert_eq!(fence_language("Rust,ignore"), "rust");
         assert_eq!(fence_language("python title=\"a.py\""), "python");
         assert_eq!(fence_language("mermaid {theme}"), "mermaid");
         assert_eq!(fence_language(""), "");
+    }
+
+    #[test]
+    fn test_fence_language_strips_control_chars() {
+        // A crafted info string must not reach the terminal as an escape
+        // sequence through the code panel's language label.
+        assert_eq!(fence_language("\u{1b}]0;pwned\u{7}rust"), "]0;pwnedrust");
+        assert_eq!(fence_language("py\u{9b}31m\u{202e}"), "py31m");
+        let lines = render_plain("```\u{1b}[2J\u{1b}]8;;x\u{7}rust\nfn main() {}\n```\n", 40);
+        for line in &lines {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+        }
     }
 
     #[test]
@@ -2124,6 +2249,107 @@ mod tests {
     fn test_deep_list_nesting_bounded() {
         assert_bounded(&format!("{}x\n", "- ".repeat(100_000)), 80);
         assert_bounded(&format!("{}x\n", "1. ".repeat(50_000)), 80);
+    }
+
+    /// Render `md` and fail when it takes longer than `secs` (linear-time check).
+    fn assert_fast(md: &str, secs: u64) {
+        let start = Instant::now();
+        let lines = render_plain(md, 80);
+        let elapsed = start.elapsed();
+        assert!(!lines.is_empty());
+        assert!(elapsed < Duration::from_secs(secs), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn test_html_block_lone_brackets_bounded() {
+        // Each '<' without a closing '>' must not rescan the rest of the block.
+        assert_fast(&format!("<div>\n{}\n", "<".repeat(2_000_000)), 10);
+        assert_fast(&format!("<div>\n{}>\n", "< x ".repeat(500_000)), 10);
+        assert_bounded(&format!("<div>\n{}\n", "<a".repeat(200_000)), 80);
+    }
+
+    #[test]
+    fn test_html_block_lone_ampersands_bounded() {
+        // Each '&' must not search the whole rest of the text for ';'.
+        assert_fast(&format!("<div>\n{}\n", "&".repeat(2_000_000)), 10);
+        assert_fast(&format!("<div>\n{};\n", "&amp".repeat(500_000)), 10);
+    }
+
+    #[test]
+    fn test_long_code_line_bounded() {
+        // syntect is superlinear on one long line: it must not see it.
+        assert_fast(&format!("```sql\n{}\n```\n", "/* q */ ".repeat(16_000)), 10);
+    }
+
+    #[test]
+    fn test_huge_code_block_bounded() {
+        // 10 MB of code: past the highlighting budget it is shown plain.
+        let line = "x = \"a\" + \"b\" and more words\n";
+        let md = format!("```python\n{}```\n", line.repeat(350_000));
+        assert_fast(&md, 30);
+    }
+
+    #[test]
+    fn test_highlight_budget_is_per_document() {
+        let line = "x = 1 + 2  # c\n";
+        let block = |n: usize| format!("```python\n{}```\n\n", line.repeat(n));
+        let per_block = highlight::MAX_HIGHLIGHT_DOC_BYTES.div_euclid(line.len() * 3);
+        let md = format!("{}{}", block(per_block).repeat(4), block(1));
+        let lines = render(&md, 80, &NoopRenderer);
+        // A highlighted line has several token spans, a plain one only one.
+        let code_lines: Vec<&StyledLine> = lines
+            .iter()
+            .filter(|l| {
+                let text: String = l.spans.iter().map(|s| s.text.as_str()).collect();
+                text.contains("x = 1")
+            })
+            .collect();
+        let highlighted =
+            |l: &&StyledLine| l.spans.iter().filter(|s| !s.text.trim().is_empty()).count() > 2;
+        assert_eq!(code_lines.len(), per_block * 4 + 1);
+        assert!(code_lines[..per_block * 3].iter().all(highlighted));
+        assert!(
+            !code_lines[per_block * 3..per_block * 4]
+                .iter()
+                .any(highlighted)
+        );
+        // The last, small block still fits in the budget left.
+        assert!(highlighted(&code_lines[per_block * 4]));
+    }
+
+    /// Review 2.1.1 render-2: the time budget is per render and passed in.
+    #[test]
+    fn test_highlight_time_budget() {
+        let md = "```rust\nfn main() {}\n```\n";
+        let theme = Theme::dark();
+        let spans = |time| {
+            let options = RenderOptions {
+                highlight_time: time,
+                ..RenderOptions::plain(&theme)
+            };
+            let lines = render_with(md, 80, &NoopRenderer, options);
+            lines
+                .iter()
+                .find(|l| l.plain_text().contains("fn main"))
+                .map(|l| l.spans.iter().filter(|s| !s.text.trim().is_empty()).count())
+                .unwrap()
+        };
+        assert!(spans(None) > 2, "highlighted");
+        assert!(spans(Some(std::time::Duration::from_secs(3600))) > 2);
+        assert!(
+            spans(Some(std::time::Duration::ZERO)) <= 2,
+            "out of time: plain"
+        );
+    }
+
+    #[test]
+    fn test_html_tag_after_bracket_text_still_parsed() {
+        let lines = html_to_lines("a < b <br> c <x <kbd>k</kbd> 1<2", &Theme::dark());
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        assert_eq!(text, vec!["a < b".to_owned(), "c k 1<2".to_owned()]);
     }
 
     #[test]
@@ -2640,6 +2866,36 @@ mod tests {
             !text.contains("flow"),
             "Rust code should not be detected as flow"
         );
+    }
+
+    /// Review mermaid-3: indented code blocks and irb/Haskell code stay code,
+    /// with every arrow and line kept.
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_code_lookalikes_stay_plain_code() {
+        let renderer = crate::ascii_render::AsciiRenderer;
+        let irb = "irb> 1 + 1\n=> 2\nirb> [1, 2].sum\n=> 3\nirb> \"a\" * 2\n=> \"aa\"";
+        let haskell = "mapM_\n  :: (Foldable t, Monad m)\n  => (a -> m b)\n  -> t a\n  -> m ()";
+        let flow = "Login flow\n    → getIdToken()\n    → Bearer token\n    → API call";
+        let fenced = |code: &str| format!("```\n{code}\n```\n");
+        let indented = |code: &str| {
+            code.lines().fold(String::new(), |mut md, l| {
+                md.push_str("    ");
+                md.push_str(l);
+                md.push('\n');
+                md
+            })
+        };
+        for md in [fenced(irb), fenced(haskell), indented(flow), indented(irb)] {
+            let text = doc_plain_text(&super::render(&md, 80, &renderer));
+            assert!(!text.contains('▼'), "not a flow: {text}");
+            for line in md.lines() {
+                let line = line.trim();
+                if !line.starts_with("```") {
+                    assert!(text.contains(line), "{line:?} kept in {text}");
+                }
+            }
+        }
     }
 
     #[cfg(feature = "ascii")]

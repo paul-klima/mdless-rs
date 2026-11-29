@@ -138,8 +138,9 @@ Known limitations:
   arrow-flow boxes are drawn by mdless-rs and stay aligned.
 - figurehead may shorten edge labels in `LR` flowcharts, overlap labels on
   edges that converge on one node, and route back-edges awkwardly.
-- Sequence `loop`/`alt`/`opt`/`par`/`rect` blocks, `activate` and
-  `autonumber` are ignored (their messages are still drawn).
+- Sequence diagrams with `loop`/`alt`/`opt`/`par`/`critical`/`break`/`rect`/`box`
+  blocks or `autonumber` are shown as code (figurehead would drop them);
+  `activate`/`deactivate` are ignored.
 - Class and state diagrams and git graphs are not checked for content that
   figurehead silently drops.
 - Labels with nested brackets inside quotes (`A["f(x)"]`) are not supported.
@@ -147,10 +148,15 @@ Known limitations:
 
 ### Arrow-flow
 
-An **untagged** fenced code block that looks like a step list is drawn as a
-vertical chain of boxes. It needs a title line followed by at least three
-lines that start with an arrow (`→`, `->`, `=>`, `==>` or `-->`), and the
-arrow lines must not contain `{`, `}` or `;` (so ordinary code is left alone):
+A **fenced** code block without a language tag that looks like a step list is
+drawn as a vertical chain of boxes (indented code blocks always stay code). It
+needs a title (lines before the first arrow are joined into it) followed by at
+least three lines that start with an arrow (`→`, `->`, `=>`, `==>` or `-->`).
+After the first arrow, any other line must be a continuation, indented deeper
+than the arrow line above it. Step lines must not contain `{`, `}` or `;`. A
+title that looks like code or a prompt (a spaced ` :: ` as in `name :: Type`,
+or a first word such as `$`, `#`, `irb>`, `>>`) is left alone, so irb
+transcripts and type signatures stay code; `Auth::login flow` is fine:
 
 ````markdown
 ```
@@ -237,7 +243,7 @@ Try it with the sample bundle: `mdless-rs samples/okf`.
 
 | Theme | Description |
 |-------|-------------|
-| `auto` (default) | Asks the terminal for its background and foreground (OSC 11/10, about 100 ms timeout, only when stdin and stdout are terminals) and derives the palette from them. If the terminal does not answer: `COLORFGBG`, then dark. On a 16-colour terminal: `ansi`. |
+| `auto` (default) | Asks the terminal for its background and foreground (OSC 11/10, up to 400 ms, when stdout is a terminal — stdin may be piped; late answers are ignored) and derives the palette from them. If the terminal does not answer: `COLORFGBG`, then dark. On a 16-colour terminal: `ansi`. |
 | `dark` | Calm palette for dark backgrounds |
 | `light` | Calm palette for light backgrounds |
 | `ansi` | Only the 16 ANSI colours, so it follows your terminal's own colour scheme |
@@ -326,7 +332,12 @@ under `nice -n 10`; use `make NICE= <target>` to run at normal priority.
 
 ## Security
 
-The current security, robustness and performance review is [docs/review/05-security-robustness-performance.md](docs/review/05-security-robustness-performance.md). The original v0.1 audit is kept in [docs/security/](docs/security/2026-03-14-security-audit-v0.1.md).
+Documents are untrusted input. Control, bidi and zero-width characters are
+stripped before anything reaches the terminal; OSC 8 hyperlinks only carry
+`http`, `https`, `mailto`, `ftp` and `file` targets; links are followed only
+inside the document's OKF bundle (`..` and symlinks are resolved first); input
+is capped at 100 MiB and Mermaid sources at 64 KiB / 2000 lines. Open security
+work is tracked in the [backlog](docs/backlog.md).
 
 ## License
 

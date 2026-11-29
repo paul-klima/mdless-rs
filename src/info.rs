@@ -60,7 +60,10 @@ const fn yes_no(b: bool) -> &'static str {
 
 fn query_text(colors: ColorQuery, bg: bool) -> String {
     match colors {
-        ColorQuery::NotAsked => "not asked (needs a terminal on stdin and stdout)".to_owned(),
+        ColorQuery::NotAsked => {
+            "not asked (needs a terminal on stdout with colours on and more than 16 colours)"
+                .to_owned()
+        }
         ColorQuery::NoAnswer => "no answer".to_owned(),
         ColorQuery::Answered { bg: b, fg: f } => {
             let (c, osc) = if bg { (b, 11) } else { (f, 10) };
