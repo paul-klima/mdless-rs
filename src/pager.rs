@@ -1425,10 +1425,17 @@ impl Pager {
         let (markdown, changed) = match page.source {
             PageSource::Text(text) => (text, false),
             PageSource::File { len } => {
-                let read = page.path.as_deref().map_or_else(
-                    || Err(anyhow::anyhow!("no path")),
-                    crate::source::read_document,
-                );
+                // Checked again as when following a link: the path may now
+                // lead elsewhere (a symlink out of the bundle).
+                let read = page
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("no path"))
+                    .and_then(|path| {
+                        crate::links::recheck(path, page.bundle_root.as_deref())
+                            .map_err(|why| anyhow::anyhow!("{}: {why}", page.display_name))
+                    })
+                    .and_then(|real| crate::source::read_document(&real));
                 match read {
                     Ok(source) => {
                         let changed = source.text.len() != len;
@@ -2384,6 +2391,36 @@ mod tests {
         assert!(p.message.as_deref().unwrap().contains("changed"));
         assert!(p.scroll_offset <= p.max_scroll());
         assert_eq!(p.selected, None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_back_rechecks_the_bundle_boundary() {
+        // A page on the back stack swapped for a symlink out of the bundle
+        // is not shown: Back checks it as following a link would.
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        select_link(&mut p, "tables/");
+        p.handle_action(&Action::FollowLink);
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        let outside = b.parent().unwrap().join("outside.md");
+        std::fs::remove_file(b.join("tables/index.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, b.join("tables/index.md")).unwrap();
+
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        assert!(!p.markdown.contains("# Outside"));
+        let msg = p.message.clone().unwrap();
+        assert!(msg.contains("outside the bundle"), "{msg}");
+        assert_eq!(p.history.len(), 1);
+        // A directory in its place is no document either.
+        std::fs::remove_file(b.join("index.md")).unwrap();
+        std::fs::create_dir(b.join("index.md")).unwrap();
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        assert!(p.history.is_empty());
     }
 
     #[test]

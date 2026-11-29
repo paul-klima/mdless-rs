@@ -104,16 +104,36 @@ fn resolve_url(current: Option<&Path>, url: &str, root: Option<&Path>) -> Resolv
     let Ok(path) = candidate.canonicalize() else {
         return Resolved::Missing;
     };
-    if let Some(root) = root {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        if !path.starts_with(&root) {
-            return Resolved::Outside;
-        }
+    if !within_root(&path, root) {
+        return Resolved::Outside;
     }
     if !path.is_file() || !is_markdown(&path) {
         return Resolved::NotMarkdown;
     }
     Resolved::Doc { path, fragment }
+}
+
+/// Whether the canonical `path` lies inside the bundle `root` (always
+/// true outside a bundle).
+fn within_root(path: &Path, root: Option<&Path>) -> bool {
+    root.is_none_or(|root| {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        path.starts_with(&root)
+    })
+}
+
+/// Check a document again before showing it from the back stack: where
+/// `path` leads now (symlinks followed) must still be a file inside the
+/// bundle `root`. Returns that real path.
+pub fn recheck(path: &Path, root: Option<&Path>) -> Result<PathBuf, &'static str> {
+    let real = path.canonicalize().map_err(|_| "not found")?;
+    if !within_root(&real, root) {
+        return Err("outside the bundle");
+    }
+    if !real.is_file() {
+        return Err("not a file");
+    }
+    Ok(real)
 }
 
 /// `scheme:` per RFC 3986 (a letter, then letters, digits, `+`, `-`, `.`).
