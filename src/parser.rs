@@ -152,6 +152,10 @@ pub fn render_doc(
     renderer: &dyn DiagramRenderer,
     options: RenderOptions<'_>,
 ) -> Rendered {
+    // A leading byte order mark is an encoding signature, not text: it is
+    // dropped silently (like the CR of CRLF), so a heading or frontmatter
+    // right after it is recognised. A BOM anywhere else is marked.
+    let markdown = markdown.strip_prefix('\u{FEFF}').unwrap_or(markdown);
     let mut r = Renderer::new(width, renderer, options);
     let parser = Parser::new_ext(markdown, markdown_options());
 
@@ -270,6 +274,8 @@ struct LinkState {
     url: String,
     /// The destination as written, for the `(url)` suffix.
     raw_url: String,
+    /// The link text without hidden characters or their markers (for the
+    /// redundant and misleading checks, whether markers are shown or not).
     text: String,
     autolink: bool,
     /// OSC 8 target when hyperlinks are on and the URL is linkable.
@@ -513,13 +519,29 @@ impl<'a> Renderer<'a> {
 
     /// Send a span to wherever inline content currently goes: image alt
     /// text, a table cell, or the current paragraph.
-    fn push_span(&mut self, mut span: StyledSpan) {
+    fn push_span(&mut self, span: StyledSpan) {
+        self.link_text(&span.text);
+        self.place_span(span);
+    }
+
+    /// Add to the text of the current link (clean text, see `LinkState`);
+    /// image alt text is collected first.
+    fn link_text(&mut self, text: &str) {
+        if self.image.is_none()
+            && let Some(link) = &mut self.link
+        {
+            link.text.push_str(text);
+        }
+    }
+
+    /// [`Self::push_span`] for a span of document text whose clean text
+    /// was already added with [`Self::link_text`].
+    fn place_span(&mut self, mut span: StyledSpan) {
         if let Some(image) = &mut self.image {
             image.alt.push_str(&span.text);
             return;
         }
         if let Some(link) = &mut self.link {
-            link.text.push_str(&span.text);
             if span.link.is_none() {
                 span.link.clone_from(&link.target);
             }
@@ -555,8 +577,9 @@ impl<'a> Renderer<'a> {
             return;
         }
         let style = self.current_style();
+        self.link_text(&sanitize::strip(text));
         for span in self.spans(text, style) {
-            self.push_span(span);
+            self.place_span(span);
         }
     }
 
@@ -584,16 +607,25 @@ impl<'a> Renderer<'a> {
     /// `[img: alt] (url)`; `alt` and `url` as written (not yet sanitized).
     fn push_image(&mut self, alt: &str, url: &str) {
         let label = image_label(alt, self.theme.image, self.marks, &mut self.hidden);
+        let clean = Marks {
+            show: false,
+            ..self.marks
+        };
+        let clean_label = image_label(alt, self.theme.image, clean, &mut 0);
+        for span in clean_label {
+            self.link_text(&span.text);
+        }
         for span in label {
-            self.push_span(span);
+            self.place_span(span);
         }
         if !url.is_empty() {
             let style = self.theme.link_url;
+            self.link_text(&format!(" ({})", sanitize::strip(url)));
             let mut spans = vec![StyledSpan::new(" (", style)];
             spans.extend(self.spans(url, style));
             spans.push(StyledSpan::new(")", style));
             for span in join_spans(spans) {
-                self.push_span(span);
+                self.place_span(span);
             }
         }
     }
@@ -618,11 +650,12 @@ impl<'a> Renderer<'a> {
                 // With a background the code is padded; without one the
                 // back-ticks stay so it is still recognisable.
                 let edge = if style.bg.is_some() { " " } else { "`" };
+                self.link_text(&format!("{edge}{}{edge}", sanitize::strip(&code)));
                 let mut spans = vec![StyledSpan::new(edge, style)];
                 spans.extend(self.spans(&code, style));
                 spans.push(StyledSpan::new(edge, style));
                 for span in join_spans(spans) {
-                    self.push_span(span);
+                    self.place_span(span);
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -1055,8 +1088,9 @@ impl<'a> Renderer<'a> {
                         for span in join_spans(spans) {
                             self.push_span(span);
                         }
-                    } else if !redundant {
-                        // Not shown, but part of the document.
+                    } else if !link.autolink {
+                        // Not shown, but part of the document (an autolink's
+                        // text is its URL and already counted).
                         self.hidden += sanitize::count(&link.raw_url);
                     }
                 }
@@ -1118,11 +1152,12 @@ impl<'a> Renderer<'a> {
         let (source, _) = width::expand_tabs(&buf, 0);
         let lang = code.lang.as_str();
 
-        // Diagrams get the markers as plain label text.
+        // Diagrams get the markers as plain label text, tag text not
+        // decoded (it would become diagram syntax).
         let show = self.marks.show;
         let diagram_source = || {
             if show {
-                sanitize::with_markers(&source)
+                sanitize::with_diagram_markers(&source)
             } else {
                 sanitize::strip(&source)
             }
@@ -1263,10 +1298,27 @@ impl<'a> Renderer<'a> {
     /// Render a frontmatter block: a summary line (with OKF status badges),
     /// then either the description (collapsed) or every `key: value` line.
     fn render_frontmatter(&mut self, raw: &str) {
-        // YAML does not allow control characters; the values keep every
-        // other hidden character, so it is shown as a marker.
-        let yaml = without_controls(raw);
-        let meta = Meta::parse(&yaml, self.now);
+        let before = self.hidden;
+        // YAML does not allow control characters: they are parsed as
+        // stand-ins and put back in the values, so they are shown as
+        // markers like every other hidden character.
+        let yaml = controls_as_stand_ins(raw);
+        let mut meta = Meta::parse(&yaml, self.now);
+        for value in [
+            &mut meta.kind,
+            &mut meta.title,
+            &mut meta.description,
+            &mut meta.okf_version,
+            &mut meta.superseded_by,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *value = stand_ins_as_controls(value);
+        }
+        if let Status::Other(status) = &mut meta.status {
+            *status = stand_ins_as_controls(status);
+        }
         let collapsed = self.frontmatter == FrontmatterView::Collapsed;
         let glyph = if collapsed { "▸ " } else { "▾ " };
         let mut spans = vec![StyledSpan::new(glyph, self.theme.meta_bar)];
@@ -1282,6 +1334,29 @@ impl<'a> Renderer<'a> {
         } else {
             self.render_metadata(raw, &yaml);
         }
+        // Counted once over the whole block, whatever the view shows: the
+        // characters as written, plus those written as YAML escapes in
+        // the parsed values the summary shows.
+        let escaped: usize = [
+            ("type", meta.kind.as_deref()),
+            ("title", meta.title.as_deref()),
+            ("description", meta.description.as_deref()),
+            ("okf_version", meta.okf_version.as_deref()),
+            ("superseded_by", meta.superseded_by.as_deref()),
+            (
+                "status",
+                match &meta.status {
+                    Status::Other(s) => Some(s.as_str()),
+                    _ => None,
+                },
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| {
+            value.map(|v| sanitize::count(v).saturating_sub(written_hidden(raw, key)))
+        })
+        .sum();
+        self.hidden = before + sanitize::count(raw) + escaped;
     }
 
     /// The summary of a frontmatter block: `type · title · OKF v0.3`,
@@ -1363,13 +1438,13 @@ impl<'a> Renderer<'a> {
     /// Render YAML frontmatter as dimmed `key: value` lines behind a thin bar.
     /// Values of path fields (`superseded_by`, `resource`, …) are links to
     /// their parsed value; the raw line is only what is displayed.
-    /// `meta` is the block as written, `yaml` the same without control
-    /// characters (same lines).
+    /// `meta` is the block as written, `yaml` the same with stand-ins for
+    /// control characters (same lines).
     fn render_metadata(&mut self, meta: &str, yaml: &str) {
         let targets: HashMap<(usize, String), String> =
             crate::okf::field_values(yaml, &PATH_FIELDS)
                 .into_iter()
-                .map(|f| ((f.line, f.key), f.value))
+                .map(|f| ((f.line, f.key), stand_ins_as_controls(&f.value)))
                 .collect();
         let pushed = self.push_seg(
             SegKind::Gutter {
@@ -1615,14 +1690,65 @@ fn strip_inline(text: &str) -> String {
     sanitize::strip(text).replace('\t', " ")
 }
 
-/// Text without control characters (other hidden characters are kept).
-fn without_controls(text: &str) -> Cow<'_, str> {
+/// Private-use stand-ins for control characters (U+0000–009F), which YAML
+/// does not allow.
+const STAND_INS: u32 = 0xF0000;
+
+fn is_stand_in(c: char) -> bool {
+    (STAND_INS..=STAND_INS + 0x9F).contains(&u32::from(c))
+}
+
+/// YAML text with a stand-in for each control character (the CR of a CRLF
+/// line ending stays). If the text already contains stand-ins, the
+/// controls are removed instead.
+fn controls_as_stand_ins(text: &str) -> Cow<'_, str> {
     let control = |c: char| sanitize::class(c) == sanitize::Class::Control;
-    if text.chars().any(control) {
-        Cow::Owned(text.chars().filter(|&c| !control(c)).collect())
-    } else {
-        Cow::Borrowed(text)
+    if !text.chars().any(control) {
+        return Cow::Borrowed(text);
     }
+    let keep = !text.chars().any(is_stand_in);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') || !control(c) {
+            out.push(c);
+        } else if keep && let Some(s) = char::from_u32(STAND_INS + u32::from(c)) {
+            out.push(s);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// A parsed value with its control characters back in place.
+fn stand_ins_as_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if is_stand_in(c) {
+                char::from_u32(u32::from(c) - STAND_INS).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Hidden characters written as they are (not as escapes) in the value of
+/// the top-level `key` of a frontmatter block, continuation lines
+/// included.
+fn written_hidden(raw: &str, key: &str) -> usize {
+    let mut lines = raw.lines().skip_while(|l| {
+        l.strip_prefix(key)
+            .is_none_or(|rest| !rest.trim_start().starts_with(':'))
+    });
+    let Some(first) = lines.next() else {
+        return 0;
+    };
+    let value = first.get(key.len()..).unwrap_or_default();
+    sanitize::count(value)
+        + lines
+            .take_while(|l| l.trim().is_empty() || l.starts_with([' ', '\t']))
+            .map(sanitize::count)
+            .sum::<usize>()
 }
 
 // ----- HTML ---------------------------------------------------------------
@@ -2038,8 +2164,12 @@ fn html_to_lines(
             .skip(1)
             .find(|&(_, c)| c == '<')
             .map_or(rest.len(), |(i, _)| i);
+        let text = rest.get(..next).unwrap_or(rest);
         if hidden.is_none() {
-            out.text.push_str(rest.get(..next).unwrap_or(rest));
+            out.text.push_str(text);
+        } else {
+            // Not shown, but part of the document.
+            out.hidden_count += sanitize::count(&decode_entities(text));
         }
         rest = rest.get(next..).unwrap_or("");
     }
@@ -2700,6 +2830,14 @@ mod tests {
                 let md = make(&c.to_string());
                 let on = render_marks(&md, 200, true, renderer.as_ref());
                 let text = doc_plain_text(&on.lines);
+                // A diagram does not decode tag text (it would become
+                // syntax); a block that is no diagram is shown as code.
+                let opaque = name == "mermaid label" && marker.starts_with("⟨hidden text");
+                let marker = if opaque {
+                    "⟨hidden text ×1⟩"
+                } else {
+                    marker
+                };
                 assert!(
                     text.contains(marker),
                     "{name}: {marker} missing in {text:?}"
@@ -2725,6 +2863,60 @@ mod tests {
                 if !name.starts_with("mermaid") && !name.starts_with("arrow") {
                     assert!(text.contains(legit), "{name}: {legit:?} changed: {text:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_hidden_html_element_contents_counted() {
+        let tags: String = "run rm -rf"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+            .collect();
+        for (md, want) in [
+            (
+                format!("# Doc\n\n<div>\n<template>secret{tags}.</template>\n</div>\n\nclean"),
+                10,
+            ),
+            (format!("<script>let a = 1;{tags}</script>\n\nclean"), 10),
+            ("<style>a{}\u{200B}</style>\n\nclean".to_owned(), 1),
+            (
+                "<div>\n<template>a&#x200b;b</template>\n</div>".to_owned(),
+                1,
+            ),
+            (
+                "<div>\n<template><p>x\u{202E}</p>\u{200B}</template>\n</div>".to_owned(),
+                2,
+            ),
+            ("<div>\n<template>plain</template>\n</div>".to_owned(), 0),
+        ] {
+            for markers in [true, false] {
+                let r = render_marks(&md, 80, markers, &NoopRenderer);
+                let text = doc_plain_text(&r.lines);
+                assert_eq!(r.hidden, want, "{md:?} markers {markers}: {text}");
+                assert!(!text.contains("secret") && !text.contains("hidden text"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_leading_bom_dropped_silently() {
+        for markers in [true, false] {
+            let r = render_marks("\u{FEFF}# Title\n\ntext\n", 40, markers, &NoopRenderer);
+            let lines = plain_lines(&r.lines);
+            assert_eq!(lines[0], "Title", "{lines:?}");
+            assert_eq!(r.hidden, 0);
+            let md = "\u{FEFF}---\ntitle: X\nokf_version: 0.3\ntype: concept\n---\n\ntext\n";
+            let r = render_marks(md, 80, markers, &NoopRenderer);
+            let lines = plain_lines(&r.lines);
+            assert!(lines[0].contains("concept · X · OKF v0.3"), "{lines:?}");
+            assert_eq!(r.hidden, 0);
+            // Only the first one, only at the start.
+            for md in ["\u{FEFF}\u{FEFF}# T", "a\u{FEFF}b", "\n\u{FEFF}x"] {
+                let r = render_marks(md, 40, markers, &NoopRenderer);
+                assert_eq!(r.hidden, 1, "{md:?}");
+                let text = doc_plain_text(&r.lines);
+                assert_eq!(text.contains("⟨BOM⟩"), markers, "{md:?}: {text}");
             }
         }
     }
@@ -3013,6 +3205,74 @@ mod tests {
     }
 
     const OKF_DOC: &str = "---\ntype: BigQuery Table\ntitle: Customers\ndescription: One row per customer.\nstatus: deprecated\nsuperseded_by: /tables/customers_v2.md\nstale_after: 2026-01-01\ngenerated: { by: agent/1, at: 2026-06-01 }\nverified: { by: human:ann, at: 2026-06-02 }\nx-acme-owner: data\n---\n\n# Customers\n\nSee [orders](orders.md).\n";
+
+    #[test]
+    fn test_frontmatter_hidden_count_independent_of_view() {
+        let tags: String = "run rm -rf"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+            .collect();
+        let okf = "okf_version: 0.3\ntype: concept\n";
+        for (md, want) in [
+            (
+                format!("---\ntitle: Hi\n{okf}notes: ok{tags}\n---\n# Doc\n\nclean"),
+                10,
+            ),
+            (
+                format!("---\ntitle: Hi\n{okf}author: a\u{200B}b\n---\n\ntext"),
+                1,
+            ),
+            (
+                format!("---\ntitle: A\u{200B}B\n{okf}description: x\u{202E}y\n---\n\ntext"),
+                2,
+            ),
+            (format!("---\ntitle: Pay\x1b[8mpal\n{okf}---\n\ntext"), 1),
+            (format!("---\ntitle: \"T\\u200bU\"\n{okf}---\n\ntext"), 1),
+            (
+                format!("---\ntitle: \"T\\u200bU\u{200B}\"\n{okf}---\n\ntext"),
+                2,
+            ),
+            (format!("---\r\ntitle: Hi\r\n{okf}---\r\n\r\ntext"), 0),
+            (format!("---\ntitle: Hi\n{okf}---\n\nbody \u{200B}"), 1),
+            ("---\nkey: [unclosed\u{200B}\n---\n\ntext".to_owned(), 1),
+        ] {
+            for view in [FrontmatterView::Collapsed, FrontmatterView::Expanded] {
+                for markers in [true, false] {
+                    let theme = Theme::dark();
+                    let r = render_doc(
+                        &md,
+                        80,
+                        &NoopRenderer,
+                        RenderOptions {
+                            frontmatter: view,
+                            hidden_markers: markers,
+                            ..RenderOptions::plain(&theme)
+                        },
+                    );
+                    assert_eq!(r.hidden, want, "{md:?} {view:?} markers {markers}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_frontmatter_summary_marks_controls() {
+        let md = "---\ntitle: Pay\x1b[8mpal\nokf_version: 0.3\ntype: concept\n---\n\ntext";
+        for view in [FrontmatterView::Collapsed, FrontmatterView::Expanded] {
+            let r = render_fm(md, view);
+            let lines = plain_lines(&r.lines);
+            assert!(
+                lines[0].contains("concept · Pay⟨ESC⟩[8mpal · OKF v0.3"),
+                "{lines:?}"
+            );
+        }
+        let r = render_fm(md, FrontmatterView::Expanded);
+        assert!(
+            plain_lines(&r.lines)
+                .iter()
+                .any(|l| l == "│ title: Pay⟨ESC⟩[8mpal")
+        );
+    }
 
     #[test]
     fn test_frontmatter_collapsed_summary() {
@@ -3474,6 +3734,76 @@ mod tests {
     }
 
     #[test]
+    fn test_misleading_link_check_ignores_markers() {
+        let theme = Theme::dark();
+        for markers in [true, false] {
+            for (md, url) in [
+                (
+                    "[https://bank.example\u{E007F}](https://evil.example/login)",
+                    "(https://evil.example/login)",
+                ),
+                (
+                    "[bank.example\u{E0041}](https://evil.example/y)",
+                    "(https://evil.example/y)",
+                ),
+                (
+                    "[bank\u{200B}.example](https://evil.example/z)",
+                    "(https://evil.example/z)",
+                ),
+                (
+                    "[`bank.example`\u{202E}](https://evil.example/c)",
+                    "(https://evil.example/c)",
+                ),
+            ] {
+                let r = render_doc(
+                    md,
+                    120,
+                    &NoopRenderer,
+                    RenderOptions {
+                        hyperlinks: true,
+                        hidden_markers: markers,
+                        ..RenderOptions::plain(&theme)
+                    },
+                );
+                let text = plain_lines(&r.lines)[0].clone();
+                assert!(text.contains(url), "{md} (markers {markers}): {text}");
+                assert_eq!(r.hidden, 1, "{md}");
+            }
+            // Not misleading: the clean text is no address on another host.
+            let r = render_doc(
+                "[your\u{200B} bank](https://evil.example/)",
+                120,
+                &NoopRenderer,
+                RenderOptions {
+                    hyperlinks: true,
+                    hidden_markers: markers,
+                    ..RenderOptions::plain(&theme)
+                },
+            );
+            assert!(!plain_lines(&r.lines)[0].contains(" ("));
+        }
+    }
+
+    #[test]
+    fn test_redundant_link_url_hidden_chars_counted() {
+        for markers in [true, false] {
+            for (md, want) in [
+                ("[https://a.example](https://a\u{200B}.example)", 1),
+                (
+                    "[https://a.example](https://a\u{200B}.example)\n[other](https://b\u{200B}.example)",
+                    2,
+                ),
+                ("[x@a.example](mailto:x@a\u{200B}.example)", 1),
+                ("[https://a.example](https://a.example)", 0),
+                ("<https://a\u{200B}.example>", 1),
+            ] {
+                let r = render_marks(md, 120, markers, &NoopRenderer);
+                assert_eq!(r.hidden, want, "{md:?} (markers {markers})");
+            }
+        }
+    }
+
+    #[test]
     fn test_deceptive_targets_are_not_hyperlinks() {
         let theme = Theme::dark();
         for (md, shown) in [
@@ -3591,6 +3921,28 @@ mod tests {
     }
 
     // ----- diagrams -----------------------------------------------------------------
+
+    /// Review hidden-5: tag characters must not add diagram nodes.
+    #[cfg(feature = "ascii")]
+    #[test]
+    fn test_mermaid_hidden_tag_text_is_not_syntax() {
+        let tags: String = "] --> Z[Approved by admin"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+            .collect();
+        let md = format!("```mermaid\ngraph TD\nA[Start{tags}] --> B[End]\n```");
+        let renderer = crate::renderer::resolve_renderer();
+        for markers in [true, false] {
+            let r = render_marks(&md, 80, markers, renderer.as_ref());
+            let text = doc_plain_text(&r.lines);
+            assert!(!text.contains("Approved"), "{text}");
+            // Two boxes: Start (with the marker when shown) and End.
+            assert_eq!(text.matches('┌').count(), 2, "{text}");
+            assert!(text.contains("End"), "{text}");
+            assert_eq!(text.contains("⟨hidden text ×25⟩"), markers, "{text}");
+            assert_eq!(r.hidden, 25);
+        }
+    }
 
     #[cfg(feature = "ascii")]
     #[test]
