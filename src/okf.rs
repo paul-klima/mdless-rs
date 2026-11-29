@@ -473,9 +473,11 @@ fn date_days(s: &str) -> Option<i64> {
 /// The root of the OKF bundle containing `file`: the nearest ancestor
 /// directory whose `index.md` declares `okf_version`.
 ///
-/// Fails closed: an `index.md` that might declare it (too large or
-/// unreadable) also marks a root, so link following never leaves a bundle
-/// because detection could not tell.
+/// Fails closed: an `index.md` that might declare it (one that cannot be
+/// opened or read, or whose frontmatter is too large to check) also marks a
+/// root, so link following never leaves a bundle because detection could
+/// not tell. A missing `index.md` and one that is not a regular file (a
+/// FIFO or device, which is never opened) mark none.
 pub fn find_bundle_root(file: &Path) -> Option<PathBuf> {
     let file = file.canonicalize().ok()?;
     file.ancestors()
@@ -486,9 +488,19 @@ pub fn find_bundle_root(file: &Path) -> Option<PathBuf> {
 
 fn declares_okf_version(index: &Path) -> bool {
     // Only regular files: a FIFO or a symlink to /dev/tty would block (and
-    // the pager does not open them through links either).
-    let Ok(file) = crate::source::open_regular(index) else {
-        return false;
+    // the pager does not open them through links either), so those and a
+    // missing index.md mark no root. One that exists but cannot be opened
+    // (permissions, a symlink loop) might declare it: fail closed.
+    let file = match crate::source::open_regular(index) {
+        Ok(file) => file,
+        Err(err) => {
+            return !matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::InvalidInput
+            );
+        }
     };
     match crate::source::read_limited(file) {
         Ok((text, false)) => text_declares_okf_version(&text),
@@ -808,6 +820,31 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_bundle_root_unopenable_index_is_a_root() {
+        use std::os::unix::fs::PermissionsExt;
+        // An index.md that exists but cannot be opened might declare
+        // okf_version: fail closed.
+        let dir = crate::source::test_dir("okf-root-unopenable");
+        std::fs::create_dir_all(dir.join("b/sub")).unwrap();
+        std::fs::write(dir.join("b/sub/x.md"), "# X\n").unwrap();
+        let index = dir.join("b/index.md");
+        std::fs::write(&index, "---\nokf_version: \"0.3\"\n---\n").unwrap();
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let root = find_bundle_root(&dir.join("b/sub/x.md"));
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(root, Some(dir.join("b")));
+        // A symlink loop cannot be opened either.
+        std::fs::remove_file(&index).unwrap();
+        std::os::unix::fs::symlink("index.md", &index).unwrap();
+        assert_eq!(find_bundle_root(&dir.join("b/sub/x.md")), Some(dir.join("b")));
+        // A missing one (or a dangling symlink) is no root.
+        std::fs::remove_file(&index).unwrap();
+        std::os::unix::fs::symlink("gone.md", &index).unwrap();
+        assert_eq!(find_bundle_root(&dir.join("b/sub/x.md")), None);
     }
 
     #[cfg(unix)]
