@@ -320,7 +320,8 @@ Search is **literal** (not a regex) and **smart-case**: it ignores case unless t
 ## Development
 
 ```sh
-make ci        # the quality gate: fmt check, clippy --all-targets and tests for both feature sets
+make ci        # the quality gate: fmt check, clippy --all-targets and tests for both feature sets, MSRV check
+make msrv      # cargo check with the rust-version toolchain (skipped if it is not installed)
 make test      # cargo test, with and without --features ascii
 make lint      # clippy --all-targets -D warnings, with and without --features ascii
 make release   # make ci, then make build

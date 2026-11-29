@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The `auto` theme decides between dark and light from the terminal's own
+  text colour instead of a fixed background threshold, so code stays readable
+  on mid-grey backgrounds with dark text (contrast was 1.1–1.6:1). Syntax
+  tokens get a 3:1 contrast floor against the code panel, and every theme
+  role is checked against the background it is drawn on (inline code, status
+  bar, search matches).
+- `--info` names the real reason when the terminal's colours were not asked
+  (NO_COLOR, 16 colours, no terminal) and shows whether `auto` resolved to
+  dark or light; `--list-themes` always asks the terminal.
+- CI also runs on `develop` and release branches, including the MSRV job,
+  plus a report-only `cargo audit` job; `make msrv` (part of `make ci`) checks
+  the minimum Rust version when that toolchain is installed.
+- The help overlay's keys are tested against the key bindings and `--help`.
+
+### Fixed
+
+- Link following can no longer leave an OKF bundle whose `index.md`
+  frontmatter has trailing whitespace on the opening `---` or is larger than
+  64 KiB: bundle roots are detected by the same rules used to display
+  frontmatter, and an `index.md` that cannot be checked counts as a root.
+- Relative links in a file opened through a symlink resolve from the
+  symlink's target.
+- The frontmatter summary shows numbers as written (`title: 007`,
+  `okf_version: 1.0`).
+- In the expanded frontmatter view, `superseded_by`, `resource` and
+  `computation` links follow the parsed YAML value; comments, quotes and
+  block scalars no longer break them.
+
 ## [2.1.1] - 2026-11-29
 
 ### Changed

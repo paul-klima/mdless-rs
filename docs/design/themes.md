@@ -95,15 +95,17 @@ The renderer never uses colours directly, only roles:
 
 ### Adaptive derivation (`auto` with a known bg and fg)
 
-Let `mix(a, b, t)` be linear interpolation in sRGB, and `L` the relative luminance (WCAG). Dark mode is `L(bg) < 0.5`.
+Let `mix(a, b, t)` be linear interpolation in sRGB, and `L` the relative luminance (WCAG). Dark mode is `L(fg) > L(bg)`: the terminal's text is lighter than its background; when the two are about equal, `L(bg) < 0.179` (since 2.2.0; before it was `L(bg) < 0.5`, which made code unreadable on mid-grey backgrounds with dark text).
 
 - `muted = mix(bg, fg, 0.62)`, `subtle = mix(bg, fg, 0.30)`, `rule = mix(bg, fg, 0.20)`
 - `code_bg = mix(bg, fg, 0.06)` (dark) / `0.045` (light); `inline_code_bg = mix(bg, fg, 0.10)`
 - `status bg = mix(bg, fg, 0.08)`
 - `accent`: hue 212°, saturation 0.38. Lightness is searched so that the contrast against bg is ≥ 4.5:1 and as close to 5:1 as possible.
-- `code_fg`: hue 35° (warm sand), saturation 0.35, same contrast rule.
+- `code_fg`: hue 35° (warm sand), saturation 0.35, same contrast rule, readable on both `bg` and `inline_code_bg`.
+- The status bar's muted and subtle tones are mixed from the status bar background, not the page.
 - Alerts: note = accent, tip hue 145°, important hue 270°, warning hue 40°, caution hue 0°; all at saturation 0.35 with the contrast rule.
-- `search_match bg = mix(bg, code_fg, 0.28)`, `search_current bg = code_fg` with fg = bg.
+- `search_match bg = mix(bg, code_fg, 0.28)`, `search_current bg = code_fg` with fg = bg; a match switches to black or white text when the text colour would lose contrast on it.
+- Syntax tokens are mixed toward the text colour as before, then pulled further until each reaches 3:1 against the code panel.
 
 The fixed `dark`/`light` palettes are the same derivation applied to a reference bg/fg: dark `#1c1e22`/`#d4d7dc`, light `#fafafa`/`#2a2d33`.
 
