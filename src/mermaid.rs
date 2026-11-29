@@ -244,20 +244,28 @@ pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
 /// Returns `true` if the text has a title line followed by at least 3 lines
 /// whose first non-whitespace token is an arrow pattern (`→`, `->`, `=>`,
 /// `==>`, `-->`), where
-/// - every other non-blank line after the title is a continuation of the
+/// - the non-arrow lines before the first arrow continue the title (they
+///   are merged into it);
+/// - every non-arrow line after the first arrow is a continuation of the
 ///   step above it, i.e. indented deeper than that step's arrow line;
-/// - no line contains code-like characters (`{`, `}`, `;`);
+/// - no step line (arrow line or its continuation) contains code-like
+///   characters (`{`, `}`, `;`); the title may;
 /// - the title does not look like code or a prompt
 ///   ([`title_looks_like_code`]).
 ///
-/// irb transcripts (`=> value` lines) and Haskell signatures (leading
-/// `::`/`=>`/`->`) are therefore left as code (review mermaid-3).
+/// irb transcripts (`=> value` lines) and Haskell signatures (`::` as a
+/// word, leading `=>`/`->`) are therefore left as code (review mermaid-3).
 pub fn is_arrow_flow(source: &str) -> bool {
-    let mut lines = source.lines().filter(|l| !l.trim().is_empty());
-    let Some(title) = lines.next() else {
+    let mut lines = source.lines().filter(|l| !l.trim().is_empty()).peekable();
+    let Some(first) = lines.next() else {
         return false;
     };
-    if title_looks_like_code(title.trim()) || has_code_chars(title) {
+    let mut title = first.trim().to_owned();
+    while let Some(line) = lines.next_if(|l| !starts_with_arrow(l.trim_start())) {
+        title.push(' ');
+        title.push_str(line.trim());
+    }
+    if title_looks_like_code(&title) {
         return false;
     }
     let indent = |l: &str| l.len() - l.trim_start().len();
@@ -284,13 +292,15 @@ fn has_code_chars(line: &str) -> bool {
     line.contains(['{', '}', ';'])
 }
 
-/// Does an arrow-flow title look like code or a REPL/shell prompt? A type
-/// annotation (`::`), a title starting with an arrow, a first word that is
-/// a prompt (`$`, `#`, `%`, `...`, `λ`) or ends in `>` (`>`, `>>`, `>>>`,
-/// `irb>`, `pry(main)>`, `irb(main):001:0>`, `ghci>`).
+/// Does an arrow-flow title (continuation lines merged in) look like code
+/// or a REPL/shell prompt? A type annotation (`::` as a separate word, as
+/// in `name :: Type`; `Auth::login` is fine), a title starting with an
+/// arrow, a first word that is a prompt (`$`, `#`, `%`, `...`, `λ`) or ends
+/// in `>` (`>`, `>>`, `>>>`, `irb>`, `pry(main)>`, `irb(main):001:0>`,
+/// `ghci>`).
 fn title_looks_like_code(title: &str) -> bool {
     let first = title.split_whitespace().next().unwrap_or("");
-    title.contains("::")
+    title.split_whitespace().any(|w| w == "::")
         || starts_with_arrow(title)
         || matches!(first, "$" | "#" | "%" | "..." | "λ")
         || first.ends_with('>')
@@ -1961,6 +1971,41 @@ mod tests {
         assert!(is_arrow_flow(
             "Login flow\n    → getIdToken()\n        (cached)\n    → Bearer token\n    → API call"
         ));
+    }
+
+    /// Review 2.1.1 mermaid-2: step lists that rendered in 2.1.0.
+    #[test]
+    fn test_is_arrow_flow_accepts_2_1_0_titles() {
+        for (src, title) in [
+            (
+                "Auth::login flow\n\u{2192} check password\n\u{2192} issue token\n\u{2192} redirect",
+                "Auth::login flow",
+            ),
+            (
+                "UserService::create\n-> validate\n-> insert\n-> notify",
+                "UserService::create",
+            ),
+            ("Steps (fast; safe)\n-> a\n-> b\n-> c", "Steps (fast; safe)"),
+            (
+                "Request lifecycle\n(simplified)\n\u{2192} parse\n\u{2192} route\n\u{2192} respond",
+                "Request lifecycle (simplified)",
+            ),
+        ] {
+            assert!(is_arrow_flow(src), "{src}");
+            let steps = parse_arrow_flow(src).unwrap();
+            assert_eq!(steps[0], title);
+            assert_eq!(steps.len(), 4, "{src}");
+            assert!(
+                render_arrow_flow(src, 80, &test_styles()).is_some(),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_arrow_flow_step_lines_still_reject_code_chars() {
+        assert!(!is_arrow_flow("Steps\n-> a;\n-> b\n-> c"));
+        assert!(!is_arrow_flow("Steps\n-> a\n   b }\n-> c\n-> d"));
     }
 
     #[test]
