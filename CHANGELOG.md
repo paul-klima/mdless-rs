@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `docs/` is now an OKF v0.3 bundle: the themes and diagram-colours specs, two
+  decision records and a backlog (`docs/backlog.md`, replacing
+  `docs/review/TASKS.md`). Executed plans, obsolete specs, the 2026-11-10
+  review reports and the v0.1 security audit were removed (they remain in git
+  history).
+
 ### Fixed
 
 - The language label of a code panel is stripped of control, bidi and
@@ -109,7 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-Follow-up to the project review; see `docs/review/` for the review and `docs/review/TASKS.md` for task status.
+Follow-up to the project review (the reports and `TASKS.md` were in `docs/review/`; removed after 2.1.0, see git history).
 
 - Task-list checkboxes now appear on the correct item; nested lists are indented correctly, with a hanging indent and depth-dependent bullets.
 - Syntax-highlighted comments no longer bleed into the next line; the syntect sets are loaded once per process.
