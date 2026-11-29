@@ -8,7 +8,7 @@ use crossterm::style::StyledContent;
 
 use crate::cli::ThemeSource;
 use crate::style::{Output, SpanStyle};
-use crate::termcaps::{Caps, ColorQuery};
+use crate::termcaps::{Caps, ColorQuery, SkipReason};
 use crate::theme::{ColorDepth, Theme, ThemeName};
 
 /// Returns a list of compiled feature names.
@@ -47,7 +47,7 @@ fn gather_env_vars() -> Vec<(&'static str, String)> {
         .map(|&name| {
             let value = std::env::var(name).map_or_else(
                 |_| "(not set)".to_owned(),
-                |v| crate::pager::sanitize_for_display(&v),
+                |v| crate::sanitize::for_display(&v),
             );
             (name, value)
         })
@@ -60,9 +60,16 @@ const fn yes_no(b: bool) -> &'static str {
 
 fn query_text(colors: ColorQuery, bg: bool) -> String {
     match colors {
-        ColorQuery::NotAsked => {
-            "not asked (needs a terminal on stdout with colours on and more than 16 colours)"
-                .to_owned()
+        ColorQuery::NotAsked(reason) => {
+            let why = match reason {
+                SkipReason::NotNeeded => "the theme is not auto",
+                SkipReason::NoColor => "NO_COLOR is set",
+                SkipReason::Ansi16 => {
+                    "only 16 colours; COLORTERM=truecolor or a 256-colour TERM enables it"
+                }
+                SkipReason::NotTty => "stdout is not a terminal",
+            };
+            format!("not asked ({why})")
         }
         ColorQuery::NoAnswer => "no answer".to_owned(),
         ColorQuery::Answered { bg: b, fg: f } => {
@@ -81,15 +88,29 @@ const fn source_text(source: &ThemeSource) -> &'static str {
     }
 }
 
-/// What a theme resolved to, e.g. `auto (derived from the terminal's colours)`.
+/// What a theme resolved to, e.g. `auto (dark, derived from the terminal's
+/// colours)`. The light/dark side decides the syntax-highlighting palette.
 fn resolved_text(choice: ThemeName, theme: &Theme) -> String {
     match (choice, theme.name) {
         (ThemeName::Auto, ThemeName::Auto) => {
-            "auto (derived from the terminal's colours)".to_owned()
+            let side = if theme.dark { "dark" } else { "light" };
+            format!("auto ({side}, derived from the terminal's colours)")
         }
         (ThemeName::Auto, other) => format!("auto → {other}"),
         (chosen, other) if chosen == other => other.to_string(),
         (chosen, other) => format!("{chosen} → {other} (forced by NO_COLOR or 16 colours)"),
+    }
+}
+
+/// What `auto` resolves to right now, for `--list-themes`. Unless forced
+/// (`NO_COLOR`, 16 colours), that depends on the terminal's colours, so it
+/// is not known when the terminal was not asked.
+fn auto_now_text(caps: &Caps, theme: &Theme) -> String {
+    let forced = matches!(theme.name, ThemeName::Mono | ThemeName::Ansi);
+    if matches!(caps.colors, ColorQuery::NotAsked(_)) && !forced {
+        "not known (the terminal's colours were not asked)".to_owned()
+    } else {
+        resolved_text(ThemeName::Auto, theme)
     }
 }
 
@@ -198,7 +219,7 @@ pub fn list_themes(
         }
         let theme = crate::theme::resolve(name, &ctx);
         if name == ThemeName::Auto {
-            writeln!(out, "  {:<8} now: {}", "", resolved_text(name, &theme))?;
+            writeln!(out, "  {:<8} now: {}", "", auto_now_text(caps, &theme))?;
         }
         let output = Output {
             depth: if theme.is_mono() {
@@ -286,10 +307,33 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Foreground:         #ffffff (OSC 10)"));
-        assert!(text.contains("auto (derived from the terminal's colours) (from default)"));
+        assert!(
+            text.contains("auto (dark, derived from the terminal's colours) (from default)"),
+            "{text}"
+        );
+        let light = crate::theme::Theme::derived(
+            ThemeName::Auto,
+            crate::theme::Rgb::new(0x80, 0x80, 0x80),
+            crate::theme::Rgb::new(0, 0, 0),
+        );
+        assert_eq!(
+            resolved_text(ThemeName::Auto, &light),
+            "auto (light, derived from the terminal's colours)"
+        );
         assert!(text.contains("Hyperlinks (OSC 8): yes"));
         assert!(text.contains("Styled underlines:  no"));
         assert!(text.contains("Colour depth:       truecolor"));
+    }
+
+    #[test]
+    fn test_query_text_gives_the_reason() {
+        use crate::termcaps::SkipReason;
+        let text = |r| query_text(ColorQuery::NotAsked(r), true);
+        assert!(text(SkipReason::NoColor).contains("NO_COLOR"));
+        assert!(text(SkipReason::Ansi16).contains("16 colours"));
+        assert!(text(SkipReason::NotTty).contains("stdout is not a terminal"));
+        assert!(!text(SkipReason::NoColor).contains("terminal on"));
+        assert_eq!(query_text(ColorQuery::NoAnswer, false), "no answer");
     }
 
     #[test]
@@ -319,6 +363,26 @@ mod tests {
         let styled = String::from_utf8(styled).unwrap();
         assert!(styled.contains('\x1b'));
         assert!(styled.contains("* light"));
-        assert!(styled.contains("now: auto → dark"));
+        // The terminal was not asked: auto's result is not known.
+        assert!(!styled.contains("now: auto → dark"), "{styled}");
+        assert!(styled.contains("now: not known"), "{styled}");
+
+        // Asked without an answer: auto falls back to dark.
+        let no_answer = Caps {
+            colors: ColorQuery::NoAnswer,
+            ..Caps::default()
+        };
+        let mut out = Vec::new();
+        list_themes(&mut out, &no_answer, ThemeName::Light, true).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("now: auto → dark"));
+
+        // Forced by NO_COLOR: known without asking.
+        let no_color = Caps {
+            no_color: true,
+            ..Caps::default()
+        };
+        let mut out = Vec::new();
+        list_themes(&mut out, &no_color, ThemeName::Light, true).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("now: auto → mono"));
     }
 }

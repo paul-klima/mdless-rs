@@ -21,17 +21,18 @@ use crossterm::{
     style::{Attribute, ContentStyle, PrintStyledContent, StyledContent},
     terminal::{self, ClearType},
 };
-use unicode_width::UnicodeWidthChar;
 
 use crate::help;
 use crate::input::{self, Action, InputMode};
 use crate::links::{self, Resolved};
 use crate::parser::{FrontmatterView, Heading};
 use crate::renderer::DiagramRenderer;
+use crate::sanitize;
 use crate::search::{Jump, SearchState};
 use crate::style::{Document, Output, SpanStyle, StyledLine};
 use crate::termcaps::Caps;
 use crate::theme::{ColorDepth, Theme};
+use crate::width::{self, truncate_start_with_ellipsis, truncate_with_ellipsis};
 
 /// How long the event loop blocks before re-checking signal flags.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -56,92 +57,6 @@ const MAX_STATUS_QUERY_CELLS: usize = 24;
 /// Documents kept on the back stack.
 const MAX_HISTORY: usize = 100;
 
-/// Set by the panic hook after it restored the terminal. A panic that is
-/// later caught (e.g. by `catch_unwind` around a diagram renderer) leaves the
-/// pager running on a restored terminal, so the loop re-enters raw mode.
-static PANIC_RESTORED: AtomicBool = AtomicBool::new(false);
-
-// ---------------------------------------------------------------------------
-// Text helpers (pure)
-// ---------------------------------------------------------------------------
-
-/// Characters that must never reach the terminal from untrusted text (file
-/// names, queries, error messages): C0 controls, DEL, C1 controls and bidi
-/// overrides/isolates/marks.
-fn is_unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
-}
-
-/// Replace control and bidi characters with `?` so the text is safe to show.
-pub fn sanitize_for_display(s: &str) -> String {
-    s.chars()
-        .map(|c| if is_unsafe_char(c) { '?' } else { c })
-        .collect()
-}
-
-fn char_width(c: char) -> usize {
-    c.width().unwrap_or(0)
-}
-
-fn str_width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
-}
-
-/// Longest prefix of `s` that fits in `max` cells; never splits a wide char.
-fn prefix_fitting(s: &str, max: usize) -> (&str, usize) {
-    let mut used = 0;
-    for (i, c) in s.char_indices() {
-        let w = char_width(c);
-        if used + w > max {
-            return (s.get(..i).unwrap_or(""), used);
-        }
-        used += w;
-    }
-    (s, used)
-}
-
-/// Longest suffix of `s` that fits in `max` cells; never splits a wide char.
-fn suffix_fitting(s: &str, max: usize) -> &str {
-    let mut used = 0;
-    let mut start = s.len();
-    for (i, c) in s.char_indices().rev() {
-        let w = char_width(c);
-        if used + w > max {
-            break;
-        }
-        used += w;
-        start = i;
-    }
-    s.get(start..).unwrap_or("")
-}
-
-/// Fit `s` into `max` cells, replacing the *start* with `…` if needed
-/// (keeps the end of a path, which is the informative part).
-fn truncate_left(s: &str, max: usize) -> String {
-    if str_width(s) <= max {
-        s.to_owned()
-    } else if max == 0 {
-        String::new()
-    } else {
-        format!("…{}", suffix_fitting(s, max - 1))
-    }
-}
-
-/// Fit `s` into `max` cells, replacing the *end* with `…` if needed.
-fn truncate_right(s: &str, max: usize) -> String {
-    if str_width(s) <= max {
-        s.to_owned()
-    } else if max == 0 {
-        String::new()
-    } else {
-        format!("{}…", prefix_fitting(s, max - 1).0)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Status bar (pure)
 // ---------------------------------------------------------------------------
@@ -160,7 +75,7 @@ struct StatusLine {
 #[cfg(test)]
 impl StatusLine {
     fn width(&self) -> usize {
-        str_width(&self.text) + str_width(&self.hint)
+        width::width(&self.text) + width::width(&self.hint)
     }
 }
 
@@ -196,30 +111,65 @@ fn compose_status(
     show_hint: bool,
     width: usize,
 ) -> StatusLine {
-    let avail = width.saturating_sub(1);
-    let min_left = str_width(left).min(MIN_NAME_CELLS);
+    compose_status_keeping(left, left_is_message, search, position, show_hint, width, 0)
+}
 
-    let mut candidates: Vec<(Option<&str>, bool)> = Vec::with_capacity(3);
+/// [`compose_status`], keeping the first `keep` cells of a message (the
+/// host of a Tab message) visible: the hint, the search info and then the
+/// position are dropped before the message is cut into them.
+fn compose_status_keeping(
+    left: &str,
+    left_is_message: bool,
+    search: Option<&str>,
+    position: &str,
+    show_hint: bool,
+    width: usize,
+    keep: usize,
+) -> StatusLine {
+    let avail = width.saturating_sub(1);
+    let left_width = width::width(left);
+    // The kept part, and a cell for `…` if the rest is cut.
+    let kept = if keep < left_width {
+        keep + 1
+    } else {
+        left_width
+    };
+    let min_left = left_width.min(MIN_NAME_CELLS).max(kept);
+
+    // (search info, hint, position)
+    let mut candidates: Vec<(Option<&str>, bool, bool)> = Vec::with_capacity(4);
     if search.is_some() {
         if show_hint {
-            candidates.push((search, true));
+            candidates.push((search, true, true));
         }
-        candidates.push((search, false));
+        candidates.push((search, false, true));
     } else if show_hint {
-        candidates.push((None, true));
+        candidates.push((None, true, true));
     }
-    candidates.push((None, false));
+    candidates.push((None, false, true));
+    if keep > 0 {
+        candidates.push((None, false, false));
+    }
 
     let mut chosen = (String::new(), String::new());
-    for (i, &(search_part, with_hint)) in candidates.iter().enumerate() {
-        let right =
-            search_part.map_or_else(|| format!("{position} "), |s| format!("{s}  {position} "));
+    for (i, &(search_part, with_hint, with_position)) in candidates.iter().enumerate() {
+        let right = match (search_part, with_position) {
+            (_, false) => String::new(),
+            (None, true) => format!("{position} "),
+            (Some(s), true) => format!("{s}  {position} "),
+        };
         let hint = if with_hint {
             format!(" {} ", "h:help")
         } else {
             String::new()
         };
-        let need = 1 + min_left + 2 + str_width(&right) + str_width(&hint);
+        // Two spaces between the left text and what follows, if anything.
+        let gap = if right.is_empty() && hint.is_empty() {
+            0
+        } else {
+            2
+        };
+        let need = 1 + min_left + gap + width::width(&right) + width::width(&hint);
         chosen = (right, hint);
         if need <= avail || i + 1 == candidates.len() {
             break;
@@ -227,20 +177,26 @@ fn compose_status(
     }
     let (right, hint) = chosen;
 
-    let left_space = avail.saturating_sub(1 + 2 + str_width(&right) + str_width(&hint));
-    let left_text = if left_is_message {
-        truncate_right(left, left_space)
+    let gap = if right.is_empty() && hint.is_empty() {
+        0
     } else {
-        truncate_left(left, left_space)
+        2
+    };
+    let left_space = avail.saturating_sub(1 + gap + width::width(&right) + width::width(&hint));
+    let left_text = if left_is_message {
+        truncate_with_ellipsis(left, left_space)
+    } else {
+        truncate_start_with_ellipsis(left, left_space)
     };
     let mut text = format!(" {left_text}");
     let name_len = text.len();
-    let pad = avail.saturating_sub(str_width(&text) + str_width(&right) + str_width(&hint));
+    let pad =
+        avail.saturating_sub(width::width(&text) + width::width(&right) + width::width(&hint));
     text.push_str(&" ".repeat(pad));
     text.push_str(&right);
 
-    if str_width(&text) + str_width(&hint) > avail {
-        let text = truncate_right(&text, avail);
+    if width::width(&text) + width::width(&hint) > avail {
+        let text = truncate_with_ellipsis(&text, avail);
         StatusLine {
             name_len: name_len.min(text.len()),
             text,
@@ -263,11 +219,16 @@ fn compose_prompt(query: &str, width: usize) -> (String, usize) {
         return (String::new(), 0);
     }
     // One cell for '/', one for the cursor.
-    let shown = truncate_left(query, avail.saturating_sub(2));
+    let shown = truncate_start_with_ellipsis(query, avail.saturating_sub(2));
     let mut text = format!("/{shown}");
-    let cursor_col = str_width(&text);
+    let cursor_col = width::width(&text);
     text.push_str(&" ".repeat(avail.saturating_sub(cursor_col)));
     (text, cursor_col)
+}
+
+/// `1 hidden character`, `4 hidden characters`.
+fn hidden_count_text(n: usize) -> String {
+    format!("{n} hidden character{}", if n == 1 { "" } else { "s" })
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +323,18 @@ fn line_segments<'a>(
     look: Look,
 ) -> Vec<Segment<'a>> {
     let mut out = Vec::with_capacity(line.spans.len() + matches.len() * 2);
+    // Matches cover whole clusters: a cluster is never split (measured or
+    // drawn in two pieces).
+    let snapped: Vec<(usize, usize, bool)> = if matches.is_empty() {
+        Vec::new()
+    } else {
+        let ranges: Vec<(usize, usize)> = matches.iter().map(|&(s, e, _)| (s, e)).collect();
+        width::snap_to_clusters(&line.plain_text(), &ranges)
+            .into_iter()
+            .zip(matches)
+            .map(|((s, e), &(_, _, current))| (s, e, current))
+            .collect()
+    };
     let mut span_start = 0;
     for span in &line.spans {
         let base = if span.nav.is_some() && span.nav == selected {
@@ -373,7 +346,7 @@ fn line_segments<'a>(
         let span_end = span_start + span.text.len();
         let slice = |a: usize, b: usize| span.text.get(a - span_start..b - span_start);
         let mut pos = span_start;
-        for &(ms, me, current) in matches {
+        for &(ms, me, current) in &snapped {
             if me <= pos || ms >= span_end {
                 continue;
             }
@@ -405,7 +378,7 @@ fn clip_segments<'a>(segments: &[Segment<'a>], width: usize) -> (Vec<Segment<'a>
     let mut out = Vec::with_capacity(segments.len());
     let mut used = 0;
     for &(text, style, link) in segments {
-        let (fit, w) = prefix_fitting(text, width - used);
+        let (fit, w) = width::fit_prefix(text, width - used);
         if !fit.is_empty() {
             out.push((fit, style, link));
         }
@@ -468,7 +441,7 @@ fn document_name(path: &Path, given: Option<&str>, root: Option<&Path>) -> Strin
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         Some(format!("{name}:/{}", rel.display()))
     });
-    sanitize_for_display(
+    sanitize::for_display(
         &in_bundle
             .unwrap_or_else(|| given.map_or_else(|| path.display().to_string(), str::to_owned)),
     )
@@ -575,9 +548,15 @@ impl Drop for TerminalGuard {
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
 
-/// Installs a panic hook that restores the terminal; the previous hook is
-/// reinstalled on drop. (Kept in addition to [`TerminalGuard`] because with
-/// `panic = "abort"` destructors would not run.)
+/// Installs a panic hook that restores the terminal before the previous hook
+/// prints the panic message, so the message lands on the normal screen and
+/// not in the alternate screen in raw mode ([`TerminalGuard`] only runs
+/// later, while unwinding). The previous hook is reinstalled on drop.
+///
+/// A panic that reaches this hook ends the pager: nothing in the pager
+/// catches it. The only caught panics are the diagram renderer's
+/// (`mermaid::catch_silently`), which swaps in a silent hook first, so this
+/// hook never runs for them and the terminal stays set up.
 struct PanicHookGuard {
     original: Arc<PanicHook>,
 }
@@ -588,7 +567,6 @@ impl PanicHookGuard {
         let chained = Arc::clone(&original);
         std::panic::set_hook(Box::new(move |info| {
             restore_terminal();
-            PANIC_RESTORED.store(true, Ordering::SeqCst);
             chained(info);
         }));
         Self { original }
@@ -730,8 +708,39 @@ enum Flow {
 }
 
 /// A document left by following a link (the back stack).
+/// Where a page on the back stack gets its text from.
+enum PageSource {
+    /// Read again from the page's path on Back, so the stack holds paths,
+    /// not whole documents; `len` and `hash` identify the text that was
+    /// shown.
+    File { len: usize, hash: u64 },
+    /// Kept in memory: stdin, or a path that is not a regular file (a FIFO
+    /// cannot be read twice).
+    Text(String),
+}
+
+impl PageSource {
+    fn new(path: Option<&Path>, text: String) -> Self {
+        match path {
+            Some(path) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => Self::File {
+                len: text.len(),
+                hash: text_hash(&text),
+            },
+            _ => Self::Text(text),
+        }
+    }
+}
+
+/// A hash of a document's text, to tell whether it changed.
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct Page {
-    markdown: String,
+    source: PageSource,
     path: Option<PathBuf>,
     display_name: String,
     bundle_root: Option<PathBuf>,
@@ -771,10 +780,18 @@ pub struct Pager {
     help_scroll: usize,
     count: Option<usize>,
     message: Option<String>,
+    /// The Tab message and how many of its first cells must stay visible
+    /// (the target's host): other status parts are dropped first.
+    link_note: Option<(String, usize)>,
     last_frame: Vec<u8>,
     /// Drops late answers to the start-up colour query (armed only when it
     /// got no answer in time).
     replies: input::ReplyFilter,
+    /// Hidden characters are drawn as markers (`i` toggles; for every
+    /// document). Off, they are removed; never written raw.
+    hidden_markers: bool,
+    /// Hidden characters in the current document.
+    hidden: usize,
 }
 
 impl Pager {
@@ -789,7 +806,7 @@ impl Pager {
         let (width, height) = size;
         let bundle_root = path.as_deref().and_then(crate::okf::find_bundle_root);
         let display_name = path.as_deref().map_or_else(
-            || sanitize_for_display(filename.unwrap_or("[stdin]")),
+            || sanitize::for_display(filename.unwrap_or("[stdin]")),
             |p| document_name(p, filename, bundle_root.as_deref()),
         );
         let mut pager = Self {
@@ -817,19 +834,23 @@ impl Pager {
             help_scroll: 0,
             count: None,
             message: None,
+            link_note: None,
             last_frame: Vec::new(),
             replies: input::ReplyFilter::new(
                 caps.colors == crate::termcaps::ColorQuery::NoAnswer,
                 std::time::Instant::now(),
             ),
+            hidden_markers: true,
+            hidden: 0,
         };
         pager.rebuild();
+        pager.announce_hidden();
         pager
     }
 
     /// Show a one-off message in the status bar (cleared on the next key).
     pub fn set_message(&mut self, message: impl Into<String>) {
-        self.message = Some(sanitize_for_display(&message.into()));
+        self.message = Some(sanitize::for_display(&message.into()));
     }
 
     /// Run the pager. Returns `Some(signal)` if a terminating signal ended it;
@@ -858,7 +879,10 @@ impl Pager {
             frontmatter: self.frontmatter,
             now: crate::okf::now(),
             highlight_time: Some(crate::highlight::MAX_HIGHLIGHT_TIME),
+            hidden_markers: self.hidden_markers,
         };
+        // Free the old rendering first, so a re-render never holds two.
+        self.document = Document::new(Vec::new());
         let rendered =
             crate::parser::render_doc(&self.markdown, width, self.renderer.as_ref(), options);
         self.document = Document {
@@ -868,6 +892,44 @@ impl Pager {
         self.headings = rendered.headings.iter().map(|h| h.line).collect();
         self.anchors = heading_anchors(&rendered.headings);
         self.links = link_lines(&self.document);
+        self.hidden = rendered.hidden;
+    }
+
+    /// Warn about hidden characters in a document that was just opened.
+    fn announce_hidden(&mut self) {
+        if self.hidden > 0 {
+            let action = if self.hidden_markers { "hide" } else { "show" };
+            self.set_message(format!(
+                "⚠ {} (i: {action} markers)",
+                hidden_count_text(self.hidden)
+            ));
+        }
+    }
+
+    /// `i`: show or hide the markers for hidden characters.
+    #[allow(clippy::integer_division)]
+    fn toggle_hidden_markers(&mut self) {
+        self.hidden_markers = !self.hidden_markers;
+        let old_total = self.document.lines.len().max(1);
+        let old_offset = self.scroll_offset;
+        let current_visible = self.current_match_visible();
+        self.rebuild();
+        // Markers change the wrapping: keep the proportional position.
+        let new_total = self.document.lines.len().max(1);
+        self.scroll_offset = if new_total == old_total {
+            old_offset
+        } else {
+            old_offset.saturating_mul(new_total) / old_total
+        }
+        .min(self.max_scroll());
+        self.refresh_search(current_visible);
+        let state = if self.hidden_markers { "on" } else { "off" };
+        let message = match (self.hidden, self.hidden_markers) {
+            (0, _) => format!("No hidden characters (markers {state})"),
+            (n, true) => format!("Markers shown: {}", hidden_count_text(n)),
+            (n, false) => format!("Markers hidden: {} removed (i: show)", hidden_count_text(n)),
+        };
+        self.set_message(message);
     }
 
     fn event_loop(
@@ -927,10 +989,6 @@ impl Pager {
                 }
             }
 
-            if PANIC_RESTORED.swap(false, Ordering::SeqCst) {
-                guard.activate()?;
-                force = true;
-            }
             if dirty || force {
                 self.present(out, force)?;
             }
@@ -1044,12 +1102,13 @@ impl Pager {
             }
             Action::Back => self.back(),
             Action::ToggleFrontmatter => self.toggle_frontmatter(),
+            Action::ToggleHiddenMarkers => self.toggle_hidden_markers(),
             Action::StartSearch => {
                 self.mode = InputMode::Search;
                 self.search_input.clear();
             }
             Action::SearchInput(c) => {
-                if !is_unsafe_char(*c) && self.search_input.chars().count() < MAX_QUERY_CHARS {
+                if !c.is_control() && self.search_input.chars().count() < MAX_QUERY_CHARS {
                     self.search_input.push(*c);
                 }
             }
@@ -1151,11 +1210,11 @@ impl Pager {
             return;
         }
         match SearchState::new(query, &self.document) {
-            Err(msg) => self.message = Some(sanitize_for_display(&msg)),
+            Err(msg) => self.message = Some(sanitize::for_display(&msg)),
             Ok(state) if state.match_count() == 0 => {
                 self.message = Some(format!(
                     "Pattern not found: {}",
-                    sanitize_for_display(&state.query)
+                    sanitize::for_display(&state.query)
                 ));
             }
             Ok(mut state) => {
@@ -1191,7 +1250,7 @@ impl Pager {
                 Jump::NoMatches => {
                     self.message = Some(format!(
                         "Pattern not found: {}",
-                        sanitize_for_display(&state.query)
+                        sanitize::for_display(&state.query)
                     ));
                     return;
                 }
@@ -1282,9 +1341,52 @@ impl Pager {
         if let Some(&(line, nav)) = self.links.get(idx) {
             self.selected = Some(nav);
             self.reveal(line);
-            let label = self.link_label(nav);
-            self.set_message(format!("→ {label}  (Enter: follow)"));
+            let (message, keep) = self.link_message(nav);
+            self.set_message(message);
+            self.link_note = self.message.clone().map(|m| (m, keep));
         }
+    }
+
+    /// `→ target  (Enter: follow)`, the target shortened (never its host)
+    /// to fit the status bar next to the search, the position and the help
+    /// hint; and the width of its start that must stay visible.
+    fn link_message(&self, nav: u32) -> (String, usize) {
+        const ARROW: &str = "→ ";
+        const FOLLOW: &str = "  (Enter: follow)";
+        let position = position_text(
+            self.scroll_offset,
+            self.viewport_height,
+            self.document.lines.len(),
+        );
+        // compose_status: 1 cell kept free, ` ` + text + 2 spaces, then
+        // `search  `, `pos ` and the hint, dropped in the reverse order
+        // (as compose_status_keeping does) while the host does not fit.
+        let base = 1 + 1 + 2 + width::width(ARROW);
+        let hint = width::width(" h:help ");
+        let search = self.search_part().map_or(0, |s| width::width(&s) + 2);
+        let position = width::width(&position) + 1;
+        let url = self.link_label(nav);
+        let host = crate::links::describe_target_kept(&url, usize::MAX).1;
+        let max = [position + search + hint, position + search, position, 0]
+            .into_iter()
+            .map(|parts| self.term_width.saturating_sub(base + parts))
+            .find(|&max| host <= max)
+            .unwrap_or(0);
+        // The target comes first: drop the Enter hint before cutting it.
+        let (short, kept) =
+            crate::links::describe_target_kept(&url, max.saturating_sub(width::width(FOLLOW)));
+        // (A mailto list is shortened to its domains if it does not fit.)
+        let (message, kept) = if kept == host && width::width(&short) + width::width(FOLLOW) <= max
+        {
+            (format!("{ARROW}{short}{FOLLOW}"), kept)
+        } else {
+            let (short, kept) = crate::links::describe_target_kept(&url, max);
+            (format!("{ARROW}{short}"), kept)
+        };
+        // Measured as shown (hidden characters become markers).
+        let head = width::fit_prefix(&message, width::width(ARROW) + kept).0;
+        let keep = width::width(&sanitize::for_display(head));
+        (message, keep)
     }
 
     fn link_label(&self, nav: u32) -> String {
@@ -1358,8 +1460,9 @@ impl Pager {
         }
         let root = crate::okf::find_bundle_root(path);
         let name = document_name(path, None, root.as_deref());
+        let markdown = std::mem::replace(&mut self.markdown, source.text);
         let page = Page {
-            markdown: std::mem::replace(&mut self.markdown, source.text),
+            source: PageSource::new(self.path.as_deref(), markdown),
             path: self.path.replace(path.to_path_buf()),
             display_name: std::mem::replace(&mut self.display_name, name),
             bundle_root: std::mem::replace(&mut self.bundle_root, root),
@@ -1370,8 +1473,9 @@ impl Pager {
         self.history.push(page);
         self.search_state = None;
         self.rebuild();
+        self.announce_hidden();
         if source.truncated {
-            self.set_message("warning: input truncated at 100 MiB");
+            self.set_message(crate::source::truncated_warning());
         }
         if let Some(fragment) = fragment {
             self.jump_to_anchor(fragment);
@@ -1379,12 +1483,47 @@ impl Pager {
     }
 
     /// Backspace: return to the previous document and its scroll position.
+    /// A file is read again; if that fails the page is dropped (the next
+    /// Backspace goes further back) and a message says why.
     fn back(&mut self) {
         let Some(page) = self.history.pop() else {
             self.set_message("No previous document");
             return;
         };
-        self.markdown = page.markdown;
+        let mut message = None;
+        let (markdown, changed) = match page.source {
+            PageSource::Text(text) => (text, false),
+            PageSource::File { len, hash } => {
+                // Checked again as when following a link: the path may now
+                // lead elsewhere (a symlink out of the bundle).
+                let read = page
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("no path"))
+                    .and_then(|path| {
+                        crate::links::recheck(path, page.bundle_root.as_deref())
+                            .map_err(|why| anyhow::anyhow!("{}: {why}", page.display_name))
+                    })
+                    .and_then(|real| crate::source::read_document(&real));
+                match read {
+                    Ok(source) => {
+                        let changed = source.text.len() != len || text_hash(&source.text) != hash;
+                        if source.truncated {
+                            message = Some(crate::source::truncated_warning());
+                        } else if changed {
+                            message =
+                                Some(format!("{} changed since it was shown", page.display_name));
+                        }
+                        (source.text, changed)
+                    }
+                    Err(err) => {
+                        self.set_message(format!("Previous document skipped: {err:#}"));
+                        return;
+                    }
+                }
+            }
+        };
+        self.markdown = markdown;
         self.path = page.path;
         self.display_name = page.display_name;
         self.bundle_root = page.bundle_root;
@@ -1392,7 +1531,11 @@ impl Pager {
         self.search_state = None;
         self.rebuild();
         self.scroll_offset = page.scroll_offset.min(self.max_scroll());
-        self.selected = page.selected;
+        // Link indices are only valid for the same text.
+        self.selected = if changed { None } else { page.selected };
+        if let Some(message) = message {
+            self.set_message(message);
+        }
     }
 
     fn jump_to_anchor(&mut self, fragment: &str) {
@@ -1431,9 +1574,25 @@ impl Pager {
         let old_offset = self.scroll_offset;
         let current_visible = self.current_match_visible();
 
+        let width_changed = width != self.term_width;
         self.term_width = width;
         self.term_height = height;
         self.viewport_height = height.saturating_sub(1);
+        if !width_changed {
+            // The layout depends only on the width: keep the document and
+            // just re-clamp the scroll positions.
+            self.scroll_offset = self.scroll_offset.min(self.max_scroll());
+            self.help_scroll = self.help_scroll.min(self.help_max_scroll());
+            let line = self
+                .search_state
+                .as_ref()
+                .and_then(SearchState::current_match)
+                .map(|m| m.line_idx);
+            if current_visible && let Some(line) = line {
+                self.reveal(line);
+            }
+            return;
+        }
         self.rebuild();
 
         // Restore the proportional scroll position.
@@ -1518,7 +1677,12 @@ impl Pager {
         matches: &[(usize, usize, bool)],
         selected: Option<u32>,
     ) -> io::Result<usize> {
-        let segments = line_segments(line, matches, selected, self.look);
+        // The padding is drawn as one run of spaces after the spans.
+        let pad_text = " ".repeat(line.pad_width().min(self.term_width));
+        let mut segments = line_segments(line, matches, selected, self.look);
+        if let Some(pad) = line.pad.filter(|_| !pad_text.is_empty()) {
+            segments.push((&pad_text, pad.style().to_content_style(self.look.out), None));
+        }
         let (clipped, used) = clip_segments(&segments, self.term_width);
         // Hyperlinks are opened and closed around linked runs and always
         // closed before the end of the (clipped) line.
@@ -1534,7 +1698,11 @@ impl Pager {
                 }
                 open = wanted;
             }
-            queue!(buf, PrintStyledContent(StyledContent::new(style, text)))?;
+            // Oversized clusters as drawn (see `width`); and, as defence in
+            // depth, no control character from a document.
+            let text = width::drawable(text);
+            let text = sanitize::output_safe(&text);
+            queue!(buf, PrintStyledContent(StyledContent::new(style, &*text)))?;
         }
         if open.is_some() {
             buf.extend_from_slice(OSC8_CLOSE);
@@ -1564,27 +1732,58 @@ impl Pager {
             self.viewport_height,
             self.document.lines.len(),
         );
-        let search = self.search_state.as_ref().map(|s| {
-            let q = truncate_right(&sanitize_for_display(&s.query), MAX_STATUS_QUERY_CELLS);
-            s.current_match_number().map_or_else(
-                || format!("/{q} [0/0]"),
-                |i| format!("/{q} [{i}/{}]", s.match_count()),
-            )
-        });
+        let search = self.search_part();
         let pending;
+        // While markers are off, a reminder that the text has hidden characters.
+        let warn = if !self.hidden_markers && self.hidden > 0 {
+            format!("⚠{} ", self.hidden)
+        } else {
+            String::new()
+        };
         let (left, is_message) = match (&self.message, self.count) {
             (Some(m), _) => (m.as_str(), true),
             (None, Some(c)) => {
                 pending = format!("{c}");
                 (pending.as_str(), true)
             }
-            (None, None) if self.history.is_empty() => (self.display_name.as_str(), false),
+            (None, None) if self.history.is_empty() && warn.is_empty() => {
+                (self.display_name.as_str(), false)
+            }
+            (None, None) if self.history.is_empty() => {
+                pending = format!("{warn}{}", self.display_name);
+                (pending.as_str(), false)
+            }
             (None, None) => {
-                pending = format!("‹{} {}", self.history.len(), self.display_name);
+                pending = format!("{warn}‹{} {}", self.history.len(), self.display_name);
                 (pending.as_str(), false)
             }
         };
-        compose_status(left, is_message, search.as_deref(), &position, true, width)
+        // The Tab message keeps the target's host: other parts go first.
+        let keep = match (&self.message, &self.link_note) {
+            (Some(m), Some((note, keep))) if m == note => *keep,
+            _ => 0,
+        };
+        compose_status_keeping(
+            left,
+            is_message,
+            search.as_deref(),
+            &position,
+            true,
+            width,
+            keep,
+        )
+    }
+
+    /// The search info of the status bar: `/query [i/n]`.
+    fn search_part(&self) -> Option<String> {
+        self.search_state.as_ref().map(|s| {
+            let q =
+                truncate_with_ellipsis(&sanitize::for_display(&s.query), MAX_STATUS_QUERY_CELLS);
+            s.current_match_number().map_or_else(
+                || format!("/{q} [0/0]"),
+                |i| format!("/{q} [{i}/{}]", s.match_count()),
+            )
+        })
     }
 
     fn draw_status(&self, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -1593,10 +1792,11 @@ impl Pager {
         let style = self.look.status(theme.status_bar);
         queue!(buf, cursor::MoveTo(0, row))?;
         if self.mode == InputMode::Search {
-            let (text, col) = compose_prompt(&self.search_input, self.term_width);
+            let (text, col) =
+                compose_prompt(&sanitize::for_display(&self.search_input), self.term_width);
             queue!(
                 buf,
-                PrintStyledContent(StyledContent::new(style, text.as_str())),
+                PrintStyledContent(StyledContent::new(style, width::drawable(&text))),
                 terminal::Clear(ClearType::UntilNewLine),
                 cursor::MoveTo(to_u16(col), row),
                 cursor::Show
@@ -1616,8 +1816,8 @@ impl Pager {
         };
         queue!(
             buf,
-            PrintStyledContent(StyledContent::new(name_style, name)),
-            PrintStyledContent(StyledContent::new(style, rest))
+            PrintStyledContent(StyledContent::new(name_style, width::drawable(name))),
+            PrintStyledContent(StyledContent::new(style, width::drawable(rest)))
         )?;
         if !status.hint.is_empty() {
             let hint_style = if self.look.mono() {
@@ -1627,7 +1827,10 @@ impl Pager {
             };
             queue!(
                 buf,
-                PrintStyledContent(StyledContent::new(hint_style, status.hint.as_str()))
+                PrintStyledContent(StyledContent::new(
+                    hint_style,
+                    width::drawable(&status.hint)
+                ))
             )?;
         }
         queue!(buf, terminal::Clear(ClearType::UntilNewLine))?;
@@ -1663,27 +1866,6 @@ mod tests {
             let _ = writeln!(s, "line {i}\n");
             s
         })
-    }
-
-    // -- text helpers --
-
-    #[test]
-    fn test_sanitize_strips_controls_and_bidi() {
-        let s = sanitize_for_display("a\x1b]0;x\x07b\u{9b}c\u{202e}d\u{7f}e");
-        assert_eq!(s, "a?]0;x?b?c?d?e");
-        assert_eq!(sanitize_for_display("日本.md"), "日本.md");
-    }
-
-    #[test]
-    fn test_truncate_left_and_right() {
-        assert_eq!(truncate_left("/a/b/file.md", 20), "/a/b/file.md");
-        assert_eq!(truncate_left("/a/b/file.md", 8), "…file.md");
-        assert_eq!(truncate_right("hello world", 6), "hello…");
-        assert_eq!(truncate_left("x", 0), "");
-        // Wide chars are never split.
-        assert_eq!(truncate_left("日本語.md", 6), "…語.md");
-        assert_eq!(str_width(&truncate_left("日本語", 4)), 3);
-        assert_eq!(truncate_right("日本語", 4), "日…");
     }
 
     // -- status bar --
@@ -1758,15 +1940,15 @@ mod tests {
     #[test]
     fn test_prompt_fits_and_cursor() {
         let (text, col) = compose_prompt("abc", 20);
-        assert_eq!(str_width(&text), 19);
+        assert_eq!(width::width(&text), 19);
         assert_eq!(col, 4);
         let long = "x".repeat(100);
         let (text, col) = compose_prompt(&long, 30);
-        assert_eq!(str_width(&text), 29);
+        assert_eq!(width::width(&text), 29);
         assert!(text.starts_with("/…"));
         assert!(col <= 28);
         let (text, col) = compose_prompt("日本語日本語日本語日本語", 10);
-        assert!(str_width(&text) <= 9);
+        assert!(width::width(&text) <= 9);
         assert!(col <= 8);
         assert_eq!(compose_prompt("abc", 0), (String::new(), 0));
     }
@@ -1787,6 +1969,165 @@ mod tests {
         let (out, used) = clip_segments(&segs, 0);
         assert!(out.is_empty());
         assert_eq!(used, 0);
+    }
+
+    #[test]
+    fn test_clip_segments_keeps_emoji_clusters() {
+        let cs = ContentStyle::new();
+        let segs = vec![("a👍🏽", cs, None), ("👩‍💻b", cs, None)];
+        let (out, used) = clip_segments(&segs, 5);
+        let text: String = out.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!((text.as_str(), used), ("a👍🏽👩‍💻", 5));
+        // A cluster that does not fit is dropped whole, never split.
+        let (out, used) = clip_segments(&segs, 4);
+        let text: String = out.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!((text.as_str(), used), ("a👍🏽", 3));
+    }
+
+    /// Remove CSI and OSC escape sequences, leaving the drawn text.
+    fn strip_escapes(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every document line as the pager draws it, without escapes.
+    fn drawn_rows(p: &Pager) -> Vec<String> {
+        p.document
+            .lines
+            .iter()
+            .map(|line| {
+                let mut buf = Vec::new();
+                let used = p.draw_line(&mut buf, line, &[], None).unwrap();
+                assert!(used <= p.term_width);
+                strip_escapes(&String::from_utf8(buf).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_code_panel_padding_drawn_to_full_width() {
+        let p = pager("```\nx = 1\n```\n", 50, 10);
+        let line = p.document.lines.iter().find(|l| l.pad.is_some()).unwrap();
+        let mut buf = Vec::new();
+        let used = p.draw_line(&mut buf, line, &[], None).unwrap();
+        assert_eq!(used, 50);
+        let row = strip_escapes(&String::from_utf8(buf).unwrap());
+        assert_eq!(row, format!(" x = 1{}", " ".repeat(44)));
+    }
+
+    #[test]
+    fn test_wrapped_emoji_paragraph_loses_no_text() {
+        let md = "Thanks to everyone who helped 👍🏽 especially the docs team 👩‍💻 \
+                  who rewrote the whole getting started guide over the weekend, and \
+                  the infra folks 🧑‍🔧 for the new CI runners.";
+        for width in [60, 80] {
+            let p = pager(md, width, 20);
+            let rows = drawn_rows(&p);
+            let drawn: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+            let words: Vec<&str> = md.split_whitespace().collect();
+            assert_eq!(drawn, words, "width {width}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn test_table_with_zwj_emoji_drawn_whole() {
+        let md = "| name | emoji |\n|------|-------|\n| family | 👨‍👩‍👧 👩‍💻 |\n\
+                  | heart | ❤️❤️❤️ |\n| thumbs | 👍🏽 and a long cell that wraps |\n";
+        for width in [24, 40] {
+            let p = pager(md, width, 20);
+            for (row, line) in drawn_rows(&p).iter().zip(&p.document.lines) {
+                assert_eq!(row, &line.plain_text(), "width {width}");
+                assert!(width::width(row) <= usize::from(width), "{row:?}");
+            }
+            let all = drawn_rows(&p).concat();
+            assert!(all.contains("👨‍👩‍👧 👩‍💻") && all.contains("❤️❤️❤️"), "{all}");
+        }
+    }
+
+    /// A 100 kB ZWJ chain is one cluster: it is drawn as one replacement
+    /// cell, so a row stays short on terminals that draw it per codepoint.
+    #[test]
+    fn test_huge_zwj_chain_drawn_bounded() {
+        let chain = format!("👩{}", "\u{200d}👩".repeat(15_000));
+        let md = format!("x {chain} y\n");
+        let p = pager(&md, 40, 8);
+        let rows = drawn_rows(&p);
+        assert_eq!(
+            rows.first().map(String::as_str),
+            Some("x \u{fffd} y"),
+            "{:?}",
+            rows.first().map(String::len)
+        );
+        let mut buf = Vec::new();
+        let line = &p.document.lines[0];
+        // Searching inside it highlights the whole (replaced) cluster.
+        p.draw_line(&mut buf, line, &[(6, 10, true)], None).unwrap();
+        assert!(buf.len() < 200, "{} bytes", buf.len());
+    }
+
+    /// A match inside a cluster highlights the whole cluster, so it is
+    /// measured (and drawn) once, not as two pieces.
+    #[test]
+    fn test_search_match_inside_cluster_keeps_it_whole() {
+        let md = format!("{}👩\u{200d}💻bcdefgh\n", "a".repeat(30));
+        let p = pager(&md, 40, 8);
+        let line = &p.document.lines[0];
+        let start = 30 + "👩\u{200d}".len();
+        let end = start + "💻".len();
+        let mut buf = Vec::new();
+        let used = p
+            .draw_line(&mut buf, line, &[(start, end, true)], None)
+            .unwrap();
+        let row = strip_escapes(&String::from_utf8(buf).unwrap());
+        assert_eq!(row, md.trim_end(), "{row:?}");
+        assert_eq!(used, 39);
+        let segments = line_segments(line, &[(start, end, true)], None, p.look);
+        assert!(
+            segments.iter().any(|s| s.0 == "👩\u{200d}💻"),
+            "{segments:?}"
+        );
+    }
+
+    #[test]
+    fn test_status_name_with_vs16_emoji_fits() {
+        let name = format!("{}.md", "❤️".repeat(30));
+        let s = compose_status(&name, false, None, "1-2/2 ALL", true, 40);
+        let shown = format!("{}{}", s.text, s.hint);
+        assert!(width::width(&shown) <= 39, "{shown:?}");
+        assert!(shown.contains(".md"));
+        assert!(!shown.contains("…\u{fe0f}"), "split cluster: {shown:?}");
+    }
+
+    #[test]
+    fn test_prompt_with_vs16_emoji_fits() {
+        let (text, col) = compose_prompt(&"❤️".repeat(20), 20);
+        assert_eq!(width::width(&text), 19, "{text:?}");
+        assert!(col <= 18);
+        assert!(!text.contains("…\u{fe0f}"), "split cluster: {text:?}");
     }
 
     #[test]
@@ -1999,6 +2340,74 @@ mod tests {
         )
     }
 
+    #[test]
+    fn test_link_message_keeps_host_visible() {
+        let md = format!(
+            "[Login](https://bank.example.com%2F{}:pw@evil.example/)\n\n\
+             [x](https://{}nk.example/)\n\n[y](https://evil.example/{}/end)\n",
+            "a".repeat(200),
+            "b\u{430}",
+            "p".repeat(200)
+        );
+        let mut p = pager(&md, 80, 10);
+        p.handle_action(&Action::NextLink);
+        let s = p.status_line();
+        assert!(s.text.contains("(userinfo) https://evil.example/"), "{s:?}");
+        assert!(!s.text.contains("bank.example"), "{s:?}");
+        p.handle_action(&Action::NextLink);
+        let s = p.status_line();
+        assert!(
+            s.text
+                .contains("(non-ASCII host) https://xn--bnk-6cd.example/"),
+            "{s:?}"
+        );
+        p.handle_action(&Action::NextLink);
+        let s = p.status_line();
+        assert!(s.text.contains("https://evil.example/ppp"), "{s:?}");
+        assert!(s.text.contains("…"), "{s:?}");
+        assert!(s.text.contains("/end  (Enter: follow)"), "{s:?}");
+        assert!(s.width() < 80);
+    }
+
+    #[test]
+    fn test_link_message_host_survives_search_and_narrow_bars() {
+        let host = "https://www.mybank.com.account-verify.attacker.example/";
+        let mail = "mailto:help@evil.example?subject=Your%20account%20needs%20verification%20please%20reply%20today";
+        let md = format!("[your bank]({host}login)\n\n[Write to us]({mail})\n\nfind me\n");
+        for width in [100, 80, 60, 40] {
+            for search in [false, true] {
+                let mut p = pager(&md, width, 6);
+                if search {
+                    p.search_input = "find me".to_owned();
+                    p.confirm_search();
+                    assert!(p.search_state.is_some());
+                }
+                select_link(&mut p, &format!("{host}login"));
+                let s = p.status_line();
+                // (At 40 columns the host itself does not fit.)
+                if width > 40 {
+                    let host = host.trim_end_matches('/');
+                    assert!(s.text.contains(host), "{width} {search}: {s:?}");
+                }
+                assert!(s.width() < usize::from(width), "{s:?}");
+                select_link(&mut p, mail);
+                let s = p.status_line();
+                assert!(
+                    s.text.contains("mailto:help@evil.example"),
+                    "{width} {search}: {s:?}"
+                );
+                assert!(s.width() < usize::from(width), "{s:?}");
+            }
+        }
+        // Wide enough: the search and the position stay.
+        let mut p = pager(&md, 120, 6);
+        p.search_input = "find me".to_owned();
+        p.confirm_search();
+        select_link(&mut p, &format!("{host}login"));
+        let s = p.status_line();
+        assert!(s.text.contains("/find me [1/1]"), "{s:?}");
+    }
+
     fn select_link(p: &mut Pager, url: &str) {
         for _ in 0..p.links.len() {
             p.handle_action(&Action::NextLink);
@@ -2041,6 +2450,149 @@ mod tests {
         assert!(p.history.is_empty());
         p.handle_action(&Action::Back);
         assert_eq!(p.message.as_deref(), Some("No previous document"));
+    }
+
+    #[test]
+    fn test_back_stack_keeps_paths_not_text() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        p.handle_action(&Action::GoBottom);
+        let bottom = p.scroll_offset;
+        select_link(&mut p, "tables/");
+        p.handle_action(&Action::FollowLink);
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        assert!(
+            p.history
+                .iter()
+                .all(|page| matches!(page.source, PageSource::File { .. })),
+            "file pages are re-read on Back"
+        );
+        // Re-read on Back: the page and its position come back.
+        p.message = None;
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/tables/index.md");
+        assert!(p.markdown.contains("[T](t.md#usage)"));
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/index.md");
+        assert_eq!(p.scroll_offset, bottom);
+        assert!(p.message.is_none(), "{:?}", p.message);
+    }
+
+    #[test]
+    fn test_back_to_deleted_file_skips_it() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        p.handle_action(&Action::GoBottom);
+        let bottom = p.scroll_offset;
+        select_link(&mut p, "tables/");
+        p.handle_action(&Action::FollowLink);
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        std::fs::remove_file(b.join("tables/index.md")).unwrap();
+
+        p.handle_action(&Action::Back);
+        // Still on t.md, with a message; the missing page is dropped.
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        let msg = p.message.clone().unwrap();
+        assert!(msg.contains("index.md"), "{msg}");
+        assert_eq!(p.history.len(), 1);
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/index.md");
+        assert_eq!(p.scroll_offset, bottom);
+    }
+
+    #[test]
+    fn test_back_to_changed_file_says_so() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        p.handle_action(&Action::GoBottom);
+        select_link(&mut p, "tables/");
+        p.handle_action(&Action::FollowLink);
+        std::fs::write(b.join("index.md"), "# Demo\n\nShort now.\n").unwrap();
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/index.md");
+        assert!(p.markdown.contains("Short now."));
+        assert!(p.message.as_deref().unwrap().contains("changed"));
+        assert!(p.scroll_offset <= p.max_scroll());
+        assert_eq!(p.selected, None);
+    }
+
+    #[test]
+    fn test_back_to_same_size_edit_says_so() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("tables/index.md"), 60, 10);
+        select_link(&mut p, "t.md#usage");
+        p.handle_action(&Action::FollowLink);
+        // Same length, another target.
+        std::fs::write(b.join("tables/index.md"), "# Tables\n\n* [T](u.md#usage)\n").unwrap();
+        p.handle_action(&Action::Back);
+        assert!(p.markdown.contains("u.md"));
+        assert!(
+            p.message.as_deref().unwrap().contains("changed"),
+            "{:?}",
+            p.message
+        );
+        assert_eq!(p.selected, None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_back_rechecks_the_bundle_boundary() {
+        // A page on the back stack swapped for a symlink out of the bundle
+        // is not shown: Back checks it as following a link would.
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        select_link(&mut p, "tables/");
+        p.handle_action(&Action::FollowLink);
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        let outside = b.parent().unwrap().join("outside.md");
+        std::fs::remove_file(b.join("tables/index.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, b.join("tables/index.md")).unwrap();
+
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        assert!(!p.markdown.contains("# Outside"));
+        let msg = p.message.clone().unwrap();
+        assert!(msg.contains("outside the bundle"), "{msg}");
+        assert_eq!(p.history.len(), 1);
+        // A directory in its place is no document either.
+        std::fs::remove_file(b.join("index.md")).unwrap();
+        std::fs::create_dir(b.join("index.md")).unwrap();
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        assert!(p.history.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_back_keeps_text_of_non_regular_input() {
+        let dir = crate::source::test_dir("pager-fifo");
+        let fifo = dir.join("pipe.md");
+        crate::source::mkfifo(&fifo);
+        std::fs::write(dir.join("other.md"), "# Other\n").unwrap();
+        let md = format!("{}[other](other.md)\n", long_doc(30));
+        let mut p = Pager::new(
+            md.clone(),
+            Some("pipe.md"),
+            Some(fifo),
+            &Caps::default(),
+            (60, 10),
+            Box::new(NoopRenderer),
+        );
+        p.handle_action(&Action::GoBottom);
+        let bottom = p.scroll_offset;
+        select_link(&mut p, "other.md");
+        p.handle_action(&Action::FollowLink);
+        assert!(p.markdown.contains("# Other"));
+        assert!(matches!(p.history[0].source, PageSource::Text(_)));
+        // The text is kept, so Back does not open the FIFO again.
+        p.handle_action(&Action::Back);
+        assert_eq!(p.markdown, md);
+        assert_eq!(p.scroll_offset, bottom);
     }
 
     #[test]
@@ -2102,6 +2654,128 @@ mod tests {
             p.message.as_deref(),
             Some("Links cannot be followed from standard input")
         );
+    }
+
+    // -- hidden characters --
+
+    fn doc_text(p: &Pager) -> String {
+        p.document
+            .lines
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn test_hidden_chars_warning_toggle_and_indicator() {
+        let md = format!("a\u{200B}b \u{202E}c\n\n{}", long_doc(40));
+        let mut p = pager(&md, 60, 10);
+        assert_eq!(p.hidden, 2);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("⚠ 2 hidden characters (i: hide markers)")
+        );
+        assert!(doc_text(&p).contains("a⟨ZWSP⟩b ⟨RLO⟩c"));
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(frame.contains("⟨ZWSP⟩"));
+        assert!(!frame.contains('\u{200B}') && !frame.contains('\u{202E}'));
+
+        p.handle_action(&Action::ScrollDown(10));
+        p.handle_action(&Action::ToggleHiddenMarkers);
+        assert!(!p.hidden_markers);
+        assert!(doc_text(&p).contains("ab c"));
+        assert!(!doc_text(&p).contains('⟨'));
+        assert_eq!(p.scroll_offset, 10);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("Markers hidden: 2 hidden characters removed (i: show)")
+        );
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(!frame.contains('\u{200B}') && !frame.contains('\u{202E}'));
+        // Without a message, a persistent indicator.
+        p.message = None;
+        assert!(
+            p.status_line().text.starts_with(" ⚠2 doc.md"),
+            "{:?}",
+            p.status_line()
+        );
+
+        p.handle_action(&Action::ToggleHiddenMarkers);
+        assert!(p.hidden_markers);
+        assert!(doc_text(&p).contains("a⟨ZWSP⟩b"));
+        assert_eq!(
+            p.message.as_deref(),
+            Some("Markers shown: 2 hidden characters")
+        );
+        p.message = None;
+        assert!(p.status_line().text.starts_with(" doc.md"));
+    }
+
+    #[test]
+    fn test_no_hidden_chars_no_warning() {
+        let mut p = pager("plain 👩\u{200D}💻 text", 60, 10);
+        assert_eq!(p.hidden, 0);
+        assert!(p.message.is_none());
+        p.handle_action(&Action::ToggleHiddenMarkers);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("No hidden characters (markers off)")
+        );
+        p.message = None;
+        assert!(p.status_line().text.starts_with(" doc.md"));
+        assert_eq!(p.hidden, 0);
+    }
+
+    #[test]
+    fn test_hidden_count_per_document() {
+        let dir = crate::source::test_dir("pager-hidden");
+        std::fs::write(dir.join("a.md"), "# A\n\n[b](b.md)\n").unwrap();
+        std::fs::write(dir.join("b.md"), "# B\n\nx\u{2060}y\n").unwrap();
+        let mut p = open_pager(&dir.join("a.md"), 60, 10);
+        assert_eq!(p.hidden, 0);
+        assert!(p.message.is_none());
+        p.handle_action(&Action::ToggleHiddenMarkers);
+        select_link(&mut p, "b.md");
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.hidden, 1);
+        assert_eq!(
+            p.message.as_deref(),
+            Some("⚠ 1 hidden character (i: show markers)")
+        );
+        // Markers stay off for the new document.
+        assert!(doc_text(&p).contains("xy"));
+        p.handle_action(&Action::Back);
+        assert_eq!(p.hidden, 0);
+        p.message = None;
+        assert!(!p.status_line().text.contains('⚠'));
+    }
+
+    #[test]
+    fn test_decoded_fragment_sanitized_in_status() {
+        let mut p = pager(
+            "[jump](#a%E2%80%8B%E2%81%A0%1B%5D0%3Bx%07)\n\n# A\n",
+            80,
+            10,
+        );
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.message.as_deref(), Some("No heading #a???]0;x?"));
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(frame.contains("No heading #a???]0;x?"));
+        assert!(!frame.contains('\u{200B}') && !frame.contains('\u{2060}'));
+        assert!(!frame.contains('\x07'));
+    }
+
+    #[test]
+    fn test_output_drops_control_chars() {
+        let mut p = pager("x", 40, 4);
+        p.document.lines = vec![StyledLine::new(vec![StyledSpan::plain(
+            "a\x07b\u{9b}c\x1b",
+        )])];
+        let frame = String::from_utf8(p.render_frame().unwrap()).unwrap();
+        assert!(frame.contains("abc"));
+        assert!(!frame.contains('\x07') && !frame.contains('\u{9b}'));
     }
 
     #[test]
@@ -2281,6 +2955,60 @@ mod tests {
         assert_eq!(state.current_idx, before);
         let line = state.current_match().unwrap().line_idx;
         assert!(line >= p.scroll_offset && line < p.scroll_offset + p.viewport_height);
+    }
+
+    #[test]
+    fn test_height_only_resize_does_not_rerender() {
+        let mut p = pager(&long_doc(200), 60, 20);
+        p.handle_action(&Action::GoBottom);
+        let lines = p.document.lines.as_ptr();
+        let total = p.document.lines.len();
+
+        p.handle_action(&Action::Resize(60, 40));
+        assert_eq!(p.document.lines.as_ptr(), lines, "document re-rendered");
+        assert_eq!(p.viewport_height, 39);
+        assert_eq!(p.scroll_offset, p.max_scroll(), "scroll clamped");
+
+        p.handle_action(&Action::Resize(60, 10));
+        assert_eq!(p.document.lines.as_ptr(), lines);
+        assert_eq!(p.document.lines.len(), total);
+        assert_eq!(p.viewport_height, 9);
+
+        // A width change still re-renders.
+        let md = "word ".repeat(400);
+        let mut p = pager(&md, 60, 20);
+        let before = p.document.lines.len();
+        p.handle_action(&Action::Resize(30, 20));
+        assert!(p.document.lines.len() > before);
+    }
+
+    #[test]
+    fn test_height_only_resize_keeps_current_match_visible() {
+        let md = (0..40).fold(String::new(), |mut s, i| {
+            let _ = writeln!(s, "para {i} {}\n", if i == 12 { "foo" } else { "bar" });
+            s
+        });
+        let mut p = pager(&md, 60, 31);
+        p.handle_action(&Action::StartSearch);
+        for c in "foo".chars() {
+            p.handle_action(&Action::SearchInput(c));
+        }
+        p.handle_action(&Action::SearchConfirm);
+        let line = p
+            .search_state
+            .as_ref()
+            .unwrap()
+            .current_match()
+            .unwrap()
+            .line_idx;
+        assert!(line >= p.scroll_offset && line < p.scroll_offset + p.viewport_height);
+        p.handle_action(&Action::Resize(60, 6));
+        assert!(
+            line >= p.scroll_offset && line < p.scroll_offset + p.viewport_height,
+            "{line} not in {}+{}",
+            p.scroll_offset,
+            p.viewport_height
+        );
     }
 
     #[test]

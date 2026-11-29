@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-11-29
+
+### Added
+
+- Hidden characters are shown as visible markers (`⟨ZWSP⟩`, `⟨RLO⟩`,
+  `⟨U+2061⟩`; tag characters decoded as `⟨hidden text: “…”⟩`), a document
+  that contains them opens with a warning, and `i` hides or shows the
+  markers. One shared character list (`src/sanitize.rs`) replaces the two
+  diverging ones and now also covers tag characters, U+2060–206F, the soft
+  hyphen and others; a last filter at the output never writes a control
+  character from a document. Legitimate uses stay untouched (emoji sequences,
+  keycaps, real subdivision flags, standardized and ideographic variation
+  selectors after a fitting base, joiners in scripts that need them, a
+  leading byte order mark). Hidden characters in frontmatter, link URLs and
+  `<template>`/`<script>`/`<style>` contents are counted even when not shown;
+  in diagrams, hidden tag text is shown as `⟨hidden text ×N⟩` and never
+  becomes diagram syntax. Overlong grapheme clusters (over 64 bytes, e.g.
+  endless ZWJ chains) are drawn as `�`.
+
+### Changed
+
+- The `auto` theme decides between dark and light from the terminal's own
+  text colour instead of a fixed background threshold, so code stays readable
+  on mid-grey backgrounds with dark text (contrast was 1.1–1.6:1). Syntax
+  tokens get a 3:1 contrast floor against the code panel, and every theme
+  role is checked against the background it is drawn on (inline code, status
+  bar, search matches).
+- Clickable links (OSC 8) show their real URL when the link text looks like
+  a URL, domain or e-mail address on a different host
+  (`[https://bank.example](https://evil.example)`), also when the address is
+  quoted or bracketed, an IP literal, or one of several mailto recipients.
+  Targets with userinfo or a non-ASCII or percent-encoded host are no longer
+  clickable, and the `Tab` message shows the target's scheme and host before
+  anything else in the status bar (non-ASCII hosts as punycode, userinfo and
+  invalid hosts flagged, every mailto recipient listed).
+- `--info` names the real reason when the terminal's colours were not asked
+  (NO_COLOR, 16 colours, no terminal) and shows whether `auto` resolved to
+  dark or light; `--list-themes` always asks the terminal.
+- CI also runs on `develop` and release branches, including the MSRV job,
+  plus a report-only `cargo audit` job; `make msrv` (part of `make ci`) checks
+  the minimum Rust version when that toolchain is installed.
+- The help overlay's keys are tested against the key bindings and `--help`.
+- Only a metadata block at the very start of a document is frontmatter; a
+  later `---` block is shown as YAML code.
+- Much lower memory for very large paragraphs (`yes | mdless-rs`: 4.7 GB →
+  1.1 GB per 20 MB of input) and for code panels in wide terminals: paragraphs
+  are wrapped in one pass and code-panel padding is drawn, not stored.
+- Changing only the terminal's height no longer re-renders the document.
+- The back stack keeps file paths instead of whole documents; a file is read
+  again on `Backspace` (a vanished file, or one that now leads outside the
+  bundle, is skipped with a message; a changed one is shown as it is now).
+
+### Fixed
+
+- A soft-wrapped line no longer ends in an underlined space after a link;
+  inline code keeps its padding at a soft wrap.
+- A search match inside an emoji sequence no longer splits it.
+- Text no longer disappears at the right edge of wrapped lines with
+  skin-tone or ZWJ emoji (👍🏽, 👩‍💻), and emoji are no longer cut in half.
+  Code blocks with VS16 emoji (❤️, ✔️) wrap instead of running past the
+  edge, the status bar fits file names with emoji, and arrow-flow boxes line
+  up when steps contain emoji. All display widths are now measured one way,
+  by grapheme cluster (`src/width.rs`).
+- Footnote references and definitions whose labels differ only in case or
+  spacing get the same number; a footnote definition nested in another one
+  no longer leaks into the body.
+- HTML blocks: `<pre>` keeps its line breaks and spaces, and the contents of
+  `<style>`, `<script>` and `<template>` are no longer shown as text (a `<`
+  inside a script no longer hides the rest of the block).
+- Link following can no longer leave an OKF bundle whose `index.md` differs
+  in small ways (trailing whitespace on the opening `---`, a byte order mark,
+  control characters, frontmatter over 64 KiB): bundle roots are detected by
+  the same rules used to display frontmatter, from at most the first 1 MiB of
+  each ancestor `index.md`, and an `index.md` that exists but cannot be read
+  counts as a root. A large ancestor `index.md` no longer delays opening a
+  file (7.7 MB: 28 s), and large frontmatter renders in linear time.
+- Relative links in a file opened through a symlink resolve from the
+  symlink's target.
+- The frontmatter summary shows numbers as written (`title: 007`,
+  `okf_version: 1.0`).
+- In the expanded frontmatter view, `superseded_by`, `resource` and
+  `computation` links follow the parsed YAML value; comments, quotes and
+  block scalars no longer break them.
+
 ## [2.1.1] - 2026-11-29
 
 ### Changed

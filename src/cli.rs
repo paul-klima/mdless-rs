@@ -7,13 +7,20 @@ use crate::theme::ThemeName;
 /// Environment variable that selects the theme (the `--theme` flag wins).
 pub const THEME_ENV: &str = "MDLESS_THEME";
 
-const AFTER_HELP: &str = "\
+/// `--help` epilogue; its key summary is checked against the help overlay
+/// (`help.rs` tests).
+pub const AFTER_HELP: &str = "\
 Keys: j/k scroll, Space/b page, g/G top/bottom, ]/[ headings, / search,
       n/N next/prev match, Tab/Enter select and follow a link, Backspace
-      back, m collapse/expand the frontmatter, h or ? help, q quit.
+      back, m collapse/expand the frontmatter, i show/hide hidden-character
+      markers, h or ? help, q quit.
 
 A directory opens its index.md (else README.md). Inside an OKF bundle (a
 root index.md with okf_version) links are only followed within the bundle.
+
+Hidden characters (zero-width and bidi controls, Unicode tag characters,
+control codes) are shown as markers such as ⟨ZWSP⟩ or ⟨hidden text: “…”⟩,
+with a warning in the status bar; they are never written raw.
 
 When stdout is not a terminal, the rendered document is written as plain text.
 

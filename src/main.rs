@@ -1,4 +1,6 @@
-#![allow(missing_docs)]
+//! mdless-rs: a terminal markdown pager with syntax highlighting, OKF
+//! document support and (with the `ascii` feature) Mermaid diagrams.
+
 #[cfg(feature = "ascii")]
 mod ascii_render;
 mod cli;
@@ -13,12 +15,14 @@ mod okf;
 mod pager;
 mod parser;
 mod renderer;
+mod sanitize;
 mod search;
 mod source;
 mod style;
 mod table;
 mod termcaps;
 mod theme;
+mod width;
 mod wrap;
 
 use std::io::{self, BufWriter, IsTerminal, Write};
@@ -32,8 +36,6 @@ const MIN_PIPE_WIDTH: usize = 20;
 const MAX_PIPE_WIDTH: usize = 1000;
 const DEFAULT_PIPE_WIDTH: usize = 80;
 
-const TRUNCATED_WARNING: &str = "warning: input truncated at 100 MiB";
-
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -42,7 +44,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             // One line, with control/bidi characters from paths neutralised.
-            let msg = pager::sanitize_for_display(&format!("{err:#}"));
+            let msg = sanitize::for_display(&format!("{err:#}"));
             let _ = writeln!(io::stderr(), "mdless-rs: {msg}");
             ExitCode::FAILURE
         }
@@ -61,7 +63,7 @@ fn run() -> Result<ExitCode> {
     let env_theme = std::env::var(cli::THEME_ENV).ok();
     let (choice, source) = cli::theme_choice(args.theme, env_theme.as_deref());
     if let cli::ThemeSource::InvalidEnv(value) = &source {
-        let value = pager::sanitize_for_display(value);
+        let value = sanitize::for_display(value);
         let _ = writeln!(
             io::stderr(),
             "mdless-rs: ignoring {}={value}: not a theme (see --list-themes)",
@@ -70,7 +72,9 @@ fn run() -> Result<ExitCode> {
     }
     if args.list_themes {
         let styled = io::stdout().is_terminal();
-        let caps = detect_caps(choice == theme::ThemeName::Auto);
+        // The samples (and auto's "now:") need the terminal's colours,
+        // whichever theme is selected.
+        let caps = detect_caps(styled);
         let mut out = io::stdout().lock();
         return match info::list_themes(&mut out, &caps, choice, styled) {
             Err(e) if is_broken_pipe(&e) => Ok(ExitCode::SUCCESS),
@@ -89,7 +93,7 @@ fn run() -> Result<ExitCode> {
     // Not a terminal (piped/redirected): print plain text, no escape codes.
     if !io::stdout().is_terminal() {
         if input.truncated {
-            let _ = writeln!(io::stderr(), "mdless-rs: {TRUNCATED_WARNING}");
+            let _ = writeln!(io::stderr(), "mdless-rs: {}", source::truncated_warning());
         }
         let width = piped_width(std::env::var("COLUMNS").ok().as_deref(), || {
             terminal::size().ok().map(|(w, _)| usize::from(w))
@@ -117,7 +121,7 @@ fn run() -> Result<ExitCode> {
         diagram_renderer,
     );
     if input.truncated {
-        pager.set_message(TRUNCATED_WARNING);
+        pager.set_message(source::truncated_warning());
     }
     let outcome = pager.run()?;
     Ok(outcome.map_or(ExitCode::SUCCESS, pager::exit_with_signal))
@@ -125,18 +129,14 @@ fn run() -> Result<ExitCode> {
 
 /// Detect the terminal's capabilities from the environment and, with
 /// `query`, ask the terminal for its background and foreground (OSC 11/10).
-/// The query is only sent when stdout is a terminal, colours are on and the
-/// terminal has more than 16 colours. Stdin may be a pipe (`cat x.md |
-/// mdless-rs`): the query goes to the terminal itself, and in the pager path
-/// it runs only after stdin has been read.
+/// When it is not sent is decided (and recorded) by [`termcaps::Caps::ask_colors`].
+/// Stdin may be a pipe (`cat x.md | mdless-rs`): the query goes to the
+/// terminal itself, and in the pager path it runs only after stdin has been
+/// read.
 fn detect_caps(query: bool) -> termcaps::Caps {
     let mut caps = termcaps::detect_from_env();
-    if query
-        && !caps.no_color
-        && caps.depth != theme::ColorDepth::Ansi16
-        && io::stdout().is_terminal()
-    {
-        caps.colors = termcaps::query_colors(termcaps::QUERY_TIMEOUT);
+    if query {
+        caps.ask_colors(io::stdout().is_terminal());
     }
     caps
 }
@@ -174,14 +174,27 @@ fn piped_width(columns: Option<&str>, terminal_width: impl FnOnce() -> Option<us
 /// Write the document as plain text (no escape sequences).
 fn write_plain(lines: &[style::StyledLine]) -> io::Result<()> {
     let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
-    for dl in lines {
-        let line = dl;
+    write_lines(&mut out, lines)?;
+    out.flush()
+}
+
+/// Write lines as plain text, the padding as spaces.
+fn write_lines(out: &mut impl Write, lines: &[style::StyledLine]) -> io::Result<()> {
+    const SPACES: &[u8] = &[b' '; 64];
+    for line in lines {
         for span in &line.spans {
-            out.write_all(span.text.as_bytes())?;
+            let text = crate::width::drawable(&span.text);
+            out.write_all(sanitize::output_safe(&text).as_bytes())?;
+        }
+        let mut pad = line.pad_width();
+        while pad > 0 {
+            let n = pad.min(SPACES.len());
+            out.write_all(SPACES.get(..n).unwrap_or_default())?;
+            pad -= n;
         }
         out.write_all(b"\n")?;
     }
-    out.flush()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -198,6 +211,18 @@ mod tests {
         assert_eq!(piped_width(None, || None), 80);
         assert_eq!(piped_width(Some("5"), || None), 20);
         assert_eq!(piped_width(Some("1000000000"), || None), 1000);
+    }
+
+    #[test]
+    fn test_write_lines_expands_padding() {
+        let mut line = style::StyledLine::new(vec![style::StyledSpan::plain(" code")]);
+        line.pad = style::Pad::new(70, crossterm::style::Color::Blue);
+        let mut out = Vec::new();
+        write_lines(&mut out, &[line, style::StyledLine::empty()]).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(" code{}\n\n", " ".repeat(70))
+        );
     }
 
     #[test]

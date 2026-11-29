@@ -41,32 +41,60 @@ processor); the OSC 8 heuristic below is enough (no setting); two releases.
 
 ## 2.2.0 — one width model, visible hidden characters, safer links
 
-- [ ] One shared `width.rs` (grapheme clusters); the pager drops text after skin-tone/ZWJ emoji today
-- [ ] One shared `sanitize.rs`; add tag characters (U+E0000–E007F), U+2060–2064, U+206A–206F, U+FFF9–FFFB, U+180E, soft hyphen; a last-line Cc filter at the output
-- [ ] Show hidden characters as visible markers, warn when a document contains them, and a key to hide the markers
-- [ ] OSC 8: show `(url)`/host when the link text looks like a URL or domain with a different host; no OSC 8 for targets with userinfo or a non-ASCII host; the Tab message always shows scheme and host
-- [ ] Light/dark decision from the terminal's text colour instead of a 0.5 luminance threshold (mid-grey backgrounds get unreadable code)
-- [ ] Rendered memory is 30–240× the input [robust-4, security-4]; height-only resizes re-render everything [robust-3]; the back stack keeps 100 full documents [pager-2, arch-5]
-- [ ] Footnotes: label case [parser-2]; nested definitions leak into the body [parser-5]
-- [ ] HTML `<pre>` whitespace and `<style>`/`<script>` contents [parser-4]
-- [ ] Expanded frontmatter links use the raw YAML line as target [parser-3]
-- [ ] OKF: bundle detection fails open [okf-1]; symlinked start file [okf-2]; numeric scalars reformatted [okf-3]
-- [ ] Wrapped lines keep a trailing space that carries underline/background [layout-2]
-- [ ] Contrast checked against the page, not the role's own background [theme-2]; `--list-themes` "now:" [theme-3]; `--info` reason [theme-4, arch-1]
-- [ ] MSRV only checked on `main` [arch-2]; dead panic re-activation path [arch-3]; the Rgb guard test covers 10 of 20 modules [arch-4]; duplicated constants [arch-6]
+- [x] One shared `width.rs` (grapheme clusters); the pager drops text after skin-tone/ZWJ emoji today
+- [x] One shared `sanitize.rs`; add tag characters (U+E0000–E007F), U+2060–2064, U+206A–206F, U+FFF9–FFFB, U+180E, soft hyphen; a last-line Cc filter at the output
+- [x] Show hidden characters as visible markers, warn when a document contains them, and a key to hide the markers
+- [x] OSC 8: show `(url)`/host when the link text looks like a URL or domain with a different host; no OSC 8 for targets with userinfo or a non-ASCII host; the Tab message always shows scheme and host
+- [x] Light/dark decision from the terminal's text colour instead of a 0.5 luminance threshold (mid-grey backgrounds get unreadable code)
+- [x] Rendered memory is 30–240× the input [robust-4, security-4]; height-only resizes re-render everything [robust-3]; the back stack keeps 100 full documents [pager-2, arch-5]
+- [x] Footnotes: label case [parser-2]; nested definitions leak into the body [parser-5]
+- [x] HTML `<pre>` whitespace and `<style>`/`<script>` contents [parser-4]
+- [x] Expanded frontmatter links use the raw YAML line as target [parser-3]
+- [x] OKF: bundle detection fails open [okf-1]; symlinked start file [okf-2]; numeric scalars reformatted [okf-3]
+- [x] Wrapped lines keep a trailing space that carries underline/background [layout-2]
+- [x] Contrast checked against the page, not the role's own background [theme-2]; `--list-themes` "now:" [theme-3]; `--info` reason [theme-4, arch-1]
+- [x] MSRV only checked on `main` [arch-2]; dead panic re-activation path [arch-3]; the Rgb guard test covers 10 of 20 modules [arch-4]; duplicated constants [arch-6]
+
+Left open by 2.2.0 (follow-ups):
+
+- Terminal-dependent width policy: ambiguous-wide characters (CJK locales),
+  the DECRQM ?2027 grapheme-mode query, and terminals that measure per code
+  point (VTE, xterm, Alacritty), where ZWJ emoji lines can now run past the
+  edge instead of being clipped.
+- figurehead measures boxes with its own unicode-width per character; Mermaid
+  nodes with ZWJ emoji can lose their right border (compare row widths and
+  fall back to the source).
+- Punycode in the `Tab` message folds letter case only, not full IDNA
+  mapping.
+- The 300 ms highlighting limit applies only in the pager, not to piped
+  output.
+- Duplicate footnote definitions with the same label each get an entry
+  under the same number; pulldown-cmark does not end a `<script>` HTML block
+  at an uppercase `</SCRIPT>`.
 
 Not planned: footnote definitions are quadratic inside pulldown-cmark 0.13.1 [robust-5] (report upstream).
 
 # Performance
 
 - Every re-render (resize, `m`, Backspace) parses and highlights the whole
-  document again; nothing is cached and highlighting has no size cap. A 2.4 MB
-  code block took 4 s; 20 MB of prose used about 830 MB RSS.
+  document again; nothing is cached (highlighting is capped since 2.1.1).
+- figurehead's output is not deterministic: `samples/mermaid.md` renders one
+  row differently from run to run (`▼` vs `│`); report upstream or sort its
+  input.
 - Cache rendered diagrams across resizes.
 - The scroll position is restored proportionally after a resize instead of
   being tied to a source position, so it drifts.
+- About 47 bytes per inline item remain in pulldown-cmark's parse tree (most
+  of the 1.1 GB for 20 MB of one-word lines); one span per style change in
+  the output.
 
 # Rendering
+
+- HTML comments (`<!-- … -->`) are not shown at all, so they can hide
+  instructions for agents just like tag characters; consider a marker such as
+  `⟨comment⟩` that `i` reveals.
+- Hidden-character markers inside Mermaid labels are plain text, without the
+  `hidden` style; markers are not counted in fence info strings.
 
 - In `mono` (and `NO_COLOR`) H1–H4 are all plain bold, and piped output has no
   heading cues at all; consider level prefixes or glyphs.

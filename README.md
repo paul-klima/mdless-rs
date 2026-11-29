@@ -301,6 +301,7 @@ Most motion keys accept a count prefix, like `less`/vi: `5j`, `3n`, `2]`, and `5
 | Enter | Follow the selected link |
 | Backspace | Back to the previous document (and its scroll position) |
 | m | Collapse / expand the frontmatter |
+| i | Show / hide the hidden-character markers |
 | Esc | Clear search highlighting and link selection / close help |
 | h / ? / H | Toggle help (j/k scroll it; Esc or q closes it) |
 | Ctrl+L | Redraw the screen |
@@ -320,7 +321,8 @@ Search is **literal** (not a regex) and **smart-case**: it ignores case unless t
 ## Development
 
 ```sh
-make ci        # the quality gate: fmt check, clippy --all-targets and tests for both feature sets
+make ci        # the quality gate: fmt check, clippy --all-targets and tests for both feature sets, MSRV check
+make msrv      # cargo check with the rust-version toolchain (skipped if it is not installed)
 make test      # cargo test, with and without --features ascii
 make lint      # clippy --all-targets -D warnings, with and without --features ascii
 make release   # make ci, then make build
@@ -330,11 +332,45 @@ make release   # make ci, then make build
 run by GitHub Actions) is the gate. All cargo commands in the Makefile run
 under `nice -n 10`; use `make NICE= <target>` to run at normal priority.
 
+## Hidden characters
+
+Some characters draw nothing but change the text: zero-width spaces, bidi
+overrides that reorder what you see, soft hyphens, control codes, and Unicode
+tag characters, which can carry invisible instructions that an AI agent reads
+but a person does not see. mdless-rs shows each run of them as a marker, such
+as `⟨ZWSP⟩`, `⟨RLO⟩`, `⟨U+2061⟩` or, for tag characters, the decoded text
+`⟨hidden text: “…”⟩`. A document that contains hidden characters opens with a
+warning in the status bar (`⚠ 4 hidden characters (i: hide markers)`).
+
+`i` hides the markers, like turning off formatting marks in a word processor.
+The characters themselves are still removed, never sent to the terminal, and
+the status bar keeps a `⚠4` indicator while the markers are hidden. Piped
+output always shows the markers. Hidden characters in frontmatter, link URLs
+and `<template>`/`<script>`/`<style>` contents are counted even when they are
+not displayed. In diagrams, hidden tag text is shown as `⟨hidden text ×N⟩`
+without decoding it, so it cannot add diagram syntax.
+
+Left alone, because they are legitimate: ZWJ/ZWNJ between two non-Latin
+characters (emoji sequences such as 👩‍💻, Persian and Indic joiners); VS15/VS16
+after an emoji or symbol (❤️, ©️) or in a keycap (1️⃣); VS1–VS14 after a
+character with standardized variants; VS17–VS256 only after a CJK ideograph;
+tag characters only in a real subdivision flag (🏴 + 2–6 lowercase letters or
+digits + cancel tag); the CR of CRLF and a leading byte order mark (dropped
+silently); TAB and LF.
+
 ## Security
 
-Documents are untrusted input. Control, bidi and zero-width characters are
-stripped before anything reaches the terminal; OSC 8 hyperlinks only carry
-`http`, `https`, `mailto`, `ftp` and `file` targets; links are followed only
+Documents are untrusted input. Control, bidi, zero-width and tag characters
+never reach the terminal (they are shown as markers, see
+[Hidden characters](#hidden-characters)); OSC 8 hyperlinks only carry
+`http`, `https`, `mailto`, `ftp` and `file` targets. A clickable link hides
+its URL, except when the link text looks like an address (URL, domain or
+e-mail) on a different host, even quoted or in brackets, or when any
+recipient of a `mailto:` link is: then the real URL is shown next to it.
+Targets with userinfo (`user@host`) or a non-ASCII or percent-encoded host are
+never made clickable, and `Tab` shows the selected link's scheme and host
+before anything else in the status bar (non-ASCII hosts as punycode, every
+mailto recipient). Links are followed only
 inside the document's OKF bundle (`..` and symlinks are resolved first); input
 is capped at 100 MiB and Mermaid sources at 64 KiB / 2000 lines. Open security
 work is tracked in the [backlog](docs/backlog.md).

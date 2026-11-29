@@ -209,8 +209,7 @@ impl StyledSpan {
 
     #[cfg(test)]
     pub fn display_width(&self) -> usize {
-        use unicode_width::UnicodeWidthStr;
-        UnicodeWidthStr::width(self.text.as_str())
+        crate::width::width(&self.text)
     }
 }
 
@@ -221,11 +220,17 @@ const LINK_SCHEMES: [&str; 5] = ["http://", "https://", "mailto:", "ftp://", "fi
 
 /// The OSC 8 target for a link URL, or `None` if it should not be a
 /// hyperlink: relative or unknown-scheme URLs, overlong URLs, and URLs with
-/// control characters. Spaces and non-ASCII bytes are percent-encoded so
-/// the result is printable ASCII and cannot end the escape sequence.
+/// control characters, and URLs whose host is disguised (userinfo, a
+/// non-ASCII or percent-encoded host, see [`crate::links::deceptive_host`]);
+/// these keep a visible `(url)`. Spaces and non-ASCII bytes are
+/// percent-encoded so the result is printable ASCII and cannot end the
+/// escape sequence.
 pub fn hyperlink_target(url: &str) -> Option<Arc<str>> {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    if !LINK_SCHEMES.iter().any(|s| lower.starts_with(s)) || url.chars().any(char::is_control) {
+    if !LINK_SCHEMES.iter().any(|s| lower.starts_with(s))
+        || url.chars().any(char::is_control)
+        || crate::links::deceptive_host(url)
+    {
         return None;
     }
     let mut out = String::with_capacity(url.len());
@@ -242,24 +247,75 @@ pub fn hyperlink_target(url: &str) -> Option<Arc<str>> {
     (out.len() <= MAX_LINK_LEN).then(|| Arc::from(out))
 }
 
+/// Blank cells on a background colour drawn after a line's spans (a code
+/// panel's background up to the right edge), kept as a width instead of a
+/// string of spaces. Small on purpose: every line has room for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pad {
+    pub width: u16,
+    pub bg: Color,
+}
+
+impl Pad {
+    /// `width` blank cells on `bg` (none for zero; saturates at `u16::MAX`,
+    /// wider than any terminal).
+    pub fn new(width: usize, bg: Color) -> Option<Self> {
+        (width > 0).then(|| Self {
+            width: u16::try_from(width).unwrap_or(u16::MAX),
+            bg,
+        })
+    }
+
+    pub const fn style(self) -> SpanStyle {
+        SpanStyle::PLAIN.on(self.bg)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
+    /// Trailing blank cells; not part of [`Self::plain_text`].
+    pub pad: Option<Pad>,
 }
 
 impl StyledLine {
     pub const fn new(spans: Vec<StyledSpan>) -> Self {
-        Self { spans }
+        Self { spans, pad: None }
     }
 
     pub const fn empty() -> Self {
-        Self { spans: vec![] }
+        Self {
+            spans: vec![],
+            pad: None,
+        }
     }
 
-    /// Total display width of all spans.
+    /// Total display width of all spans and the padding.
     #[cfg(test)]
     pub fn width(&self) -> usize {
-        self.spans.iter().map(StyledSpan::display_width).sum()
+        self.spans
+            .iter()
+            .map(StyledSpan::display_width)
+            .sum::<usize>()
+            + self.pad_width()
+    }
+
+    /// Width of the trailing padding.
+    pub fn pad_width(&self) -> usize {
+        self.pad.map_or(0, |p| usize::from(p.width))
+    }
+
+    /// The spans with the padding as a final span of spaces, as drawn.
+    #[cfg(test)]
+    pub fn padded_spans(&self) -> Vec<StyledSpan> {
+        let mut spans = self.spans.clone();
+        if let Some(pad) = self.pad {
+            spans.push(StyledSpan::new(
+                " ".repeat(usize::from(pad.width)),
+                pad.style(),
+            ));
+        }
+        spans
     }
 
     pub fn plain_text(&self) -> String {
@@ -395,6 +451,32 @@ mod tests {
         }
         let long = format!("https://x.org/{}", "a".repeat(3000));
         assert!(hyperlink_target(&long).is_none());
+    }
+
+    #[test]
+    fn test_hyperlink_target_refuses_deceptive_hosts() {
+        for bad in [
+            "https://bank.example:x@evil.example/",
+            "https://user@evil.example/",
+            "https://bank.example.com%2Flogin:pw@evil.example/",
+            "https://evil.example\\@bank.example/",
+            "https://b\u{430}nk.example/",
+            "https://b%61nk.example/",
+            "mailto:support@b\u{430}nk.example",
+        ] {
+            assert!(hyperlink_target(bad).is_none(), "{bad:?}");
+        }
+        for good in [
+            "https://evil.example/a@b",
+            "https://x.org/?q=a@b",
+            "https://x.org/%C3%BC",
+            "https://x.org:8443/",
+            "http://[::1]/",
+            "mailto:a@b.c",
+            "file:///etc/passwd",
+        ] {
+            assert!(hyperlink_target(good).is_some(), "{good:?}");
+        }
     }
 
     #[test]

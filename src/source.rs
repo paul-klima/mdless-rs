@@ -5,11 +5,21 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// Maximum input size: 100 MiB. Prevents OOM from huge files or infinite streams.
-pub const MAX_INPUT_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum input size in MiB (see [`MAX_INPUT_BYTES`]).
+const MAX_INPUT_MIB: u64 = 100;
 
-/// Files opened when a directory is given, in order of preference.
-const DIRECTORY_DOCUMENTS: [&str; 2] = ["index.md", "README.md"];
+/// Maximum input size: 100 MiB. Prevents OOM from huge files or infinite streams.
+pub const MAX_INPUT_BYTES: u64 = MAX_INPUT_MIB * 1024 * 1024;
+
+/// Files opened for a directory, in order of preference. A directory given
+/// on the command line (or opened outside a bundle) uses all of them; a
+/// directory link inside an OKF bundle only the first (`links::resolve`).
+pub const DIRECTORY_DOCUMENTS: [&str; 2] = ["index.md", "README.md"];
+
+/// Message shown when [`read_limited`] truncated the input.
+pub fn truncated_warning() -> String {
+    format!("warning: input truncated at {MAX_INPUT_MIB} MiB")
+}
 
 /// Input text plus where it came from.
 #[derive(Debug)]
@@ -34,8 +44,9 @@ pub fn document_path(path: &Path) -> Result<PathBuf> {
         .find(|p| p.is_file())
         .with_context(|| {
             format!(
-                "{}: is a directory (no index.md or README.md)",
-                path.display()
+                "{}: is a directory (no {})",
+                path.display(),
+                DIRECTORY_DOCUMENTS.join(" or ")
             )
         })
 }

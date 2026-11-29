@@ -425,18 +425,15 @@ fn outside_role(g: &Grid<'_>, marks: &Marks, r: usize, c: usize, ch: char) -> Ro
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-    use unicode_width::UnicodeWidthChar;
 
     /// Rows of display cells; the right half of a wide char is `WIDE`.
     fn grid(text: &str) -> Vec<Vec<char>> {
         text.lines()
             .map(|line| {
                 let mut row = Vec::new();
-                for ch in line.chars() {
-                    row.push(ch);
-                    if UnicodeWidthChar::width(ch) == Some(2) {
-                        row.push(WIDE);
-                    }
+                for (cluster, w) in crate::width::clusters(line) {
+                    row.push(cluster.chars().next().unwrap_or(' '));
+                    row.extend(std::iter::repeat_n(WIDE, w.saturating_sub(1)));
                 }
                 row
             })
