@@ -1332,7 +1332,7 @@ impl Pager {
         self.search_state = None;
         self.rebuild();
         if source.truncated {
-            self.set_message("warning: input truncated at 100 MiB");
+            self.set_message(crate::source::truncated_warning());
         }
         if let Some(fragment) = fragment {
             self.jump_to_anchor(fragment);
