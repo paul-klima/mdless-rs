@@ -10,7 +10,12 @@
 //! (a test checks this).
 //!
 //! Terminals that draw emoji sequences codepoint by codepoint (or East
-//! Asian Ambiguous characters two cells wide) are not modelled.
+//! Asian Ambiguous characters two cells wide) are not modelled. A cluster
+//! longer than [`MAX_CLUSTER_BYTES`] (an endless ZWJ chain or a pile of
+//! combining marks) is one cell drawn as [`REPLACEMENT`] ([`drawable`]), so
+//! what is written for one cell stays bounded on any terminal.
+
+use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -18,9 +23,38 @@ use unicode_width::UnicodeWidthStr;
 /// Columns between tab stops.
 pub const TAB_WIDTH: usize = 4;
 
+/// Longest cluster drawn as itself. The longest emoji sequences (a couple
+/// with skin tones, a subdivision flag) take about 35 bytes.
+const MAX_CLUSTER_BYTES: usize = 64;
+
+/// Drawn in place of a longer cluster; one cell wide.
+pub const REPLACEMENT: &str = "\u{fffd}";
+
 /// Display width of one grapheme cluster.
 fn cluster_width(cluster: &str) -> usize {
-    UnicodeWidthStr::width(cluster)
+    if cluster.len() > MAX_CLUSTER_BYTES {
+        1
+    } else {
+        UnicodeWidthStr::width(cluster)
+    }
+}
+
+/// `text` as it is drawn: each cluster longer than [`MAX_CLUSTER_BYTES`]
+/// becomes [`REPLACEMENT`] (the width every measurement here gives it).
+pub fn drawable(text: &str) -> Cow<'_, str> {
+    if text.len() <= MAX_CLUSTER_BYTES || !text.graphemes(true).any(|g| g.len() > MAX_CLUSTER_BYTES)
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len().min(4096));
+    for g in text.graphemes(true) {
+        out.push_str(if g.len() > MAX_CLUSTER_BYTES {
+            REPLACEMENT
+        } else {
+            g
+        });
+    }
+    Cow::Owned(out)
 }
 
 /// The grapheme clusters of `text`, each with its display width.
@@ -71,6 +105,36 @@ pub fn fit_suffix(text: &str, max: usize) -> (&str, usize) {
         start -= cluster.len();
     }
     (text.get(start..).unwrap_or(""), used)
+}
+
+/// Widen byte ranges into `text` (sorted by start, not overlapping) to
+/// cluster boundaries, so a range never splits a cluster. One pass.
+pub fn snap_to_clusters(text: &str, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut bounds = text
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .peekable();
+    let mut last = 0;
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        while let Some(&b) = bounds.peek()
+            && b <= start
+        {
+            last = b;
+            bounds.next();
+        }
+        let snapped_start = last;
+        while let Some(&b) = bounds.peek()
+            && b < end
+        {
+            last = b;
+            bounds.next();
+        }
+        let snapped_end = bounds.peek().copied().unwrap_or(text.len());
+        out.push((snapped_start, snapped_end));
+    }
+    out
 }
 
 /// Fit `text` into `max` cells, replacing the *end* with `…` if needed.
@@ -147,6 +211,29 @@ mod tests {
         assert_eq!(clusters("a👩‍💻b").count(), 3);
     }
 
+    /// A cluster can chain any number of emoji (or marks); one that long is
+    /// one cell drawn as `�`, so a row never carries an unbounded glyph.
+    #[test]
+    fn test_oversized_cluster_is_one_replacement_cell() {
+        let chain = format!("👩{}", "\u{200d}👩".repeat(15_000));
+        assert!(chain.len() > 100_000);
+        assert_eq!(clusters(&chain).count(), 1);
+        assert_eq!(width(&chain), 1);
+        let line = format!("x {chain} y");
+        assert_eq!(width(&line), 5);
+        assert_eq!(drawable(&line), "x \u{fffd} y");
+        assert_eq!(fit_prefix(&line, 3), (format!("x {chain}").as_str(), 3));
+        let zalgo = format!("e{}", "\u{301}".repeat(100));
+        assert_eq!(width(&zalgo), 1);
+        assert_eq!(drawable(&zalgo), "\u{fffd}");
+        // Real sequences are kept: the longest RGI emoji, a tag flag.
+        for ok in ["👨🏻\u{200d}❤️\u{200d}💋\u{200d}👨🏼", "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "👨‍👩‍👧‍👦", "e\u{301}"]
+        {
+            assert_eq!(drawable(ok), ok);
+            assert!(matches!(drawable(ok), std::borrow::Cow::Borrowed(_)));
+        }
+    }
+
     #[cfg(feature = "ascii")]
     #[test]
     fn test_exceeds() {
@@ -163,6 +250,23 @@ mod tests {
         assert_eq!(fit_suffix("a❤️b", 2), ("b", 1));
         assert_eq!(fit_suffix("a❤️b", 3), ("❤️b", 3));
         assert_eq!(fit_suffix("abc", 10), ("abc", 3));
+    }
+
+    #[test]
+    fn test_snap_to_clusters() {
+        let text = "a👩\u{200d}💻b";
+        let zwj = 1 + "👩".len();
+        let end = text.len() - 1;
+        assert_eq!(snap_to_clusters(text, &[(zwj, zwj + 3)]), [(1, end)]);
+        assert_eq!(
+            snap_to_clusters(text, &[(0, 1), (end, end + 1)]),
+            [(0, 1), (end, end + 1)]
+        );
+        assert_eq!(
+            snap_to_clusters(text, &[(0, 2), (end, end + 1)]),
+            [(0, end), (end, end + 1)]
+        );
+        assert_eq!(snap_to_clusters("", &[]), []);
     }
 
     #[test]

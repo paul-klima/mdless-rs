@@ -1943,6 +1943,36 @@ fn hidden_tag(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Split raw text (the content of `<style>` or `<script>`) at its closing
+/// tag: `</name` (any case) followed by whitespace, `/`, `>` or the end.
+/// Returns the content and what follows the closing tag's `>`; without a
+/// closing tag, everything is content. Linear: each `</` is checked once.
+fn split_raw_text<'a>(text: &'a str, name: &str) -> (&'a str, &'a str) {
+    let mut from = 0;
+    while let Some(i) = text.get(from..).and_then(|t| t.find("</")) {
+        let start = from + i;
+        let after_lt = start + 2;
+        let end_name = after_lt + name.len();
+        let name_matches = text
+            .get(after_lt..end_name)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name));
+        let delimited = text
+            .as_bytes()
+            .get(end_name)
+            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>');
+        if name_matches && delimited {
+            let content = text.get(..start).unwrap_or(text);
+            let after = text
+                .get(end_name..)
+                .and_then(|t| t.find('>').and_then(|g| t.get(g + 1..)))
+                .unwrap_or("");
+            return (content, after);
+        }
+        from = after_lt;
+    }
+    (text, "")
+}
+
 /// Track a tag seen inside a hidden element: its closing tag ends it, and
 /// a nested `<template>` must be closed first.
 fn update_hidden(hidden: &mut Option<(&'static str, usize)>, tag: &HtmlTag) {
@@ -2050,12 +2080,22 @@ impl HtmlLines {
             if part.is_empty() {
                 continue;
             }
-            let expanded = width::expand_tabs(part, self.col).0;
-            let spans = doc_spans(&expanded, self.style, self.marks, &mut self.hidden_count);
-            if !spans.is_empty() {
-                for span in spans {
-                    self.push(span);
-                }
+            // Tabs are expanded piece by piece, from the column the drawn
+            // text (markers included) has reached.
+            for piece in sanitize::pieces(part) {
+                let span = match piece {
+                    Piece::Text(t) => {
+                        StyledSpan::new(width::expand_tabs(&t, self.col).0, self.style)
+                    }
+                    Piece::Hidden { marker, count } => {
+                        self.hidden_count += count;
+                        if !self.marks.show {
+                            continue;
+                        }
+                        StyledSpan::new(marker, self.marks.style.merge_over(&self.style))
+                    }
+                };
+                self.push(span);
                 self.line_pre = true;
             }
         }
@@ -2107,7 +2147,15 @@ fn html_to_lines(
     let mut gt: Option<usize> = None;
     let mut no_gt_left = false;
     while !rest.is_empty() {
-        // Comments do not exist in the raw text of style and script.
+        // Style and script are raw text: no tags or comments inside, only
+        // their own closing tag ends them.
+        if let Some((name, _)) = hidden
+            && name != "template"
+        {
+            rest = split_raw_text(rest, name).1;
+            hidden = None;
+            continue;
+        }
         if hidden.is_none()
             && let Some(after) = rest.strip_prefix("<!--")
         {
@@ -3446,6 +3494,15 @@ mod tests {
         assert!(!text.contains('<'), "{text}");
     }
 
+    /// Tab stops in `<pre>` count a marker as the cells it is drawn in,
+    /// whether or not a tag sits between it and the tab.
+    #[test]
+    fn test_html_pre_tabs_after_markers() {
+        let md = "<pre>\n\u{200b}\tc\nx<b>\u{200b}</b>\td\n</pre>\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(lines, ["⟨ZWSP⟩  c", "x⟨ZWSP⟩ d"], "{lines:?}");
+    }
+
     #[test]
     fn test_html_pre_keeps_lines_and_spaces() {
         let md = "<pre>\n+-----+\n| box |\n+-----+\n  indented\n\n\tx &lt; <b>y</b>  z\n</pre>\n\nafter\n";
@@ -3478,11 +3535,38 @@ mod tests {
         assert_eq!(lines, ["shown too", "", "after"], "{lines:?}");
     }
 
+    /// Style and script are raw text: only their own closing tag ends them,
+    /// so a '<' in the code does not swallow it (and the rest of the block).
+    #[test]
+    fn test_html_raw_text_ends_only_at_its_closing_tag() {
+        let lines = render_plain("<div><script>a<b</script>shown</div>\n", 60);
+        assert_eq!(lines, ["shown"], "{lines:?}");
+        let md = "<div>\n<script>for (let i = 0; i<n; i++) {}</script>\n<p>Visible paragraph</p>\n<pre>keep me</pre>\n</div>\n\nafter\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(
+            lines,
+            ["Visible paragraph", "keep me", "", "after"],
+            "{lines:?}"
+        );
+        let md = "<details>\n<summary>Click</summary>\n<style>a::after{content:\"<x\"}</style>\nThe body text.\n</details>\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(lines, ["▸ Click", "The body text."], "{lines:?}");
+        // Case-insensitive; `</scripts>` or `</style` inside a script is text.
+        let md = "<div><SCRIPT>x</scripts></style>y</ScRiPt >shown</div>\n";
+        assert_eq!(render_plain(md, 60), ["shown"]);
+        let md = "<div><style>x</style/>shown</div>\n";
+        assert_eq!(render_plain(md, 60), ["shown"]);
+        // Unclosed: the rest of the block is script.
+        let lines = render_plain("<div><script>a<b>c</div>\n", 60);
+        assert!(lines.iter().all(String::is_empty), "{lines:?}");
+    }
+
     #[test]
     fn test_html_pre_and_skip_bounded() {
         assert_fast(&format!("<pre>\n{}</pre>\n", "\t<\n".repeat(500_000)), 10);
         assert_fast(&format!("<script>\n{}\n", "</".repeat(1_000_000)), 10);
         assert_fast(&format!("<script>\n{}\n", "</x ".repeat(500_000)), 10);
+        assert_fast(&format!("<style>\n{}\n", "</styl<".repeat(500_000)), 10);
         assert_fast(
             &format!("<div><template>{}x\n", "<template>".repeat(200_000)),
             10,

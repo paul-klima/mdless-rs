@@ -283,6 +283,18 @@ fn line_segments<'a>(
     look: Look,
 ) -> Vec<Segment<'a>> {
     let mut out = Vec::with_capacity(line.spans.len() + matches.len() * 2);
+    // Matches cover whole clusters: a cluster is never split (measured or
+    // drawn in two pieces).
+    let snapped: Vec<(usize, usize, bool)> = if matches.is_empty() {
+        Vec::new()
+    } else {
+        let ranges: Vec<(usize, usize)> = matches.iter().map(|&(s, e, _)| (s, e)).collect();
+        width::snap_to_clusters(&line.plain_text(), &ranges)
+            .into_iter()
+            .zip(matches)
+            .map(|((s, e), &(_, _, current))| (s, e, current))
+            .collect()
+    };
     let mut span_start = 0;
     for span in &line.spans {
         let base = if span.nav.is_some() && span.nav == selected {
@@ -294,7 +306,7 @@ fn line_segments<'a>(
         let span_end = span_start + span.text.len();
         let slice = |a: usize, b: usize| span.text.get(a - span_start..b - span_start);
         let mut pos = span_start;
-        for &(ms, me, current) in matches {
+        for &(ms, me, current) in &snapped {
             if me <= pos || ms >= span_end {
                 continue;
             }
@@ -1610,8 +1622,10 @@ impl Pager {
                 }
                 open = wanted;
             }
-            // Defence in depth: no control character from a document.
-            let text = sanitize::output_safe(text);
+            // Oversized clusters as drawn (see `width`); and, as defence in
+            // depth, no control character from a document.
+            let text = width::drawable(text);
+            let text = sanitize::output_safe(&text);
             queue!(buf, PrintStyledContent(StyledContent::new(style, &*text)))?;
         }
         if open.is_some() {
@@ -1688,7 +1702,7 @@ impl Pager {
                 compose_prompt(&sanitize::for_display(&self.search_input), self.term_width);
             queue!(
                 buf,
-                PrintStyledContent(StyledContent::new(style, text.as_str())),
+                PrintStyledContent(StyledContent::new(style, width::drawable(&text))),
                 terminal::Clear(ClearType::UntilNewLine),
                 cursor::MoveTo(to_u16(col), row),
                 cursor::Show
@@ -1708,8 +1722,8 @@ impl Pager {
         };
         queue!(
             buf,
-            PrintStyledContent(StyledContent::new(name_style, name)),
-            PrintStyledContent(StyledContent::new(style, rest))
+            PrintStyledContent(StyledContent::new(name_style, width::drawable(name))),
+            PrintStyledContent(StyledContent::new(style, width::drawable(rest)))
         )?;
         if !status.hint.is_empty() {
             let hint_style = if self.look.mono() {
@@ -1719,7 +1733,10 @@ impl Pager {
             };
             queue!(
                 buf,
-                PrintStyledContent(StyledContent::new(hint_style, status.hint.as_str()))
+                PrintStyledContent(StyledContent::new(
+                    hint_style,
+                    width::drawable(&status.hint)
+                ))
             )?;
         }
         queue!(buf, terminal::Clear(ClearType::UntilNewLine))?;
@@ -1955,6 +1972,50 @@ mod tests {
             let all = drawn_rows(&p).concat();
             assert!(all.contains("👨‍👩‍👧 👩‍💻") && all.contains("❤️❤️❤️"), "{all}");
         }
+    }
+
+    /// A 100 kB ZWJ chain is one cluster: it is drawn as one replacement
+    /// cell, so a row stays short on terminals that draw it per codepoint.
+    #[test]
+    fn test_huge_zwj_chain_drawn_bounded() {
+        let chain = format!("👩{}", "\u{200d}👩".repeat(15_000));
+        let md = format!("x {chain} y\n");
+        let p = pager(&md, 40, 8);
+        let rows = drawn_rows(&p);
+        assert_eq!(
+            rows.first().map(String::as_str),
+            Some("x \u{fffd} y"),
+            "{:?}",
+            rows.first().map(String::len)
+        );
+        let mut buf = Vec::new();
+        let line = &p.document.lines[0];
+        // Searching inside it highlights the whole (replaced) cluster.
+        p.draw_line(&mut buf, line, &[(6, 10, true)], None).unwrap();
+        assert!(buf.len() < 200, "{} bytes", buf.len());
+    }
+
+    /// A match inside a cluster highlights the whole cluster, so it is
+    /// measured (and drawn) once, not as two pieces.
+    #[test]
+    fn test_search_match_inside_cluster_keeps_it_whole() {
+        let md = format!("{}👩\u{200d}💻bcdefgh\n", "a".repeat(30));
+        let p = pager(&md, 40, 8);
+        let line = &p.document.lines[0];
+        let start = 30 + "👩\u{200d}".len();
+        let end = start + "💻".len();
+        let mut buf = Vec::new();
+        let used = p
+            .draw_line(&mut buf, line, &[(start, end, true)], None)
+            .unwrap();
+        let row = strip_escapes(&String::from_utf8(buf).unwrap());
+        assert_eq!(row, md.trim_end(), "{row:?}");
+        assert_eq!(used, 39);
+        let segments = line_segments(line, &[(start, end, true)], None, p.look);
+        assert!(
+            segments.iter().any(|s| s.0 == "👩\u{200d}💻"),
+            "{segments:?}"
+        );
     }
 
     #[test]
