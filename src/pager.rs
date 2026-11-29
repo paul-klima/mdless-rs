@@ -672,8 +672,29 @@ enum Flow {
 }
 
 /// A document left by following a link (the back stack).
+/// Where a page on the back stack gets its text from.
+enum PageSource {
+    /// Read again from the page's path on Back, so the stack holds paths,
+    /// not whole documents; `len` is the text's size when it was shown.
+    File { len: usize },
+    /// Kept in memory: stdin, or a path that is not a regular file (a FIFO
+    /// cannot be read twice).
+    Text(String),
+}
+
+impl PageSource {
+    fn new(path: Option<&Path>, text: String) -> Self {
+        match path {
+            Some(path) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => {
+                Self::File { len: text.len() }
+            }
+            _ => Self::Text(text),
+        }
+    }
+}
+
 struct Page {
-    markdown: String,
+    source: PageSource,
     path: Option<PathBuf>,
     display_name: String,
     bundle_root: Option<PathBuf>,
@@ -1298,8 +1319,9 @@ impl Pager {
         }
         let root = crate::okf::find_bundle_root(path);
         let name = document_name(path, None, root.as_deref());
+        let markdown = std::mem::replace(&mut self.markdown, source.text);
         let page = Page {
-            markdown: std::mem::replace(&mut self.markdown, source.text),
+            source: PageSource::new(self.path.as_deref(), markdown),
             path: self.path.replace(path.to_path_buf()),
             display_name: std::mem::replace(&mut self.display_name, name),
             bundle_root: std::mem::replace(&mut self.bundle_root, root),
@@ -1319,12 +1341,40 @@ impl Pager {
     }
 
     /// Backspace: return to the previous document and its scroll position.
+    /// A file is read again; if that fails the page is dropped (the next
+    /// Backspace goes further back) and a message says why.
     fn back(&mut self) {
         let Some(page) = self.history.pop() else {
             self.set_message("No previous document");
             return;
         };
-        self.markdown = page.markdown;
+        let mut message = None;
+        let (markdown, changed) = match page.source {
+            PageSource::Text(text) => (text, false),
+            PageSource::File { len } => {
+                let read = page.path.as_deref().map_or_else(
+                    || Err(anyhow::anyhow!("no path")),
+                    crate::source::read_document,
+                );
+                match read {
+                    Ok(source) => {
+                        let changed = source.text.len() != len;
+                        if source.truncated {
+                            message = Some(crate::source::truncated_warning());
+                        } else if changed {
+                            message =
+                                Some(format!("{} changed since it was shown", page.display_name));
+                        }
+                        (source.text, changed)
+                    }
+                    Err(err) => {
+                        self.set_message(format!("Previous document skipped: {err:#}"));
+                        return;
+                    }
+                }
+            }
+        };
+        self.markdown = markdown;
         self.path = page.path;
         self.display_name = page.display_name;
         self.bundle_root = page.bundle_root;
@@ -1332,7 +1382,11 @@ impl Pager {
         self.search_state = None;
         self.rebuild();
         self.scroll_offset = page.scroll_offset.min(self.max_scroll());
-        self.selected = page.selected;
+        // Link indices are only valid for the same text.
+        self.selected = if changed { None } else { page.selected };
+        if let Some(message) = message {
+            self.set_message(message);
+        }
     }
 
     fn jump_to_anchor(&mut self, fragment: &str) {
@@ -2105,6 +2159,101 @@ mod tests {
         assert!(p.history.is_empty());
         p.handle_action(&Action::Back);
         assert_eq!(p.message.as_deref(), Some("No previous document"));
+    }
+
+    #[test]
+    fn test_back_stack_keeps_paths_not_text() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        p.handle_action(&Action::GoBottom);
+        let bottom = p.scroll_offset;
+        select_link(&mut p, "tables/");
+        p.handle_action(&Action::FollowLink);
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        assert!(
+            p.history
+                .iter()
+                .all(|page| matches!(page.source, PageSource::File { .. })),
+            "file pages are re-read on Back"
+        );
+        // Re-read on Back: the page and its position come back.
+        p.message = None;
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/tables/index.md");
+        assert!(p.markdown.contains("[T](t.md#usage)"));
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/index.md");
+        assert_eq!(p.scroll_offset, bottom);
+        assert!(p.message.is_none(), "{:?}", p.message);
+    }
+
+    #[test]
+    fn test_back_to_deleted_file_skips_it() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        p.handle_action(&Action::GoBottom);
+        let bottom = p.scroll_offset;
+        select_link(&mut p, "tables/");
+        p.handle_action(&Action::FollowLink);
+        p.handle_action(&Action::NextLink);
+        p.handle_action(&Action::FollowLink);
+        std::fs::remove_file(b.join("tables/index.md")).unwrap();
+
+        p.handle_action(&Action::Back);
+        // Still on t.md, with a message; the missing page is dropped.
+        assert_eq!(p.display_name, "bundle:/tables/t.md");
+        let msg = p.message.clone().unwrap();
+        assert!(msg.contains("index.md"), "{msg}");
+        assert_eq!(p.history.len(), 1);
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/index.md");
+        assert_eq!(p.scroll_offset, bottom);
+    }
+
+    #[test]
+    fn test_back_to_changed_file_says_so() {
+        let b = bundle();
+        let mut p = open_pager(&b.join("index.md"), 60, 10);
+        p.handle_action(&Action::GoBottom);
+        select_link(&mut p, "tables/");
+        p.handle_action(&Action::FollowLink);
+        std::fs::write(b.join("index.md"), "# Demo\n\nShort now.\n").unwrap();
+        p.handle_action(&Action::Back);
+        assert_eq!(p.display_name, "bundle:/index.md");
+        assert!(p.markdown.contains("Short now."));
+        assert!(p.message.as_deref().unwrap().contains("changed"));
+        assert!(p.scroll_offset <= p.max_scroll());
+        assert_eq!(p.selected, None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_back_keeps_text_of_non_regular_input() {
+        let dir = crate::source::test_dir("pager-fifo");
+        let fifo = dir.join("pipe.md");
+        crate::source::mkfifo(&fifo);
+        std::fs::write(dir.join("other.md"), "# Other\n").unwrap();
+        let md = format!("{}[other](other.md)\n", long_doc(30));
+        let mut p = Pager::new(
+            md.clone(),
+            Some("pipe.md"),
+            Some(fifo),
+            &Caps::default(),
+            (60, 10),
+            Box::new(NoopRenderer),
+        );
+        p.handle_action(&Action::GoBottom);
+        let bottom = p.scroll_offset;
+        select_link(&mut p, "other.md");
+        p.handle_action(&Action::FollowLink);
+        assert!(p.markdown.contains("# Other"));
+        assert!(matches!(p.history[0].source, PageSource::Text(_)));
+        // The text is kept, so Back does not open the FIFO again.
+        p.handle_action(&Action::Back);
+        assert_eq!(p.markdown, md);
+        assert_eq!(p.scroll_offset, bottom);
     }
 
     #[test]
