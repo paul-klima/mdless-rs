@@ -47,7 +47,7 @@ fn gather_env_vars() -> Vec<(&'static str, String)> {
         .map(|&name| {
             let value = std::env::var(name).map_or_else(
                 |_| "(not set)".to_owned(),
-                |v| crate::pager::sanitize_for_display(&v),
+                |v| crate::sanitize::for_display(&v),
             );
             (name, value)
         })
