@@ -21,7 +21,6 @@ use crossterm::{
     style::{Attribute, ContentStyle, PrintStyledContent, StyledContent},
     terminal::{self, ClearType},
 };
-use unicode_width::UnicodeWidthChar;
 
 use crate::help;
 use crate::input::{self, Action, InputMode};
@@ -80,38 +79,36 @@ pub fn sanitize_for_display(s: &str) -> String {
         .collect()
 }
 
-fn char_width(c: char) -> usize {
-    c.width().unwrap_or(0)
-}
-
 fn str_width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
+    crate::wrap::display_width(s)
 }
 
-/// Longest prefix of `s` that fits in `max` cells; never splits a wide char.
+/// Longest prefix of `s` that fits in `max` cells; never splits a grapheme
+/// cluster (a wide character or an emoji sequence).
 fn prefix_fitting(s: &str, max: usize) -> (&str, usize) {
     let mut used = 0;
-    for (i, c) in s.char_indices() {
-        let w = char_width(c);
-        if used + w > max {
-            return (s.get(..i).unwrap_or(""), used);
-        }
-        used += w;
-    }
-    (s, used)
-}
-
-/// Longest suffix of `s` that fits in `max` cells; never splits a wide char.
-fn suffix_fitting(s: &str, max: usize) -> &str {
-    let mut used = 0;
-    let mut start = s.len();
-    for (i, c) in s.char_indices().rev() {
-        let w = char_width(c);
+    let mut end = 0;
+    for (cluster, w) in crate::wrap::graphemes(s) {
         if used + w > max {
             break;
         }
         used += w;
-        start = i;
+        end += cluster.len();
+    }
+    (s.get(..end).unwrap_or(""), used)
+}
+
+/// Longest suffix of `s` that fits in `max` cells; never splits a grapheme
+/// cluster.
+fn suffix_fitting(s: &str, max: usize) -> &str {
+    let mut used = 0;
+    let mut start = s.len();
+    for (cluster, w) in crate::wrap::graphemes(s).into_iter().rev() {
+        if used + w > max {
+            break;
+        }
+        used += w;
+        start -= cluster.len();
     }
     s.get(start..).unwrap_or("")
 }
@@ -1752,6 +1749,95 @@ mod tests {
         let (out, used) = clip_segments(&segs, 0);
         assert!(out.is_empty());
         assert_eq!(used, 0);
+    }
+
+    #[test]
+    fn test_clip_segments_keeps_emoji_clusters() {
+        let cs = ContentStyle::new();
+        let segs = vec![("a👍🏽", cs, None), ("👩‍💻b", cs, None)];
+        let (out, used) = clip_segments(&segs, 5);
+        let text: String = out.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!((text.as_str(), used), ("a👍🏽👩‍💻", 5));
+        // A cluster that does not fit is dropped whole, never split.
+        let (out, used) = clip_segments(&segs, 4);
+        let text: String = out.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!((text.as_str(), used), ("a👍🏽", 3));
+    }
+
+    /// Remove CSI and OSC escape sequences, leaving the drawn text.
+    fn strip_escapes(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every document line as the pager draws it, without escapes.
+    fn drawn_rows(p: &Pager) -> Vec<String> {
+        p.document
+            .lines
+            .iter()
+            .map(|line| {
+                let mut buf = Vec::new();
+                let used = p.draw_line(&mut buf, line, &[], None).unwrap();
+                assert!(used <= p.term_width);
+                strip_escapes(&String::from_utf8(buf).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_wrapped_emoji_paragraph_loses_no_text() {
+        let md = "Thanks to everyone who helped 👍🏽 especially the docs team 👩‍💻 \
+                  who rewrote the whole getting started guide over the weekend, and \
+                  the infra folks 🧑‍🔧 for the new CI runners.";
+        for width in [60, 80] {
+            let p = pager(md, width, 20);
+            let rows = drawn_rows(&p);
+            let drawn: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+            let words: Vec<&str> = md.split_whitespace().collect();
+            assert_eq!(drawn, words, "width {width}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn test_status_name_with_vs16_emoji_fits() {
+        let name = format!("{}.md", "❤️".repeat(30));
+        let s = compose_status(&name, false, None, "1-2/2 ALL", true, 40);
+        let shown = format!("{}{}", s.text, s.hint);
+        assert!(crate::wrap::display_width(&shown) <= 39, "{shown:?}");
+        assert!(shown.contains(".md"));
+        assert!(!shown.contains("…\u{fe0f}"), "split cluster: {shown:?}");
+    }
+
+    #[test]
+    fn test_prompt_with_vs16_emoji_fits() {
+        let (text, col) = compose_prompt(&"❤️".repeat(20), 20);
+        assert_eq!(crate::wrap::display_width(&text), 19, "{text:?}");
+        assert!(col <= 18);
+        assert!(!text.contains("…\u{fe0f}"), "split cluster: {text:?}");
     }
 
     #[test]

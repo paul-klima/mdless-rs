@@ -13,7 +13,7 @@ use pulldown_cmark::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 /// Maximum number of nested containers (lists, blockquotes) that get their
 /// own indent or gutter. Deeper levels render at this depth, so hostile
@@ -1081,16 +1081,16 @@ impl<'a> Renderer<'a> {
                 });
                 let mut used = 1;
                 for mut span in chunk {
-                    used += span.text.width();
+                    used += crate::wrap::display_width(&span.text);
                     span.style.bg = Some(bg);
                     spans.push(span);
                 }
                 let mut rest = width.saturating_sub(used);
                 // The label needs a gap before it and the right padding after it.
                 if let Some(text) = label.take()
-                    && rest >= text.width() + 2
+                    && rest >= crate::wrap::display_width(text) + 2
                 {
-                    spans.push(fill(rest - text.width() - 1));
+                    spans.push(fill(rest - crate::wrap::display_width(text) - 1));
                     spans.push(StyledSpan::new(text, label_style));
                     rest = 1;
                 }
@@ -1338,14 +1338,15 @@ fn hard_wrap(spans: Vec<StyledSpan>, width: usize) -> Vec<Vec<StyledSpan>> {
     let mut cur: Vec<StyledSpan> = Vec::new();
     let mut cur_width = 0;
     for span in spans {
-        if span.text.width() + cur_width <= width {
-            cur_width += span.text.width();
+        let clusters = crate::wrap::graphemes(&span.text);
+        let span_width: usize = clusters.iter().map(|&(_, w)| w).sum();
+        if span_width + cur_width <= width {
+            cur_width += span_width;
             cur.push(span);
             continue;
         }
         let mut buf = String::new();
-        for ch in span.text.chars() {
-            let w = ch.width().unwrap_or(0);
+        for (cluster, w) in clusters {
             if cur_width + w > width && cur_width > 0 {
                 if !buf.is_empty() {
                     cur.push(StyledSpan::new(std::mem::take(&mut buf), span.style));
@@ -1353,7 +1354,7 @@ fn hard_wrap(spans: Vec<StyledSpan>, width: usize) -> Vec<Vec<StyledSpan>> {
                 out.push(std::mem::take(&mut cur));
                 cur_width = 0;
             }
-            buf.push(ch);
+            buf.push_str(cluster);
             cur_width += w;
         }
         if !buf.is_empty() {
@@ -1371,20 +1372,20 @@ fn expand_tabs(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut col = 0;
-    for ch in text.chars() {
-        match ch {
-            '\t' => {
+    for (cluster, w) in crate::wrap::graphemes(text) {
+        match cluster {
+            "\t" => {
                 let n = TAB_WIDTH - col % TAB_WIDTH;
                 out.extend(std::iter::repeat_n(' ', n));
                 col += n;
             }
-            '\n' => {
-                out.push(ch);
+            "\n" | "\r\n" => {
+                out.push_str(cluster);
                 col = 0;
             }
             _ => {
-                out.push(ch);
-                col += ch.width().unwrap_or(0);
+                out.push_str(cluster);
+                col += w;
             }
         }
     }
@@ -2121,6 +2122,55 @@ mod tests {
         let md = format!("```\n{}\n```", "你".repeat(50));
         let lines = render_plain(&md, 21);
         assert!(max_width(&lines) <= 21, "{lines:?}");
+    }
+
+    /// Width as the pager measures it (one width per grapheme cluster).
+    fn cluster_width(lines: &[String]) -> usize {
+        lines
+            .iter()
+            .map(|l| crate::wrap::display_width(l))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_code_block_vs16_emoji_fit_width() {
+        let md = format!("```rust\nlet s = \"{}\";\n```", "❤️".repeat(17));
+        let lines = render_plain(&md, 40);
+        assert!(cluster_width(&lines) <= 40, "{lines:?}");
+        let hearts: usize = lines.iter().map(|l| l.matches("❤️").count()).sum();
+        assert_eq!(hearts, 17, "{lines:?}");
+    }
+
+    #[test]
+    fn test_code_block_never_splits_zwj_cluster() {
+        let family = "👨‍👩‍👧";
+        let md = format!("```text\n{}\n```", family.repeat(20));
+        for theme in [Theme::dark(), Theme::mono()] {
+            for width in [38, 41] {
+                let lines = plain_lines(&render_theme(&md, width, &theme, false));
+                assert!(cluster_width(&lines) <= width, "{lines:?}");
+                let families: usize = lines.iter().map(|l| l.matches(family).count()).sum();
+                assert_eq!(families, 20, "{width}: {lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_code_panel_label_kept_with_lam_alef() {
+        let md = format!("```python\nx = '{}'\n```", "لا".repeat(14));
+        let lines = render_plain(&md, 50);
+        assert_eq!(cluster_width(&lines), 50, "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("python")), "{lines:?}");
+    }
+
+    #[test]
+    fn test_expand_tabs_after_emoji_cluster() {
+        // 👍🏽 is one 2-cell cluster, so the tab expands to the next stop.
+        assert_eq!(
+            expand_tabs("👍🏽\tx"),
+            format!("👍🏽{}x", " ".repeat(TAB_WIDTH - 2))
+        );
     }
 
     // ----- T2.7 sanitizer -----------------------------------------------------
