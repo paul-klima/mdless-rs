@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Text no longer disappears at the right edge of wrapped lines with
+  skin-tone or ZWJ emoji (👍🏽, 👩‍💻), and emoji are no longer cut in half.
+  Code blocks with VS16 emoji (❤️, ✔️) wrap instead of running past the
+  edge, the status bar fits file names with emoji, and arrow-flow boxes line
+  up when steps contain emoji. All display widths are now measured one way,
+  by grapheme cluster (`src/width.rs`).
 - Link following can no longer leave an OKF bundle whose `index.md`
   frontmatter has trailing whitespace on the opening `---` or is larger than
   64 KiB: bundle roots are detected by the same rules used to display

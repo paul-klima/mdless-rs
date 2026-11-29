@@ -41,7 +41,7 @@ processor); the OSC 8 heuristic below is enough (no setting); two releases.
 
 ## 2.2.0 — one width model, visible hidden characters, safer links
 
-- [ ] One shared `width.rs` (grapheme clusters); the pager drops text after skin-tone/ZWJ emoji today
+- [x] One shared `width.rs` (grapheme clusters); the pager drops text after skin-tone/ZWJ emoji today
 - [ ] One shared `sanitize.rs`; add tag characters (U+E0000–E007F), U+2060–2064, U+206A–206F, U+FFF9–FFFB, U+180E, soft hyphen; a last-line Cc filter at the output
 - [ ] Show hidden characters as visible markers, warn when a document contains them, and a key to hide the markers
 - [ ] OSC 8: show `(url)`/host when the link text looks like a URL or domain with a different host; no OSC 8 for targets with userinfo or a non-ASCII host; the Tab message always shows scheme and host
