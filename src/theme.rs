@@ -1521,23 +1521,46 @@ mod tests {
     }
 
     /// Colours belong in themes: no `Color::Rgb` in the non-test code of
-    /// any other module (diagrams get their styles from the theme).
+    /// any other module (diagrams get their styles from the theme). Every
+    /// `.rs` file under `src/` is checked, so new modules are covered too.
     #[test]
     fn test_no_rgb_literals_outside_theme() {
-        let sources = [
-            ("help.rs", include_str!("help.rs")),
-            ("highlight.rs", include_str!("highlight.rs")),
-            ("info.rs", include_str!("info.rs")),
-            ("main.rs", include_str!("main.rs")),
-            ("mermaid.rs", include_str!("mermaid.rs")),
-            ("pager.rs", include_str!("pager.rs")),
-            ("parser.rs", include_str!("parser.rs")),
-            ("style.rs", include_str!("style.rs")),
-            ("table.rs", include_str!("table.rs")),
-            ("termcaps.rs", include_str!("termcaps.rs")),
-        ];
-        for (name, src) in sources {
-            let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        for expected in [
+            "main.rs",
+            "wrap.rs",
+            "ascii_render.rs",
+            "mermaid/classify.rs",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{expected} not found");
+        }
+        for (name, path) in names.iter().zip(&files) {
+            if name == "theme.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).unwrap();
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
             assert!(!code.contains("Color::Rgb"), "{name} uses Color::Rgb");
         }
     }
