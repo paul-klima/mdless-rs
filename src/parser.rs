@@ -163,7 +163,23 @@ pub fn render_doc(
     // adjacent pieces are joined, so a hidden character is judged in its
     // context (`&#x200D;` between two emoji is part of the sequence).
     let mut text: Vec<CowStr<'_>> = Vec::new();
-    for event in parser {
+    // Only a metadata block at the start is frontmatter (as for bundle
+    // roots, see `okf::starts_document`); a later one is YAML code.
+    let mut late_metadata = false;
+    for (event, range) in parser.into_offset_iter() {
+        let event = match event {
+            Event::Start(Tag::MetadataBlock(_))
+                if !crate::okf::starts_document(markdown, range.start) =>
+            {
+                late_metadata = true;
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced("yaml".into())))
+            }
+            Event::End(TagEnd::MetadataBlock(_)) if late_metadata => {
+                late_metadata = false;
+                Event::End(TagEnd::CodeBlock)
+            }
+            other => other,
+        };
         match event {
             Event::Text(t) => text.push(t),
             other => {
@@ -1701,7 +1717,7 @@ fn is_stand_in(c: char) -> bool {
 /// YAML text with a stand-in for each control character (the CR of a CRLF
 /// line ending stays). If the text already contains stand-ins, the
 /// controls are removed instead.
-fn controls_as_stand_ins(text: &str) -> Cow<'_, str> {
+pub fn controls_as_stand_ins(text: &str) -> Cow<'_, str> {
     let control = |c: char| sanitize::class(c) == sanitize::Class::Control;
     if !text.chars().any(control) {
         return Cow::Borrowed(text);
