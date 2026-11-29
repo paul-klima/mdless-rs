@@ -2480,7 +2480,7 @@ mod tests {
             "{lines:?}"
         );
         // The summary wraps at 80 columns; the description follows it.
-        let summary = format!("{}{}", lines[0], lines[1]);
+        let summary = format!("{} {}", lines[0], lines[1]);
         for badge in [
             "[deprecated]",
             "→ /tables/customers_v2.md",

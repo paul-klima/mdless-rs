@@ -106,6 +106,21 @@ impl LineBuilder {
         self.lines.push(StyledLine::new(spans));
         self.width = self.cont_indent;
     }
+
+    /// End the line at a soft wrap: the spaces before the break are
+    /// dropped, so a link underline or code background does not run past
+    /// the last word.
+    fn soft_break(&mut self) {
+        while let Some(last) = self.spans.last_mut() {
+            let kept = last.text.trim_end_matches(' ').len();
+            last.text.truncate(kept);
+            if !last.text.is_empty() {
+                break;
+            }
+            self.spans.pop();
+        }
+        self.break_line();
+    }
 }
 
 /// The wrapping state machine, fed one token (space, newline, word) at a time.
@@ -130,7 +145,7 @@ impl Wrapper {
         if self.out.width.saturating_add(1) <= self.max_width {
             self.out.push(" ", 1, src);
         } else if !self.out.spans.is_empty() {
-            self.out.break_line();
+            self.out.soft_break();
             self.after_soft_wrap = true;
         }
     }
@@ -144,7 +159,7 @@ impl Wrapper {
             && fits_fresh_line
             && !self.out.spans.is_empty()
         {
-            self.out.break_line();
+            self.out.soft_break();
         }
         self.after_soft_wrap = false;
         let fits = self.out.width.saturating_add(word_width) <= max_width;
@@ -159,7 +174,7 @@ impl Wrapper {
             // Force-break the word between clusters.
             for (cluster, w) in width::clusters(text) {
                 if self.out.width.saturating_add(w) > max_width && !self.out.spans.is_empty() {
-                    self.out.break_line();
+                    self.out.soft_break();
                 }
                 self.out.push(cluster, w, part.src);
             }
@@ -358,6 +373,44 @@ mod tests {
     }
 
     #[test]
+    fn test_soft_wrap_drops_trailing_space() {
+        use crate::style::SpanStyle;
+        // The space before a soft wrap would carry the link underline or
+        // the inline-code background past the last word.
+        let mut link = StyledSpan::plain("the quick brown fox jumps over");
+        link.link = crate::style::hyperlink_target("https://example.com");
+        let code = StyledSpan::new(
+            " some inline code ",
+            SpanStyle {
+                bold: true,
+                ..Default::default()
+            },
+        );
+        let spans = vec![
+            StyledSpan::plain("See "),
+            link,
+            StyledSpan::plain(" and"),
+            code,
+        ];
+        let lines = word_wrap(&spans, 20, 0, 0);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            texts,
+            [
+                "See the quick brown",
+                "fox jumps over and",
+                "some inline code "
+            ]
+        );
+        for line in &lines {
+            assert!(line.spans.iter().all(|s| !s.text.is_empty()), "{line:?}");
+        }
+        // Hard newlines keep a trailing space.
+        let lines = word_wrap(&[StyledSpan::plain("a \nb")], 20, 0, 0);
+        assert_eq!(line_text(&lines[0]), "a ");
+    }
+
+    #[test]
     fn test_no_wrap_needed() {
         let spans = vec![StyledSpan::plain("hello world")];
         let lines = word_wrap(&spans, 80, 0, 0);
@@ -370,7 +423,7 @@ mod tests {
         let spans = vec![StyledSpan::plain("hello world foo")];
         let lines = word_wrap(&spans, 12, 0, 0);
         assert_eq!(lines.len(), 2);
-        assert_eq!(line_text(&lines[0]), "hello world ");
+        assert_eq!(line_text(&lines[0]), "hello world");
         assert_eq!(line_text(&lines[1]), "foo");
     }
 
