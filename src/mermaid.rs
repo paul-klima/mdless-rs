@@ -32,6 +32,10 @@ pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
 /// Largest mermaid / arrow-flow source (lines) that is rendered as a diagram.
 pub const MAX_SOURCE_LINES: usize = 2000;
 
+/// Largest figurehead output (rows × widest row) that is classified cell
+/// by cell; bigger output is shown as raw code.
+const MAX_GRID_CELLS: usize = 4_000_000;
+
 /// Is `source` small enough to render as a diagram?
 fn within_budget(source: &str) -> bool {
     source.len() <= MAX_SOURCE_BYTES && source.lines().nth(MAX_SOURCE_LINES).is_none()
@@ -51,12 +55,29 @@ pub fn render_mermaid(
         return None;
     }
     let prepared = preprocess_mermaid(source);
+    // `&` groups and `;` lists can multiply the line count (review mermaid-1).
+    if prepared.over_budget || !within_budget(&prepared.source) {
+        return None;
+    }
 
     // figurehead can panic on certain inputs: contain it without running
     // the (terminal-restoring) panic hook, then fall back to raw code.
     let rendered = catch_silently(|| figurehead::render(&prepared.source))?.ok()?;
 
     if !flowchart_complete(&prepared, &rendered) {
+        return None;
+    }
+
+    // Reject a too-wide or huge output before the per-cell grid is built
+    // (review mermaid-2 / security-3). Overlays only ever add columns (a
+    // note right of the last lifeline can widen a row), so this never
+    // rejects a diagram that would fit; the check below stays for them.
+    let raw_widest = rendered
+        .lines()
+        .map(|l| unicode_display_width(l.trim_end()))
+        .max()
+        .unwrap_or(0);
+    if raw_widest > width || rendered.lines().count().saturating_mul(raw_widest) > MAX_GRID_CELLS {
         return None;
     }
 
@@ -222,32 +243,57 @@ pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
 ///
 /// Returns `true` if the text has a title line followed by at least 3 lines
 /// whose first non-whitespace token is an arrow pattern (`→`, `->`, `=>`,
-/// `==>`, `-->`), and none of those lines contain code-like characters
-/// (`{`, `}`, `;`).
+/// `==>`, `-->`), where
+/// - every other non-blank line after the title is a continuation of the
+///   step above it, i.e. indented deeper than that step's arrow line;
+/// - no line contains code-like characters (`{`, `}`, `;`);
+/// - the title does not look like code or a prompt
+///   ([`title_looks_like_code`]).
+///
+/// irb transcripts (`=> value` lines) and Haskell signatures (leading
+/// `::`/`=>`/`->`) are therefore left as code (review mermaid-3).
 pub fn is_arrow_flow(source: &str) -> bool {
-    let lines: Vec<&str> = source.lines().filter(|l| !l.trim().is_empty()).collect();
-
-    // Need at least a title + 3 arrow lines
-    if lines.len() < 4 {
+    let mut lines = source.lines().filter(|l| !l.trim().is_empty());
+    let Some(title) = lines.next() else {
+        return false;
+    };
+    if title_looks_like_code(title.trim()) || has_code_chars(title) {
         return false;
     }
-
-    let non_title_lines = &lines[1..];
-    let mut arrow_count = 0;
-
-    for line in non_title_lines {
-        let trimmed = line.trim_start();
-        if starts_with_arrow(trimmed) {
-            // Reject if line contains code-like characters
-            if trimmed.contains('{') || trimmed.contains('}') || trimmed.contains(';') {
-                return false;
-            }
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut arrow_count: usize = 0;
+    // indentation of the most recent arrow line
+    let mut step_indent: Option<usize> = None;
+    for line in lines {
+        if has_code_chars(line) {
+            return false;
+        }
+        if starts_with_arrow(line.trim_start()) {
             arrow_count += 1;
+            step_indent = Some(indent(line));
+        } else if step_indent.is_none_or(|i| indent(line) <= i) {
+            // not a continuation of the step above
+            return false;
         }
     }
+    arrow_count >= 3
+}
 
-    // At least 3 arrow-prefixed lines, and >=50% of non-title lines
-    arrow_count >= 3 && arrow_count * 2 >= non_title_lines.len()
+/// `{`, `}` or `;`: the line is code, not a step.
+fn has_code_chars(line: &str) -> bool {
+    line.contains(['{', '}', ';'])
+}
+
+/// Does an arrow-flow title look like code or a REPL/shell prompt? A type
+/// annotation (`::`), a title starting with an arrow, a first word that is
+/// a prompt (`$`, `#`, `%`, `...`, `λ`) or ends in `>` (`>`, `>>`, `>>>`,
+/// `irb>`, `pry(main)>`, `irb(main):001:0>`, `ghci>`).
+fn title_looks_like_code(title: &str) -> bool {
+    let first = title.split_whitespace().next().unwrap_or("");
+    title.contains("::")
+        || starts_with_arrow(title)
+        || matches!(first, "$" | "#" | "%" | "..." | "λ")
+        || first.ends_with('>')
 }
 
 /// Attempt to render `source` as an arrow-flow box diagram.
@@ -361,9 +407,13 @@ pub struct Prepared {
     /// Flowcharts: node texts (label, or id) that must show up in
     /// figurehead's output; a missing one means figurehead dropped it.
     pub expected: Vec<String>,
-    /// Flowcharts: a statement could not be read, so figurehead would most
-    /// likely drop it silently.
+    /// A statement could not be read (flowcharts) or holds content
+    /// figurehead draws nothing for (sequence control blocks), so the
+    /// diagram would silently lose it.
     pub unreadable: bool,
+    /// The rewritten source would exceed [`MAX_SOURCE_LINES`] (`&` groups
+    /// expand to one line per edge); preprocessing stopped early.
+    pub over_budget: bool,
 }
 
 /// What preprocessing learned about a sequence diagram.
@@ -539,6 +589,7 @@ pub fn preprocess_mermaid(source: &str) -> Prepared {
 fn preprocess_sequence(source: &str) -> Prepared {
     let mut info = SequenceInfo::default();
     let mut out: Vec<String> = Vec::new();
+    let mut unreadable = false;
 
     let ensure = |info: &mut SequenceInfo, out: &mut Vec<String>, id: &str, declare: bool| {
         if !info.participants.iter().any(|p| p == id) {
@@ -598,14 +649,45 @@ fn preprocess_sequence(source: &str) -> Prepared {
             info.messages += 1;
             continue;
         }
+        if is_sequence_block_keyword(line) {
+            // figurehead draws nothing for frames and numbering, so the
+            // diagram would lose content and alternatives would look
+            // sequential (review mermaid-4): show the raw code.
+            unreadable = true;
+        }
         out.push(line.to_owned());
     }
 
     Prepared {
         source: out.join("\n"),
         sequence: Some(info),
+        unreadable,
         ..Prepared::default()
     }
+}
+
+/// Does `line` open, continue or close a sequence control block (`loop`,
+/// `alt`/`else`, `opt`, `par`/`and`, `critical`/`option`, `break`, `rect`,
+/// `box`, `end`) or turn on `autonumber`? Call only for lines that are not
+/// messages, notes or participant declarations.
+fn is_sequence_block_keyword(line: &str) -> bool {
+    matches!(
+        line.split_whitespace().next().unwrap_or(""),
+        "loop"
+            | "alt"
+            | "else"
+            | "opt"
+            | "par"
+            | "par_over"
+            | "and"
+            | "critical"
+            | "option"
+            | "break"
+            | "rect"
+            | "box"
+            | "end"
+            | "autonumber"
+    )
 }
 
 /// Display width of a string (unicode-aware).
@@ -963,6 +1045,10 @@ fn diagram_keyword(source: &str) -> &str {
 static CLASS_SHORTHAND_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\s*(\w+)\s*:\s+(.+)$").ok());
 
+/// `class Name {` (optionally with generics / annotations before the brace).
+static CLASS_BODY_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*class\s+(\w+)[^{]*\{").ok());
+
 /// Pre-process classDiagram source: convert `ClassName : member` shorthand
 /// into `class ClassName { members }` body syntax that figurehead understands.
 ///
@@ -971,17 +1057,25 @@ static CLASS_SHORTHAND_RE: LazyLock<Option<Regex>> =
 /// mention, and a body that came after a relationship produced a second box
 /// for the same class (review F14).
 ///
+/// The shorthand is only recognised outside `class X { … }` bodies (a body
+/// member such as `id : int` stays a member), and the members of a class
+/// that already has a body are merged into that body instead of a second
+/// block, which figurehead would draw as a second box (review mermaid-5).
+///
 /// Returns the source unchanged if it has no shorthand lines.
 fn preprocess_class_diagram(source: &str) -> String {
-    let Some(shorthand_re) = CLASS_SHORTHAND_RE.as_ref() else {
+    let (Some(shorthand_re), Some(body_re)) = (CLASS_SHORTHAND_RE.as_ref(), CLASS_BODY_RE.as_ref())
+    else {
         return source.to_owned();
     };
 
     // (class_name, members) in first-mention order
     let mut class_members: Vec<(String, Vec<String>)> = Vec::new();
     let mut header: Vec<String> = Vec::new();
-    let mut body: Vec<String> = Vec::new();
+    // kept lines; `Some(name)` for a line that opens the body of class `name`
+    let mut body: Vec<(&str, Option<&str>)> = Vec::new();
     let mut seen_header = false;
+    let mut depth: usize = 0;
 
     for line in source.lines() {
         if !seen_header {
@@ -989,16 +1083,28 @@ fn preprocess_class_diagram(source: &str) -> String {
             seen_header = line.trim_start().starts_with("classDiagram");
             continue;
         }
-        if let Some(caps) = shorthand_re.captures(line) {
-            let class_name = &caps[1];
-            let member = caps[2].trim().to_owned();
-            if let Some(entry) = class_members.iter_mut().find(|(n, _)| n == class_name) {
-                entry.1.push(member);
-            } else {
-                class_members.push((class_name.to_owned(), vec![member]));
+        let top_level = depth == 0;
+        depth = (depth + line.matches('{').count()).saturating_sub(line.matches('}').count());
+        if !top_level {
+            body.push((line, None));
+            continue;
+        }
+        if let Some(caps) = body_re.captures(line) {
+            body.push((line, caps.get(1).map(|m| m.as_str())));
+            continue;
+        }
+        let shorthand = shorthand_re
+            .captures(line)
+            .and_then(|caps| Some((caps.get(1)?.as_str(), caps.get(2)?.as_str().trim())));
+        match shorthand {
+            Some((name, member)) if !line.contains('{') => {
+                if let Some(entry) = class_members.iter_mut().find(|(n, _)| n == name) {
+                    entry.1.push(member.to_owned());
+                } else {
+                    class_members.push((name.to_owned(), vec![member.to_owned()]));
+                }
             }
-        } else {
-            body.push(line.to_owned());
+            _ => body.push((line, None)),
         }
     }
 
@@ -1006,15 +1112,42 @@ fn preprocess_class_diagram(source: &str) -> String {
         return source.to_owned();
     }
 
+    let has_body = |name: &str| body.iter().any(|(_, n)| *n == Some(name));
     let mut out = header;
-    for (name, members) in &class_members {
+    for (name, members) in class_members.iter().filter(|(n, _)| !has_body(n)) {
         out.push(format!("    class {name} {{"));
         for member in members {
             out.push(format!("        {member}"));
         }
         out.push("    }".to_owned());
     }
-    out.extend(body);
+    let mut merged: Vec<&str> = Vec::new();
+    for (line, opens) in body {
+        let members = opens
+            .filter(|name| !merged.contains(name))
+            .and_then(|name| class_members.iter().find(|(n, _)| n == name));
+        let (Some((name, members)), Some(brace)) = (members, line.find('{')) else {
+            out.push(line.to_owned());
+            continue;
+        };
+        merged.push(name);
+        // `class X {` [own members] [`}`]: shorthand members go after the
+        // class's own members on a one-line body, else right after `{`.
+        out.push(line[..=brace].to_owned());
+        let rest = line[brace + 1..].trim();
+        let (own, closed) = rest
+            .strip_suffix('}')
+            .map_or((rest, false), |inner| (inner.trim(), true));
+        if !own.is_empty() {
+            out.push(format!("        {own}"));
+        }
+        for member in members {
+            out.push(format!("        {member}"));
+        }
+        if closed {
+            out.push("    }".to_owned());
+        }
+    }
     out.join("\n")
 }
 
@@ -1079,7 +1212,14 @@ fn preprocess_flowchart(source: &str) -> Prepared {
             if is_flowchart_directive(word) {
                 continue;
             }
-            let lines = if let Some(parsed) = parse_flow_statement(statement) {
+            let parsed = parse_flow_statement(statement);
+            let count = parsed.as_ref().map_or(1, flow_statement_line_count);
+            if out.len().saturating_add(count) > MAX_SOURCE_LINES {
+                prepared.over_budget = true;
+                prepared.source = out.join("\n");
+                return prepared;
+            }
+            let lines = if let Some(parsed) = parsed {
                 for node in parsed.groups.iter().flatten() {
                     match nodes.iter_mut().find(|(id, _)| id == node.id) {
                         Some((_, shown)) => {
@@ -1223,6 +1363,20 @@ struct FlowStatement<'a> {
 fn convert_edge_labels(statement: &str) -> Vec<String> {
     parse_flow_statement(statement)
         .map_or_else(|| vec![statement.to_owned()], |p| flow_statement_lines(&p))
+}
+
+/// How many lines [`flow_statement_lines`] emits for `parsed` (computed
+/// without building them, saturating).
+fn flow_statement_line_count(parsed: &FlowStatement<'_>) -> usize {
+    if parsed.edges.is_empty() {
+        return parsed.groups.iter().map(Vec::len).sum();
+    }
+    (0..parsed.edges.len())
+        .map(|i| {
+            let len = |g: Option<&Vec<FlowNode<'_>>>| g.map_or(0, Vec::len);
+            len(parsed.groups.get(i)).saturating_mul(len(parsed.groups.get(i + 1)))
+        })
+        .fold(0, usize::saturating_add)
 }
 
 /// Emit a parsed statement as one `from connector|label| to` line per edge
@@ -1733,6 +1887,42 @@ mod tests {
         assert!(!is_arrow_flow(source));
     }
 
+    /// Review mermaid-3: code that only looks like a step list.
+    const IRB: &str = "irb> 1 + 1\n=> 2\nirb> [1, 2].sum\n=> 3\nirb> \"a\" * 2\n=> \"aa\"";
+    const HASKELL: &str = "mapM_\n  :: (Foldable t, Monad m)\n  => (a -> m b)\n  -> t a\n  -> m ()";
+
+    #[test]
+    fn test_is_arrow_flow_rejects_code_lookalikes() {
+        for src in [
+            IRB,
+            HASKELL,
+            // signature on the title line
+            "mapM_ :: (Foldable t, Monad m)\n  => (a -> m b)\n  -> t a\n  -> m ()",
+            // prompts
+            ">> x = 1\n=> 1\n=> 2\n=> 3",
+            "$ ls\n-> a\n-> b\n-> c",
+            "pry(main)> foo\n=> 1\n=> 2\n=> 3",
+            // a non-arrow line at the arrows' indentation is not a continuation
+            "Flow\n-> a\nb\n-> c\n-> d",
+        ] {
+            assert!(!is_arrow_flow(src), "{src}");
+            assert!(
+                render_arrow_flow(src, 80, &test_styles()).is_none(),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_arrow_flow_keeps_indented_continuations() {
+        assert!(is_arrow_flow(
+            "Flow\n-> step1\n   continued\n-> step2\n-> step3"
+        ));
+        assert!(is_arrow_flow(
+            "Login flow\n    → getIdToken()\n        (cached)\n    → Bearer token\n    → API call"
+        ));
+    }
+
     #[test]
     fn test_parse_arrow_flow_simple() {
         let source = "Title\n-> step1\n-> step2\n-> step3";
@@ -2009,6 +2199,54 @@ mod tests {
         assert!(result.contains("+swim()"));
         // Shorthand line should be removed
         assert!(!result.contains("Duck : +swim()"));
+    }
+
+    /// Review mermaid-5: shorthand members of a class with a body go into
+    /// that body; `name : Type` inside a body stays a member.
+    #[test]
+    fn test_preprocess_class_diagram_merges_into_existing_body() {
+        let source = "classDiagram\n    class Animal {\n        +int age\n    }\n    Animal : +String name\n    Animal <|-- Duck";
+        let result = preprocess_class_diagram(source);
+        assert_eq!(result.matches("class Animal").count(), 1, "{result}");
+        assert!(result.contains("+int age") && result.contains("+String name"));
+        assert!(!result.contains("Animal : +String name"));
+
+        let one_line = "classDiagram\n    class Animal { +int age }\n    Animal : +String name";
+        let result = preprocess_class_diagram(one_line);
+        assert_eq!(result.matches("class Animal").count(), 1, "{result}");
+        assert!(result.contains("+int age") && result.contains("+String name"));
+    }
+
+    #[test]
+    fn test_preprocess_class_diagram_body_member_with_colon() {
+        let source = "classDiagram\n    class Animal {\n        id : int\n    }";
+        assert_eq!(preprocess_class_diagram(source), source);
+    }
+
+    #[test]
+    fn test_render_class_body_and_shorthand_once() {
+        let render = |src: &str| {
+            render_mermaid(src, 120, &test_styles())
+                .unwrap()
+                .iter()
+                .map(StyledLine::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = render(
+            "classDiagram\n    class Animal {\n        +int age\n    }\n    Animal : +String name\n    Animal <|-- Duck",
+        );
+        assert_eq!(text.matches("Animal").count(), 1, "{text}");
+        assert!(
+            text.contains("+int age") && text.contains("+String name"),
+            "{text}"
+        );
+        let text = render("classDiagram\n    class Animal {\n        id : int\n    }");
+        assert!(
+            text.contains("Animal") && text.contains("id: int"),
+            "{text}"
+        );
+        assert_eq!(text.matches('┌').count(), 1, "one box: {text}");
     }
 
     #[test]
@@ -2518,6 +2756,38 @@ mod sequence_tests {
         lifeline_columns(&lines[1])
     }
 
+    // ----- control blocks (review mermaid-4) -------------------------------
+
+    #[test]
+    fn control_blocks_fall_back_to_raw_code() {
+        for block in [
+            "loop Every minute\n    A->>B: ping\nend",
+            "alt ok\n    B-->>A: pong\nelse fail\n    B-xA: error\nend",
+            "opt maybe\n    A->>B: extra\nend",
+            "par one\n    A->>B: x\nand two\n    A->>C: y\nend",
+            "critical setup\n    A->>B: x\noption fails\n    A->>C: y\nend",
+            "break oops\n    A->>B: x\nend",
+            "rect rgb(0, 0, 0)\n    A->>B: x\nend",
+            "box Aqua Group\n    participant A\nend\n    A->>B: x",
+            "autonumber\n    A->>B: x",
+        ] {
+            let src = format!("sequenceDiagram\n    A->>B: hi\n    {block}");
+            assert!(
+                render_mermaid(&src, 200, &test_styles()).is_none(),
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn participants_named_like_keywords_still_render() {
+        let lines = render_lines(
+            "sequenceDiagram\n    loop->>endpoint: hi\n    endpoint-->>loop: ok",
+            200,
+        );
+        assert!(lines.iter().any(|l| l.contains("hi")));
+    }
+
     // ----- parse_seq_message ----------------------------------------------
 
     #[test]
@@ -2993,6 +3263,67 @@ mod perf_tests {
         let (r, t) = timed(|| render_mermaid(&src, 200, &test_styles()));
         assert!(r.is_some());
         assert!(t < BUDGET, "{t:?}");
+    }
+
+    /// `a0&…&a{n-1} --> b0&…&b{n-1}`: a few KB that expand to n² edges.
+    fn ampersand_product(n: usize) -> String {
+        let group = |p: char| {
+            (0..n)
+                .map(|i| format!("{p}{i}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        format!("graph TD\n    {} --> {}", group('a'), group('b'))
+    }
+
+    #[test]
+    fn ampersand_expansion_is_bounded() {
+        let src = ampersand_product(2000);
+        assert!(src.len() < MAX_SOURCE_BYTES);
+        let (prepared, t) = timed(|| preprocess_mermaid(&src));
+        assert!(prepared.over_budget, "4M edges: over the budget");
+        assert!(prepared.source.lines().count() <= MAX_SOURCE_LINES);
+        assert!(t < BUDGET, "{t:?}");
+        let (r, t) = timed(|| render_mermaid(&src, 200, &test_styles()));
+        assert!(r.is_none(), "raw code");
+        assert!(t < BUDGET, "{t:?}");
+        // n=200 (40,000 edges) took seconds in figurehead
+        let (r, t) = timed(|| render_mermaid(&ampersand_product(200), 200, &test_styles()));
+        assert!(r.is_none());
+        assert!(t < BUDGET, "{t:?}");
+    }
+
+    /// A too-wide diagram is rejected right after figurehead, before the
+    /// cell grid is built (review mermaid-2 / security-3): post-processing
+    /// must cost little next to figurehead itself.
+    #[test]
+    fn too_wide_sequence_is_rejected_before_classifying() {
+        let mut src = String::from("sequenceDiagram\n");
+        for i in 0..400 {
+            writeln!(src, "    P{i}->>P{}: m", i + 1).unwrap();
+        }
+        let prepared = preprocess_mermaid(&src);
+        let (raw, t_fig) = timed(|| figurehead::render(&prepared.source).unwrap());
+        assert!(raw.lines().count() > 800);
+        let (r, t_all) = timed(|| render_mermaid(&src, 200, &test_styles()));
+        assert!(r.is_none(), "too wide: raw code");
+        assert!(
+            t_all < t_fig * 3 + Duration::from_millis(100),
+            "figurehead {t_fig:?}, total {t_all:?}"
+        );
+    }
+
+    #[test]
+    fn small_ampersand_group_still_renders() {
+        let prepared = preprocess_mermaid(&ampersand_product(3));
+        assert!(!prepared.over_budget);
+        assert_eq!(prepared.source.lines().count(), 1 + 9);
+    }
+
+    #[test]
+    fn semicolon_statements_count_against_line_budget() {
+        let src = format!("graph LR\n{}", "A --> B; ".repeat(MAX_SOURCE_LINES + 1));
+        assert!(preprocess_mermaid(&src).over_budget);
     }
 
     #[test]
