@@ -70,7 +70,9 @@ fn run() -> Result<ExitCode> {
     }
     if args.list_themes {
         let styled = io::stdout().is_terminal();
-        let caps = detect_caps(choice == theme::ThemeName::Auto);
+        // The samples (and auto's "now:") need the terminal's colours,
+        // whichever theme is selected.
+        let caps = detect_caps(styled);
         let mut out = io::stdout().lock();
         return match info::list_themes(&mut out, &caps, choice, styled) {
             Err(e) if is_broken_pipe(&e) => Ok(ExitCode::SUCCESS),

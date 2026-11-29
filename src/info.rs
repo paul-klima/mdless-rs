@@ -93,6 +93,18 @@ fn resolved_text(choice: ThemeName, theme: &Theme) -> String {
     }
 }
 
+/// What `auto` resolves to right now, for `--list-themes`. Unless forced
+/// (`NO_COLOR`, 16 colours), that depends on the terminal's colours, so it
+/// is not known when the terminal was not asked.
+fn auto_now_text(caps: &Caps, theme: &Theme) -> String {
+    let forced = matches!(theme.name, ThemeName::Mono | ThemeName::Ansi);
+    if caps.colors == ColorQuery::NotAsked && !forced {
+        "not known (the terminal's colours were not asked)".to_owned()
+    } else {
+        resolved_text(ThemeName::Auto, theme)
+    }
+}
+
 /// Prints detected terminal capabilities to stderr.
 pub fn print_info(caps: &Caps, choice: ThemeName, source: &ThemeSource) -> Result<()> {
     let mut stderr = std::io::stderr().lock();
@@ -198,7 +210,7 @@ pub fn list_themes(
         }
         let theme = crate::theme::resolve(name, &ctx);
         if name == ThemeName::Auto {
-            writeln!(out, "  {:<8} now: {}", "", resolved_text(name, &theme))?;
+            writeln!(out, "  {:<8} now: {}", "", auto_now_text(caps, &theme))?;
         }
         let output = Output {
             depth: if theme.is_mono() {
@@ -319,6 +331,26 @@ mod tests {
         let styled = String::from_utf8(styled).unwrap();
         assert!(styled.contains('\x1b'));
         assert!(styled.contains("* light"));
-        assert!(styled.contains("now: auto → dark"));
+        // The terminal was not asked: auto's result is not known.
+        assert!(!styled.contains("now: auto → dark"), "{styled}");
+        assert!(styled.contains("now: not known"), "{styled}");
+
+        // Asked without an answer: auto falls back to dark.
+        let no_answer = Caps {
+            colors: ColorQuery::NoAnswer,
+            ..Caps::default()
+        };
+        let mut out = Vec::new();
+        list_themes(&mut out, &no_answer, ThemeName::Light, true).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("now: auto → dark"));
+
+        // Forced by NO_COLOR: known without asking.
+        let no_color = Caps {
+            no_color: true,
+            ..Caps::default()
+        };
+        let mut out = Vec::new();
+        list_themes(&mut out, &no_color, ThemeName::Light, true).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("now: auto → mono"));
     }
 }
