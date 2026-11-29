@@ -251,6 +251,8 @@ struct Renderer<'a> {
     headings: Vec<Heading>,
     heading: Option<Heading>,
     diagram_renderer: &'a dyn DiagramRenderer,
+    /// What is left of the per-document syntax highlighting budget.
+    highlight_budget: highlight::Budget,
     flow: Flow,
     /// Merged styles: each entry already includes all entries below it.
     style_stack: Vec<SpanStyle>,
@@ -290,6 +292,7 @@ impl<'a> Renderer<'a> {
             headings: Vec::new(),
             heading: None,
             diagram_renderer,
+            highlight_budget: highlight::Budget::default(),
             flow: Flow::default(),
             style_stack: Vec::new(),
             html_styles: Vec::new(),
@@ -1033,7 +1036,9 @@ impl<'a> Renderer<'a> {
                 .saturating_sub(CODE_GUTTER_WIDTH)
                 .max(1);
             let gutter_style = self.theme.code_gutter;
-            for hl_line in highlight::highlight_code(&source, lang, self.theme) {
+            for hl_line in
+                highlight::highlight_code(&source, lang, self.theme, &mut self.highlight_budget)
+            {
                 for (i, chunk) in hard_wrap(hl_line.spans, avail).into_iter().enumerate() {
                     let gutter = if i == 0 {
                         CODE_GUTTER
@@ -1060,7 +1065,9 @@ impl<'a> Renderer<'a> {
         let label_style = self.theme.code_label.on(bg);
         let cont_style = self.theme.code_gutter.on(bg);
         let mut label = (!lang.is_empty()).then_some(lang);
-        for hl_line in highlight::highlight_code(source, lang, self.theme) {
+        for hl_line in
+            highlight::highlight_code(source, lang, self.theme, &mut self.highlight_budget)
+        {
             for (i, chunk) in hard_wrap(hl_line.spans, avail).into_iter().enumerate() {
                 let mut spans = Vec::with_capacity(chunk.len() + 4);
                 spans.push(if i == 0 {
@@ -2258,6 +2265,48 @@ mod tests {
         // Each '&' must not search the whole rest of the text for ';'.
         assert_fast(&format!("<div>\n{}\n", "&".repeat(2_000_000)), 10);
         assert_fast(&format!("<div>\n{};\n", "&amp".repeat(500_000)), 10);
+    }
+
+    #[test]
+    fn test_long_code_line_bounded() {
+        // syntect is superlinear on one long line: it must not see it.
+        assert_fast(&format!("```sql\n{}\n```\n", "/* q */ ".repeat(16_000)), 10);
+    }
+
+    #[test]
+    fn test_huge_code_block_bounded() {
+        // 10 MB of code: past the highlighting budget it is shown plain.
+        let line = "x = \"a\" + \"b\" and more words\n";
+        let md = format!("```python\n{}```\n", line.repeat(350_000));
+        assert_fast(&md, 30);
+    }
+
+    #[test]
+    fn test_highlight_budget_is_per_document() {
+        let line = "x = 1 + 2  # c\n";
+        let block = |n: usize| format!("```python\n{}```\n\n", line.repeat(n));
+        let per_block = highlight::MAX_HIGHLIGHT_DOC_BYTES.div_euclid(line.len() * 3);
+        let md = format!("{}{}", block(per_block).repeat(4), block(1));
+        let lines = render(&md, 80, &NoopRenderer);
+        // A highlighted line has several token spans, a plain one only one.
+        let code_lines: Vec<&StyledLine> = lines
+            .iter()
+            .filter(|l| {
+                let text: String = l.spans.iter().map(|s| s.text.as_str()).collect();
+                text.contains("x = 1")
+            })
+            .collect();
+        let highlighted =
+            |l: &&StyledLine| l.spans.iter().filter(|s| !s.text.trim().is_empty()).count() > 2;
+        assert_eq!(code_lines.len(), per_block * 4 + 1);
+        assert!(code_lines[..per_block * 3].iter().all(highlighted));
+        assert!(
+            !code_lines[per_block * 3..per_block * 4]
+                .iter()
+                .any(highlighted)
+        );
+        // The last, small block still fits in the budget left.
+        assert!(highlighted(&code_lines[per_block * 4]));
     }
 
     #[test]
