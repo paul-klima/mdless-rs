@@ -244,20 +244,28 @@ pub fn parse_arrow_flow(source: &str) -> Option<Vec<String>> {
 /// Returns `true` if the text has a title line followed by at least 3 lines
 /// whose first non-whitespace token is an arrow pattern (`→`, `->`, `=>`,
 /// `==>`, `-->`), where
-/// - every other non-blank line after the title is a continuation of the
+/// - the non-arrow lines before the first arrow continue the title (they
+///   are merged into it);
+/// - every non-arrow line after the first arrow is a continuation of the
 ///   step above it, i.e. indented deeper than that step's arrow line;
-/// - no line contains code-like characters (`{`, `}`, `;`);
+/// - no step line (arrow line or its continuation) contains code-like
+///   characters (`{`, `}`, `;`); the title may;
 /// - the title does not look like code or a prompt
 ///   ([`title_looks_like_code`]).
 ///
-/// irb transcripts (`=> value` lines) and Haskell signatures (leading
-/// `::`/`=>`/`->`) are therefore left as code (review mermaid-3).
+/// irb transcripts (`=> value` lines) and Haskell signatures (`::` as a
+/// word, leading `=>`/`->`) are therefore left as code (review mermaid-3).
 pub fn is_arrow_flow(source: &str) -> bool {
-    let mut lines = source.lines().filter(|l| !l.trim().is_empty());
-    let Some(title) = lines.next() else {
+    let mut lines = source.lines().filter(|l| !l.trim().is_empty()).peekable();
+    let Some(first) = lines.next() else {
         return false;
     };
-    if title_looks_like_code(title.trim()) || has_code_chars(title) {
+    let mut title = first.trim().to_owned();
+    while let Some(line) = lines.next_if(|l| !starts_with_arrow(l.trim_start())) {
+        title.push(' ');
+        title.push_str(line.trim());
+    }
+    if title_looks_like_code(&title) {
         return false;
     }
     let indent = |l: &str| l.len() - l.trim_start().len();
@@ -284,13 +292,15 @@ fn has_code_chars(line: &str) -> bool {
     line.contains(['{', '}', ';'])
 }
 
-/// Does an arrow-flow title look like code or a REPL/shell prompt? A type
-/// annotation (`::`), a title starting with an arrow, a first word that is
-/// a prompt (`$`, `#`, `%`, `...`, `λ`) or ends in `>` (`>`, `>>`, `>>>`,
-/// `irb>`, `pry(main)>`, `irb(main):001:0>`, `ghci>`).
+/// Does an arrow-flow title (continuation lines merged in) look like code
+/// or a REPL/shell prompt? A type annotation (`::` as a separate word, as
+/// in `name :: Type`; `Auth::login` is fine), a title starting with an
+/// arrow, a first word that is a prompt (`$`, `#`, `%`, `...`, `λ`) or ends
+/// in `>` (`>`, `>>`, `>>>`, `irb>`, `pry(main)>`, `irb(main):001:0>`,
+/// `ghci>`).
 fn title_looks_like_code(title: &str) -> bool {
     let first = title.split_whitespace().next().unwrap_or("");
-    title.contains("::")
+    title.split_whitespace().any(|w| w == "::")
         || starts_with_arrow(title)
         || matches!(first, "$" | "#" | "%" | "..." | "λ")
         || first.ends_with('>')
@@ -411,8 +421,9 @@ pub struct Prepared {
     /// figurehead draws nothing for (sequence control blocks), so the
     /// diagram would silently lose it.
     pub unreadable: bool,
-    /// The rewritten source would exceed [`MAX_SOURCE_LINES`] (`&` groups
-    /// expand to one line per edge); preprocessing stopped early.
+    /// The rewritten source would exceed [`MAX_SOURCE_LINES`] or
+    /// [`MAX_SOURCE_BYTES`] (`&` groups expand to one line per edge, each
+    /// repeating the node texts and the label); preprocessing stopped early.
     pub over_budget: bool,
 }
 
@@ -1172,6 +1183,8 @@ fn preprocess_class_diagram(source: &str) -> String {
 fn preprocess_flowchart(source: &str) -> Prepared {
     let mut prepared = Prepared::default();
     let mut out: Vec<String> = Vec::new();
+    // bytes of `out` once joined (each line plus a newline)
+    let mut out_bytes: usize = 0;
     // (id, displayed text) in first-mention order; a label wins over the id
     let mut nodes: Vec<(String, String)> = Vec::new();
     let mut subgraph_depth: usize = 0;
@@ -1213,8 +1226,13 @@ fn preprocess_flowchart(source: &str) -> Prepared {
                 continue;
             }
             let parsed = parse_flow_statement(statement);
-            let count = parsed.as_ref().map_or(1, flow_statement_line_count);
-            if out.len().saturating_add(count) > MAX_SOURCE_LINES {
+            let (count, bytes) = parsed.as_ref().map_or_else(
+                || (1, statement.len().saturating_add(FLOW_LINE_OVERHEAD)),
+                flow_statement_size,
+            );
+            if out.len().saturating_add(count) > MAX_SOURCE_LINES
+                || out_bytes.saturating_add(bytes) > MAX_SOURCE_BYTES
+            {
                 prepared.over_budget = true;
                 prepared.source = out.join("\n");
                 return prepared;
@@ -1239,7 +1257,9 @@ fn preprocess_flowchart(source: &str) -> Prepared {
                 vec![statement.to_owned()]
             };
             for line in lines {
-                out.push(format!("    {}", line.replace('"', "")));
+                let line = format!("    {}", line.replace('"', ""));
+                out_bytes = out_bytes.saturating_add(line.len() + 1);
+                out.push(line);
             }
         }
     }
@@ -1365,18 +1385,48 @@ fn convert_edge_labels(statement: &str) -> Vec<String> {
         .map_or_else(|| vec![statement.to_owned()], |p| flow_statement_lines(&p))
 }
 
-/// How many lines [`flow_statement_lines`] emits for `parsed` (computed
-/// without building them, saturating).
-fn flow_statement_line_count(parsed: &FlowStatement<'_>) -> usize {
+/// Extra bytes per emitted line besides the node texts, connector and
+/// label: the indent, two spaces, `|…|` and the newline.
+const FLOW_LINE_OVERHEAD: usize = 4 + 2 + 2 + 1;
+
+/// How many lines [`flow_statement_lines`] emits for `parsed`, and an upper
+/// bound of their bytes once indented (computed without building them,
+/// saturating).
+fn flow_statement_size(parsed: &FlowStatement<'_>) -> (usize, usize) {
+    let text_bytes = |g: &[FlowNode<'_>]| {
+        g.iter()
+            .map(|n| n.text.len())
+            .fold(0, usize::saturating_add)
+    };
     if parsed.edges.is_empty() {
-        return parsed.groups.iter().map(Vec::len).sum();
+        let lines = parsed.groups.iter().map(Vec::len).sum::<usize>();
+        let bytes = parsed.groups.iter().map(|g| text_bytes(g)).fold(
+            lines.saturating_mul(FLOW_LINE_OVERHEAD),
+            usize::saturating_add,
+        );
+        return (lines, bytes);
     }
-    (0..parsed.edges.len())
-        .map(|i| {
-            let len = |g: Option<&Vec<FlowNode<'_>>>| g.map_or(0, Vec::len);
-            len(parsed.groups.get(i)).saturating_mul(len(parsed.groups.get(i + 1)))
-        })
-        .fold(0, usize::saturating_add)
+    let mut lines: usize = 0;
+    let mut bytes: usize = 0;
+    for (i, edge) in parsed.edges.iter().enumerate() {
+        let (Some(from), Some(to)) = (parsed.groups.get(i), parsed.groups.get(i + 1)) else {
+            continue;
+        };
+        let edges = from.len().saturating_mul(to.len());
+        let per_edge = edge
+            .label
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(edge.connector.len() + FLOW_LINE_OVERHEAD);
+        // every `from` text appears `to.len()` times and vice versa
+        let edge_bytes = text_bytes(from)
+            .saturating_mul(to.len())
+            .saturating_add(text_bytes(to).saturating_mul(from.len()))
+            .saturating_add(edges.saturating_mul(per_edge));
+        lines = lines.saturating_add(edges);
+        bytes = bytes.saturating_add(edge_bytes);
+    }
+    (lines, bytes)
 }
 
 /// Emit a parsed statement as one `from connector|label| to` line per edge
@@ -1921,6 +1971,41 @@ mod tests {
         assert!(is_arrow_flow(
             "Login flow\n    → getIdToken()\n        (cached)\n    → Bearer token\n    → API call"
         ));
+    }
+
+    /// Review 2.1.1 mermaid-2: step lists that rendered in 2.1.0.
+    #[test]
+    fn test_is_arrow_flow_accepts_2_1_0_titles() {
+        for (src, title) in [
+            (
+                "Auth::login flow\n\u{2192} check password\n\u{2192} issue token\n\u{2192} redirect",
+                "Auth::login flow",
+            ),
+            (
+                "UserService::create\n-> validate\n-> insert\n-> notify",
+                "UserService::create",
+            ),
+            ("Steps (fast; safe)\n-> a\n-> b\n-> c", "Steps (fast; safe)"),
+            (
+                "Request lifecycle\n(simplified)\n\u{2192} parse\n\u{2192} route\n\u{2192} respond",
+                "Request lifecycle (simplified)",
+            ),
+        ] {
+            assert!(is_arrow_flow(src), "{src}");
+            let steps = parse_arrow_flow(src).unwrap();
+            assert_eq!(steps[0], title);
+            assert_eq!(steps.len(), 4, "{src}");
+            assert!(
+                render_arrow_flow(src, 80, &test_styles()).is_some(),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_arrow_flow_step_lines_still_reject_code_chars() {
+        assert!(!is_arrow_flow("Steps\n-> a;\n-> b\n-> c"));
+        assert!(!is_arrow_flow("Steps\n-> a\n   b }\n-> c\n-> d"));
     }
 
     #[test]
@@ -3318,6 +3403,38 @@ mod perf_tests {
         let prepared = preprocess_mermaid(&ampersand_product(3));
         assert!(!prepared.over_budget);
         assert_eq!(prepared.source.lines().count(), 1 + 9);
+    }
+
+    /// One huge label repeated on every edge of an `&` group stays under
+    /// the line budget but not the byte budget: the expansion must not be
+    /// built (review 2.1.1 mermaid-1).
+    #[test]
+    fn ampersand_expansion_counts_bytes() {
+        let targets = (0..999).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        let src = format!(
+            "graph TD\n    A[\"{}\"] & B --> {}",
+            "x".repeat(55_000),
+            targets.join("&")
+        );
+        assert!(src.len() < MAX_SOURCE_BYTES);
+        let prepared = preprocess_mermaid(&src);
+        assert!(prepared.over_budget, "~110 MB expansion: over the budget");
+        assert!(prepared.source.len() <= MAX_SOURCE_BYTES);
+        let label = "y".repeat(60_000);
+        let group = |p: char| {
+            (0..44)
+                .map(|i| format!("{p}{i}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let src = format!(
+            "graph TD\n    {} -- \"{label}\" --> {}",
+            group('a'),
+            group('b')
+        );
+        let prepared = preprocess_mermaid(&src);
+        assert!(prepared.over_budget, "edge label repeated 1936 times");
+        assert!(prepared.source.len() <= MAX_SOURCE_BYTES);
     }
 
     #[test]
