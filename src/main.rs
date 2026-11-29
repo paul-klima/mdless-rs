@@ -183,7 +183,8 @@ fn write_lines(out: &mut impl Write, lines: &[style::StyledLine]) -> io::Result<
     const SPACES: &[u8] = &[b' '; 64];
     for line in lines {
         for span in &line.spans {
-            out.write_all(sanitize::output_safe(&span.text).as_bytes())?;
+            let text = crate::width::drawable(&span.text);
+            out.write_all(sanitize::output_safe(&text).as_bytes())?;
         }
         let mut pad = line.pad_width();
         while pad > 0 {
