@@ -138,8 +138,9 @@ Known limitations:
   arrow-flow boxes are drawn by mdless-rs and stay aligned.
 - figurehead may shorten edge labels in `LR` flowcharts, overlap labels on
   edges that converge on one node, and route back-edges awkwardly.
-- Sequence `loop`/`alt`/`opt`/`par`/`rect` blocks, `activate` and
-  `autonumber` are ignored (their messages are still drawn).
+- Sequence diagrams with `loop`/`alt`/`opt`/`par`/`critical`/`break`/`rect`/`box`
+  blocks or `autonumber` are shown as code (figurehead would drop them);
+  `activate`/`deactivate` are ignored.
 - Class and state diagrams and git graphs are not checked for content that
   figurehead silently drops.
 - Labels with nested brackets inside quotes (`A["f(x)"]`) are not supported.
@@ -147,10 +148,13 @@ Known limitations:
 
 ### Arrow-flow
 
-An **untagged** fenced code block that looks like a step list is drawn as a
-vertical chain of boxes. It needs a title line followed by at least three
-lines that start with an arrow (`→`, `->`, `=>`, `==>` or `-->`), and the
-arrow lines must not contain `{`, `}` or `;` (so ordinary code is left alone):
+A **fenced** code block without a language tag that looks like a step list is
+drawn as a vertical chain of boxes (indented code blocks always stay code). It
+needs a title line followed by at least three lines that start with an arrow
+(`→`, `->`, `=>`, `==>` or `-->`). Any other line must be a continuation,
+indented deeper than the arrow line above it. No line may contain `{`, `}` or
+`;`, and a title that looks like code or a prompt (`::`, `$`, `#`, `irb>`,
+`>>`, …) is left alone, so irb transcripts and type signatures stay code:
 
 ````markdown
 ```
