@@ -1055,8 +1055,9 @@ impl<'a> Renderer<'a> {
                         for span in join_spans(spans) {
                             self.push_span(span);
                         }
-                    } else if !redundant {
-                        // Not shown, but part of the document.
+                    } else if !link.autolink {
+                        // Not shown, but part of the document (an autolink's
+                        // text is its URL and already counted).
                         self.hidden += sanitize::count(&link.raw_url);
                     }
                 }
@@ -3469,6 +3470,25 @@ mod tests {
             match shown {
                 Some(expected) => assert_eq!(text, expected, "{md}"),
                 None => assert!(!text.contains(" ("), "{md}: {text}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_redundant_link_url_hidden_chars_counted() {
+        for markers in [true, false] {
+            for (md, want) in [
+                ("[https://a.example](https://a\u{200B}.example)", 1),
+                (
+                    "[https://a.example](https://a\u{200B}.example)\n[other](https://b\u{200B}.example)",
+                    2,
+                ),
+                ("[x@a.example](mailto:x@a\u{200B}.example)", 1),
+                ("[https://a.example](https://a.example)", 0),
+                ("<https://a\u{200B}.example>", 1),
+            ] {
+                let r = render_marks(md, 120, markers, &NoopRenderer);
+                assert_eq!(r.hidden, want, "{md:?} (markers {markers})");
             }
         }
     }
