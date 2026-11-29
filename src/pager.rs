@@ -1220,8 +1220,31 @@ impl Pager {
         if let Some(&(line, nav)) = self.links.get(idx) {
             self.selected = Some(nav);
             self.reveal(line);
-            let label = self.link_label(nav);
-            self.set_message(format!("→ {label}  (Enter: follow)"));
+            self.set_message(self.link_message(nav));
+        }
+    }
+
+    /// `→ target  (Enter: follow)`, the target shortened (never its host)
+    /// to fit the status bar next to the position and the help hint.
+    fn link_message(&self, nav: u32) -> String {
+        const ARROW: &str = "→ ";
+        const FOLLOW: &str = "  (Enter: follow)";
+        let position = position_text(
+            self.scroll_offset,
+            self.viewport_height,
+            self.document.lines.len(),
+        );
+        // compose_status: 1 cell kept free, ` ` + text + 2 spaces, `pos `, hint.
+        let reserved =
+            1 + 1 + 2 + str_width(&position) + 1 + str_width(" h:help ") + str_width(ARROW);
+        let max = self.term_width.saturating_sub(reserved);
+        let url = self.link_label(nav);
+        // The target comes first: drop the Enter hint before cutting it.
+        let short = crate::links::describe_target(&url, max.saturating_sub(str_width(FOLLOW)));
+        if str_width(&short) + str_width(FOLLOW) <= max {
+            format!("{ARROW}{short}{FOLLOW}")
+        } else {
+            format!("{ARROW}{}", crate::links::describe_target(&url, max))
         }
     }
 
@@ -2027,6 +2050,35 @@ mod tests {
             (w, h),
             Box::new(NoopRenderer),
         )
+    }
+
+    #[test]
+    fn test_link_message_keeps_host_visible() {
+        let md = format!(
+            "[Login](https://bank.example.com%2F{}:pw@evil.example/)\n\n\
+             [x](https://{}nk.example/)\n\n[y](https://evil.example/{}/end)\n",
+            "a".repeat(200),
+            "b\u{430}",
+            "p".repeat(200)
+        );
+        let mut p = pager(&md, 80, 10);
+        p.handle_action(&Action::NextLink);
+        let s = p.status_line();
+        assert!(s.text.contains("(userinfo) https://evil.example/"), "{s:?}");
+        assert!(!s.text.contains("bank.example"), "{s:?}");
+        p.handle_action(&Action::NextLink);
+        let s = p.status_line();
+        assert!(
+            s.text
+                .contains("(non-ASCII host) https://xn--bnk-6cd.example/"),
+            "{s:?}"
+        );
+        p.handle_action(&Action::NextLink);
+        let s = p.status_line();
+        assert!(s.text.contains("https://evil.example/ppp"), "{s:?}");
+        assert!(s.text.contains("…"), "{s:?}");
+        assert!(s.text.contains("/end  (Enter: follow)"), "{s:?}");
+        assert!(s.width() < 80);
     }
 
     fn select_link(p: &mut Pager, url: &str) {

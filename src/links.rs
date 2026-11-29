@@ -125,6 +125,298 @@ pub fn has_scheme(url: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+// ---------------------------------------------------------------------------
+// Hosts: does the link text claim another address than the target?
+// ---------------------------------------------------------------------------
+
+/// Bare-domain texts with these endings are file names, not addresses.
+const FILE_ENDINGS: [&str; 30] = [
+    "md", "markdown", "rs", "toml", "txt", "json", "yaml", "yml", "lock", "html", "htm", "py",
+    "js", "ts", "sh", "png", "jpg", "jpeg", "svg", "gif", "pdf", "go", "rb", "css", "xml", "csv",
+    "log", "zip", "gz", "tar",
+];
+
+/// The scheme and authority of `scheme://authority/…`. The authority ends
+/// at `/`, `?`, `#` or `\` (browsers treat `\` as `/` in web URLs).
+fn authority(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !has_scheme(&format!("{scheme}:")) || scheme.contains(':') {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    Some((scheme, rest.get(..end)?))
+}
+
+/// The host of an authority, without userinfo (up to the last `@`) and port.
+fn authority_host(authority: &str) -> &str {
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host.starts_with('[') {
+        host.find(']').and_then(|i| host.get(..=i)).unwrap_or(host)
+    } else {
+        host.split_once(':').map_or(host, |(h, _)| h)
+    }
+}
+
+/// The domain of the (last) address in a `mailto:` URL, if it is one.
+fn mailto_domain(url: &str) -> Option<&str> {
+    let scheme = url.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("mailto:") {
+        return None;
+    }
+    let addr = url.get(7..)?;
+    let addr = addr.split_once('?').map_or(addr, |(a, _)| a);
+    addr.rsplit_once('@').map(|(_, d)| d)
+}
+
+/// The host as written: the authority host, or the `mailto:` domain.
+fn raw_host(url: &str) -> Option<&str> {
+    mailto_domain(url)
+        .or_else(|| authority(url).map(|(_, a)| authority_host(a)))
+        .filter(|h| !h.is_empty())
+}
+
+/// True if the target hides its real host: userinfo (`user@host`) or a `\`
+/// in the authority, or a non-ASCII or percent-encoded host.
+pub fn deceptive_host(url: &str) -> bool {
+    let url = url.trim();
+    let tricky_authority = url.split_once("://").is_some_and(|(_, rest)| {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        rest.get(..end).is_some_and(|a| a.contains(['@', '\\']))
+    }) && authority(url).is_some();
+    tricky_authority || raw_host(url).is_some_and(|h| !h.is_ascii() || h.contains('%'))
+}
+
+/// Lowercase, without a trailing dot and a leading `www.`.
+fn normalize_host(host: &str) -> String {
+    let lower = host.to_lowercase();
+    let trimmed = lower.strip_suffix('.').unwrap_or(&lower);
+    trimmed.strip_prefix("www.").unwrap_or(trimmed).to_owned()
+}
+
+/// The normalized host a link target leads to (`None` without a host).
+pub fn target_host(url: &str) -> Option<String> {
+    raw_host(url.trim()).map(normalize_host)
+}
+
+/// `label.label.tld`: at least two non-empty labels of letters, digits and
+/// `-`, the last one alphabetic and two or more characters long.
+fn looks_like_domain(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let labels: Vec<&str> = host.split('.').collect();
+    let valid = |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-');
+    labels.len() >= 2
+        && labels.iter().all(valid)
+        && labels
+            .last()
+            .is_some_and(|tld| tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic))
+}
+
+/// The host that link text claims as its address: a URL, a `www.` or bare
+/// domain, or an e-mail address. `None` for ordinary text and file names.
+pub fn claimed_host(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if text.contains("://") || mailto_domain(text).is_some() {
+        return raw_host(text).map(normalize_host);
+    }
+    let (domain, email) = match text.rsplit_once('@') {
+        Some((_, d)) => (d, true),
+        None => (text, false),
+    };
+    let end = domain
+        .find(['/', '?', '#', ':', '\\'])
+        .unwrap_or(domain.len());
+    let host = domain.get(..end)?;
+    if !looks_like_domain(host) {
+        return None;
+    }
+    let host = normalize_host(host);
+    let explicit = email
+        || text
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("www."));
+    let file_name = host
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| FILE_ENDINGS.contains(&tld));
+    (explicit || !file_name).then_some(host)
+}
+
+/// True if the link text claims an address (see [`claimed_host`]) on
+/// another host than the target's, so the target must be shown.
+pub fn text_misleads(text: &str, url: &str) -> bool {
+    claimed_host(text).is_some_and(|claimed| target_host(url).is_none_or(|t| t != claimed))
+}
+
+// ---------------------------------------------------------------------------
+// Describing a target for the status bar
+// ---------------------------------------------------------------------------
+
+/// Punycode (RFC 3492) of one label, without the `xn--` prefix. `None` on
+/// overflow (absurdly long labels).
+#[allow(clippy::integer_division)]
+fn punycode(label: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const T_MIN: u32 = 1;
+    const T_MAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+
+    const fn adapt(delta: u32, points: u32, first: bool) -> u32 {
+        let mut delta = if first { delta / DAMP } else { delta / 2 };
+        delta += delta / points;
+        let mut step = 0;
+        while delta > ((BASE - T_MIN) * T_MAX) / 2 {
+            delta /= BASE - T_MIN;
+            step += BASE;
+        }
+        step + (BASE - T_MIN + 1) * delta / (delta + SKEW)
+    }
+    fn digit(value: u32) -> Option<char> {
+        let value = u8::try_from(value).ok().filter(|&v| v < 36)?;
+        Some(char::from(if value < 26 {
+            b'a' + value
+        } else {
+            b'0' + value - 26
+        }))
+    }
+
+    let input: Vec<u32> = label.chars().map(u32::from).collect();
+    let mut out: String = label.chars().filter(char::is_ascii).collect();
+    let basic = u32::try_from(out.len()).ok()?;
+    let total = u32::try_from(input.len()).ok()?;
+    if basic > 0 {
+        out.push('-');
+    }
+    let (mut code, mut delta, mut bias, mut handled) = (128_u32, 0_u32, 72_u32, basic);
+    while handled < total {
+        let next = input.iter().copied().filter(|&cp| cp >= code).min()?;
+        delta = delta.checked_add((next - code).checked_mul(handled + 1)?)?;
+        code = next;
+        for &cp in &input {
+            if cp < code {
+                delta = delta.checked_add(1)?;
+            }
+            if cp == code {
+                let mut rest = delta;
+                let mut step = BASE;
+                loop {
+                    let threshold = if step <= bias {
+                        T_MIN
+                    } else {
+                        (step - bias).min(T_MAX)
+                    };
+                    if rest < threshold {
+                        break;
+                    }
+                    out.push(digit(threshold + (rest - threshold) % (BASE - threshold))?);
+                    rest = (rest - threshold) / (BASE - threshold);
+                    step += BASE;
+                }
+                out.push(digit(rest)?);
+                bias = adapt(delta, handled + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta = delta.checked_add(1)?;
+        code = code.checked_add(1)?;
+    }
+    Some(out)
+}
+
+/// The host in ASCII: lowercase, non-ASCII labels as `xn--` punycode (no
+/// full IDNA mapping, enough to tell look-alikes apart).
+fn ascii_host(host: &str) -> Option<String> {
+    host.split('.')
+        .map(|label| {
+            let label = label.to_lowercase();
+            if label.is_ascii() {
+                Some(label)
+            } else {
+                punycode(&label).map(|p| format!("xn--{p}"))
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|labels| labels.join("."))
+}
+
+fn str_width(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// `s` shortened to `max` cells by replacing its middle with `…`.
+#[allow(clippy::integer_division)]
+fn truncate_middle(s: &str, max: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if str_width(s) <= max {
+        return s.to_owned();
+    }
+    let room = max.saturating_sub(1);
+    let tail_room = room / 2;
+    let fit = |chars: &mut dyn Iterator<Item = char>, room: usize| {
+        let mut used = 0;
+        chars
+            .take_while(|c| {
+                used += c.width().unwrap_or(0);
+                used <= room
+            })
+            .collect::<Vec<char>>()
+    };
+    let head: String = fit(&mut s.chars(), room - tail_room).into_iter().collect();
+    let tail: String = fit(&mut s.chars().rev(), tail_room)
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{head}…{tail}")
+}
+
+/// A link target for the status bar, at most `max` cells wide if its
+/// `scheme://host:port` fits: that part is never cut, userinfo is left out,
+/// a non-ASCII host is shown as punycode, the path is cut in the middle.
+/// Userinfo, non-ASCII and percent-encoded hosts are flagged in front.
+pub fn describe_target(url: &str, max: usize) -> String {
+    let url = url.trim();
+    let mut flags = Vec::new();
+    let (head, path) = if let Some((scheme, auth)) = authority(url) {
+        let host = authority_host(auth);
+        let after_at = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+        let port = after_at.get(host.len()..).unwrap_or_default();
+        if auth.contains('@') {
+            flags.push("userinfo");
+        }
+        let shown = if host.is_ascii() {
+            host.to_owned()
+        } else {
+            flags.push("non-ASCII host");
+            ascii_host(host).unwrap_or_else(|| host.to_owned())
+        };
+        if host.contains('%') {
+            flags.push("encoded host");
+        }
+        let rest = url.get(scheme.len() + 3 + auth.len()..).unwrap_or_default();
+        (format!("{scheme}://{shown}{port}"), rest)
+    } else {
+        if raw_host(url).is_some_and(|h| !h.is_ascii()) {
+            flags.push("non-ASCII host");
+        }
+        (String::new(), url)
+    };
+    let prefix = if flags.is_empty() {
+        String::new()
+    } else {
+        format!("({}) ", flags.join(", "))
+    };
+    // At least one cell: `/` or `…` after a host that already fills `max`.
+    let room = max
+        .saturating_sub(str_width(&prefix) + str_width(&head))
+        .max(1);
+    let path = truncate_middle(path, room);
+    format!("{prefix}{head}{path}")
+}
+
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -358,5 +650,158 @@ mod tests {
         assert!(has_scheme("HTTPS://x"));
         assert!(!has_scheme("dir/a:b.md"));
         assert!(!has_scheme("1http:x"));
+    }
+
+    #[test]
+    fn test_target_host() {
+        for (url, host) in [
+            ("https://evil.example/login", Some("evil.example")),
+            ("HTTPS://WWW.Evil.Example./x", Some("evil.example")),
+            ("https://bank.example:x@evil.example/", Some("evil.example")),
+            ("https://evil.example:8443?q", Some("evil.example")),
+            ("http://[::1]:80/", Some("[::1]")),
+            ("https://evil.example\\@bank.example/", Some("evil.example")),
+            (
+                "mailto:attacker@evil.example?subject=hi",
+                Some("evil.example"),
+            ),
+            ("MAILTO:a@Evil.Example", Some("evil.example")),
+            ("file:///etc/passwd", None),
+            ("notes.md", None),
+            ("javascript:alert(1)", None),
+        ] {
+            assert_eq!(target_host(url).as_deref(), host, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_claimed_host() {
+        for (text, host) in [
+            ("https://bank.example", Some("bank.example")),
+            ("https://bank.example/login?a", Some("bank.example")),
+            ("bank.example", Some("bank.example")),
+            ("Bank.Example.", Some("bank.example")),
+            ("www.bank.example/path", Some("bank.example")),
+            ("support@bank.example", Some("bank.example")),
+            ("mailto:support@bank.example", Some("bank.example")),
+            ("http://localhost:8080", Some("localhost")),
+            ("b\u{430}nk.example", Some("b\u{430}nk.example")),
+            ("your bank", None),
+            ("Visit bank.example", None),
+            ("docs", None),
+            ("@paul", None),
+            ("v1.2.3", None),
+            ("e.g.", None),
+            ("README.md", None),
+            ("Cargo.toml", None),
+            ("Node.js", None),
+            ("docs/README.md", None),
+            ("", None),
+        ] {
+            assert_eq!(claimed_host(text).as_deref(), host, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_text_misleads() {
+        for (text, url, misleads) in [
+            ("https://bank.example", "https://evil.example/login", true),
+            ("bank.example", "https://evil.example/", true),
+            ("your bank", "https://evil.example/", false),
+            ("https://same.example", "https://same.example", false),
+            ("same.example", "https://www.same.example/other/path", false),
+            (
+                "https://bank.example",
+                "https://bank.example:x@evil.example/",
+                true,
+            ),
+            ("https://bank.example", "https://b\u{430}nk.example/", true),
+            ("support@bank.example", "mailto:attacker@evil.example", true),
+            ("support@bank.example", "mailto:help@bank.example", false),
+            ("bank.example", "file:///etc/passwd", true),
+            ("docs", "file:///etc/passwd", false),
+        ] {
+            assert_eq!(text_misleads(text, url), misleads, "{text:?} -> {url}");
+        }
+    }
+
+    #[test]
+    fn test_punycode() {
+        for (label, encoded) in [
+            ("b\u{430}nk", Some("bnk-6cd")),
+            ("m\u{fc}nchen", Some("mnchen-3ya")),
+            ("\u{fc}", Some("tda")),
+            ("\u{4f8b}\u{3048}", Some("r8jz45g")),
+        ] {
+            assert_eq!(punycode(label).as_deref(), encoded, "{label}");
+        }
+        assert_eq!(
+            ascii_host("b\u{430}nk.Example").as_deref(),
+            Some("xn--bnk-6cd.example")
+        );
+    }
+
+    #[test]
+    fn test_describe_target() {
+        let long_userinfo = format!(
+            "https://bank.example.com%2F{}:pw@evil.example/",
+            "a".repeat(80)
+        );
+        let long_path = format!("https://evil.example/{}/end.html", "p".repeat(100));
+        for (url, max, expected) in [
+            (
+                "https://evil.example/login",
+                60,
+                "https://evil.example/login".to_owned(),
+            ),
+            (
+                "https://bank.example:x@evil.example/",
+                60,
+                "(userinfo) https://evil.example/".to_owned(),
+            ),
+            (
+                &long_userinfo,
+                40,
+                "(userinfo) https://evil.example/".to_owned(),
+            ),
+            (
+                "https://b\u{430}nk.example/",
+                60,
+                "(non-ASCII host) https://xn--bnk-6cd.example/".to_owned(),
+            ),
+            (
+                "https://b%61nk.example:8443/x",
+                60,
+                "(encoded host) https://b%61nk.example:8443/x".to_owned(),
+            ),
+            (
+                &long_path,
+                40,
+                "https://evil.example/ppppppppp…/end.html".to_owned(),
+            ),
+            (
+                "https://evil.example/abc",
+                10,
+                "https://evil.example…".to_owned(),
+            ),
+            ("notes/a.md", 60, "notes/a.md".to_owned()),
+            (
+                "mailto:support@b\u{430}nk.example",
+                60,
+                "(non-ASCII host) mailto:support@b\u{430}nk.example".to_owned(),
+            ),
+        ] {
+            let got = describe_target(url, max);
+            assert_eq!(got, expected, "{url}");
+        }
+        // Never longer than `max` when the host fits.
+        for max in 22..80 {
+            let got = describe_target(&long_path, max);
+            assert!(got.starts_with("https://evil.example/"), "{got}");
+            assert!(
+                unicode_width::UnicodeWidthStr::width(got.as_str()) <= max,
+                "{max}: {got}"
+            );
+        }
     }
 }

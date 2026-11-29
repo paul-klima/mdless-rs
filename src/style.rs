@@ -220,11 +220,17 @@ const LINK_SCHEMES: [&str; 5] = ["http://", "https://", "mailto:", "ftp://", "fi
 
 /// The OSC 8 target for a link URL, or `None` if it should not be a
 /// hyperlink: relative or unknown-scheme URLs, overlong URLs, and URLs with
-/// control characters. Spaces and non-ASCII bytes are percent-encoded so
-/// the result is printable ASCII and cannot end the escape sequence.
+/// control characters, and URLs whose host is disguised (userinfo, a
+/// non-ASCII or percent-encoded host, see [`crate::links::deceptive_host`]);
+/// these keep a visible `(url)`. Spaces and non-ASCII bytes are
+/// percent-encoded so the result is printable ASCII and cannot end the
+/// escape sequence.
 pub fn hyperlink_target(url: &str) -> Option<Arc<str>> {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    if !LINK_SCHEMES.iter().any(|s| lower.starts_with(s)) || url.chars().any(char::is_control) {
+    if !LINK_SCHEMES.iter().any(|s| lower.starts_with(s))
+        || url.chars().any(char::is_control)
+        || crate::links::deceptive_host(url)
+    {
         return None;
     }
     let mut out = String::with_capacity(url.len());
@@ -394,6 +400,32 @@ mod tests {
         }
         let long = format!("https://x.org/{}", "a".repeat(3000));
         assert!(hyperlink_target(&long).is_none());
+    }
+
+    #[test]
+    fn test_hyperlink_target_refuses_deceptive_hosts() {
+        for bad in [
+            "https://bank.example:x@evil.example/",
+            "https://user@evil.example/",
+            "https://bank.example.com%2Flogin:pw@evil.example/",
+            "https://evil.example\\@bank.example/",
+            "https://b\u{430}nk.example/",
+            "https://b%61nk.example/",
+            "mailto:support@b\u{430}nk.example",
+        ] {
+            assert!(hyperlink_target(bad).is_none(), "{bad:?}");
+        }
+        for good in [
+            "https://evil.example/a@b",
+            "https://x.org/?q=a@b",
+            "https://x.org/%C3%BC",
+            "https://x.org:8443/",
+            "http://[::1]/",
+            "mailto:a@b.c",
+            "file:///etc/passwd",
+        ] {
+            assert!(hyperlink_target(good).is_some(), "{good:?}");
+        }
     }
 
     #[test]

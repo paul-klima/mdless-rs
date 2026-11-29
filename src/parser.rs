@@ -62,7 +62,8 @@ impl FrontmatterView {
 #[derive(Clone, Copy)]
 pub struct RenderOptions<'t> {
     pub theme: &'t Theme,
-    /// Links become OSC 8 hyperlinks, so their `(url)` suffix is hidden.
+    /// Links become OSC 8 hyperlinks, so their `(url)` suffix is hidden
+    /// (unless the text claims another host, see `links::text_misleads`).
     pub hyperlinks: bool,
     /// Local links can be followed in the pager, so their `(path)` suffix
     /// is hidden too (the status bar shows the target of a selected link).
@@ -969,9 +970,12 @@ impl<'a> Renderer<'a> {
                         || text == link.url
                         || link.url.strip_prefix("mailto:") == Some(text);
                     // A clickable link (OSC 8) does not need its URL spelled
-                    // out, nor does a local link the pager can follow.
+                    // out, nor does a local link the pager can follow, unless
+                    // its text claims an address on another host.
                     let followable = self.navigable && !crate::links::has_scheme(&link.url);
-                    if !redundant && link.target.is_none() && !followable {
+                    let hidden =
+                        link.target.is_some() && !crate::links::text_misleads(text, &link.url);
+                    if !redundant && !hidden && !followable {
                         let url = format!(" ({})", link.url);
                         self.push_span(StyledSpan::new(url, self.theme.link_url));
                     }
@@ -3012,6 +3016,58 @@ mod tests {
         let off = render_theme(md, 80, &theme, false);
         assert!(plain_lines(&off)[0].contains("the docs (https://example.com/docs)"));
         assert!(off[0].spans.iter().all(|s| s.link.is_none()));
+    }
+
+    #[test]
+    fn test_hyperlinks_show_url_when_text_claims_another_host() {
+        let theme = Theme::dark();
+        for (md, shown) in [
+            (
+                "[https://bank.example](https://evil.example/login)",
+                Some("https://bank.example (https://evil.example/login)"),
+            ),
+            (
+                "[bank.example](https://evil.example/)",
+                Some("bank.example (https://evil.example/)"),
+            ),
+            (
+                "[support@bank.example](mailto:attacker@evil.example)",
+                Some("support@bank.example (mailto:attacker@evil.example)"),
+            ),
+            (
+                "[https://bank.example][r]\n\n[r]: https://evil.example/ref",
+                Some("https://bank.example (https://evil.example/ref)"),
+            ),
+            ("[your bank](https://evil.example/)", None),
+            ("[https://same.example](https://same.example)", None),
+            ("[same.example](https://www.same.example/other/path)", None),
+            ("[docs](file:///etc/passwd)", None),
+        ] {
+            let text = plain_lines(&render_theme(md, 100, &theme, true))[0].clone();
+            match shown {
+                Some(expected) => assert_eq!(text, expected, "{md}"),
+                None => assert!(!text.contains(" ("), "{md}: {text}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_deceptive_targets_are_not_hyperlinks() {
+        let theme = Theme::dark();
+        for (md, shown) in [
+            (
+                "[Login](https://bank.example:x@evil.example/)",
+                "Login (https://bank.example:x@evil.example/)",
+            ),
+            (
+                "[https://bank.example](https://b\u{430}nk.example/)",
+                "https://bank.example (https://b\u{430}nk.example/)",
+            ),
+        ] {
+            let doc = render_theme(md, 100, &theme, true);
+            assert_eq!(plain_lines(&doc)[0], shown);
+            assert!(doc[0].spans.iter().all(|s| s.link.is_none()), "{md}");
+        }
     }
 
     #[test]
