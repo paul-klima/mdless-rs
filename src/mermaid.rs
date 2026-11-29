@@ -1045,6 +1045,10 @@ fn diagram_keyword(source: &str) -> &str {
 static CLASS_SHORTHAND_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\s*(\w+)\s*:\s+(.+)$").ok());
 
+/// `class Name {` (optionally with generics / annotations before the brace).
+static CLASS_BODY_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*class\s+(\w+)[^{]*\{").ok());
+
 /// Pre-process classDiagram source: convert `ClassName : member` shorthand
 /// into `class ClassName { members }` body syntax that figurehead understands.
 ///
@@ -1053,17 +1057,25 @@ static CLASS_SHORTHAND_RE: LazyLock<Option<Regex>> =
 /// mention, and a body that came after a relationship produced a second box
 /// for the same class (review F14).
 ///
+/// The shorthand is only recognised outside `class X { … }` bodies (a body
+/// member such as `id : int` stays a member), and the members of a class
+/// that already has a body are merged into that body instead of a second
+/// block, which figurehead would draw as a second box (review mermaid-5).
+///
 /// Returns the source unchanged if it has no shorthand lines.
 fn preprocess_class_diagram(source: &str) -> String {
-    let Some(shorthand_re) = CLASS_SHORTHAND_RE.as_ref() else {
+    let (Some(shorthand_re), Some(body_re)) = (CLASS_SHORTHAND_RE.as_ref(), CLASS_BODY_RE.as_ref())
+    else {
         return source.to_owned();
     };
 
     // (class_name, members) in first-mention order
     let mut class_members: Vec<(String, Vec<String>)> = Vec::new();
     let mut header: Vec<String> = Vec::new();
-    let mut body: Vec<String> = Vec::new();
+    // kept lines; `Some(name)` for a line that opens the body of class `name`
+    let mut body: Vec<(&str, Option<&str>)> = Vec::new();
     let mut seen_header = false;
+    let mut depth: usize = 0;
 
     for line in source.lines() {
         if !seen_header {
@@ -1071,16 +1083,28 @@ fn preprocess_class_diagram(source: &str) -> String {
             seen_header = line.trim_start().starts_with("classDiagram");
             continue;
         }
-        if let Some(caps) = shorthand_re.captures(line) {
-            let class_name = &caps[1];
-            let member = caps[2].trim().to_owned();
-            if let Some(entry) = class_members.iter_mut().find(|(n, _)| n == class_name) {
-                entry.1.push(member);
-            } else {
-                class_members.push((class_name.to_owned(), vec![member]));
+        let top_level = depth == 0;
+        depth = (depth + line.matches('{').count()).saturating_sub(line.matches('}').count());
+        if !top_level {
+            body.push((line, None));
+            continue;
+        }
+        if let Some(caps) = body_re.captures(line) {
+            body.push((line, caps.get(1).map(|m| m.as_str())));
+            continue;
+        }
+        let shorthand = shorthand_re
+            .captures(line)
+            .and_then(|caps| Some((caps.get(1)?.as_str(), caps.get(2)?.as_str().trim())));
+        match shorthand {
+            Some((name, member)) if !line.contains('{') => {
+                if let Some(entry) = class_members.iter_mut().find(|(n, _)| n == name) {
+                    entry.1.push(member.to_owned());
+                } else {
+                    class_members.push((name.to_owned(), vec![member.to_owned()]));
+                }
             }
-        } else {
-            body.push(line.to_owned());
+            _ => body.push((line, None)),
         }
     }
 
@@ -1088,15 +1112,42 @@ fn preprocess_class_diagram(source: &str) -> String {
         return source.to_owned();
     }
 
+    let has_body = |name: &str| body.iter().any(|(_, n)| *n == Some(name));
     let mut out = header;
-    for (name, members) in &class_members {
+    for (name, members) in class_members.iter().filter(|(n, _)| !has_body(n)) {
         out.push(format!("    class {name} {{"));
         for member in members {
             out.push(format!("        {member}"));
         }
         out.push("    }".to_owned());
     }
-    out.extend(body);
+    let mut merged: Vec<&str> = Vec::new();
+    for (line, opens) in body {
+        let members = opens
+            .filter(|name| !merged.contains(name))
+            .and_then(|name| class_members.iter().find(|(n, _)| n == name));
+        let (Some((name, members)), Some(brace)) = (members, line.find('{')) else {
+            out.push(line.to_owned());
+            continue;
+        };
+        merged.push(name);
+        // `class X {` [own members] [`}`]: shorthand members go after the
+        // class's own members on a one-line body, else right after `{`.
+        out.push(line[..=brace].to_owned());
+        let rest = line[brace + 1..].trim();
+        let (own, closed) = rest
+            .strip_suffix('}')
+            .map_or((rest, false), |inner| (inner.trim(), true));
+        if !own.is_empty() {
+            out.push(format!("        {own}"));
+        }
+        for member in members {
+            out.push(format!("        {member}"));
+        }
+        if closed {
+            out.push("    }".to_owned());
+        }
+    }
     out.join("\n")
 }
 
@@ -2148,6 +2199,54 @@ mod tests {
         assert!(result.contains("+swim()"));
         // Shorthand line should be removed
         assert!(!result.contains("Duck : +swim()"));
+    }
+
+    /// Review mermaid-5: shorthand members of a class with a body go into
+    /// that body; `name : Type` inside a body stays a member.
+    #[test]
+    fn test_preprocess_class_diagram_merges_into_existing_body() {
+        let source = "classDiagram\n    class Animal {\n        +int age\n    }\n    Animal : +String name\n    Animal <|-- Duck";
+        let result = preprocess_class_diagram(source);
+        assert_eq!(result.matches("class Animal").count(), 1, "{result}");
+        assert!(result.contains("+int age") && result.contains("+String name"));
+        assert!(!result.contains("Animal : +String name"));
+
+        let one_line = "classDiagram\n    class Animal { +int age }\n    Animal : +String name";
+        let result = preprocess_class_diagram(one_line);
+        assert_eq!(result.matches("class Animal").count(), 1, "{result}");
+        assert!(result.contains("+int age") && result.contains("+String name"));
+    }
+
+    #[test]
+    fn test_preprocess_class_diagram_body_member_with_colon() {
+        let source = "classDiagram\n    class Animal {\n        id : int\n    }";
+        assert_eq!(preprocess_class_diagram(source), source);
+    }
+
+    #[test]
+    fn test_render_class_body_and_shorthand_once() {
+        let render = |src: &str| {
+            render_mermaid(src, 120, &test_styles())
+                .unwrap()
+                .iter()
+                .map(StyledLine::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = render(
+            "classDiagram\n    class Animal {\n        +int age\n    }\n    Animal : +String name\n    Animal <|-- Duck",
+        );
+        assert_eq!(text.matches("Animal").count(), 1, "{text}");
+        assert!(
+            text.contains("+int age") && text.contains("+String name"),
+            "{text}"
+        );
+        let text = render("classDiagram\n    class Animal {\n        id : int\n    }");
+        assert!(
+            text.contains("Animal") && text.contains("id: int"),
+            "{text}"
+        );
+        assert_eq!(text.matches('┌').count(), 1, "one box: {text}");
     }
 
     #[test]
