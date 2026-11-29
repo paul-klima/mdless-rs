@@ -283,6 +283,18 @@ fn line_segments<'a>(
     look: Look,
 ) -> Vec<Segment<'a>> {
     let mut out = Vec::with_capacity(line.spans.len() + matches.len() * 2);
+    // Matches cover whole clusters: a cluster is never split (measured or
+    // drawn in two pieces).
+    let snapped: Vec<(usize, usize, bool)> = if matches.is_empty() {
+        Vec::new()
+    } else {
+        let ranges: Vec<(usize, usize)> = matches.iter().map(|&(s, e, _)| (s, e)).collect();
+        width::snap_to_clusters(&line.plain_text(), &ranges)
+            .into_iter()
+            .zip(matches)
+            .map(|((s, e), &(_, _, current))| (s, e, current))
+            .collect()
+    };
     let mut span_start = 0;
     for span in &line.spans {
         let base = if span.nav.is_some() && span.nav == selected {
@@ -294,7 +306,7 @@ fn line_segments<'a>(
         let span_end = span_start + span.text.len();
         let slice = |a: usize, b: usize| span.text.get(a - span_start..b - span_start);
         let mut pos = span_start;
-        for &(ms, me, current) in matches {
+        for &(ms, me, current) in &snapped {
             if me <= pos || ms >= span_end {
                 continue;
             }
@@ -1981,6 +1993,29 @@ mod tests {
         // Searching inside it highlights the whole (replaced) cluster.
         p.draw_line(&mut buf, line, &[(6, 10, true)], None).unwrap();
         assert!(buf.len() < 200, "{} bytes", buf.len());
+    }
+
+    /// A match inside a cluster highlights the whole cluster, so it is
+    /// measured (and drawn) once, not as two pieces.
+    #[test]
+    fn test_search_match_inside_cluster_keeps_it_whole() {
+        let md = format!("{}👩\u{200d}💻bcdefgh\n", "a".repeat(30));
+        let p = pager(&md, 40, 8);
+        let line = &p.document.lines[0];
+        let start = 30 + "👩\u{200d}".len();
+        let end = start + "💻".len();
+        let mut buf = Vec::new();
+        let used = p
+            .draw_line(&mut buf, line, &[(start, end, true)], None)
+            .unwrap();
+        let row = strip_escapes(&String::from_utf8(buf).unwrap());
+        assert_eq!(row, md.trim_end(), "{row:?}");
+        assert_eq!(used, 39);
+        let segments = line_segments(line, &[(start, end, true)], None, p.look);
+        assert!(
+            segments.iter().any(|s| s.0 == "👩\u{200d}💻"),
+            "{segments:?}"
+        );
     }
 
     #[test]

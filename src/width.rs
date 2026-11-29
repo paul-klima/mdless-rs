@@ -107,6 +107,36 @@ pub fn fit_suffix(text: &str, max: usize) -> (&str, usize) {
     (text.get(start..).unwrap_or(""), used)
 }
 
+/// Widen byte ranges into `text` (sorted by start, not overlapping) to
+/// cluster boundaries, so a range never splits a cluster. One pass.
+pub fn snap_to_clusters(text: &str, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut bounds = text
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .peekable();
+    let mut last = 0;
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        while let Some(&b) = bounds.peek()
+            && b <= start
+        {
+            last = b;
+            bounds.next();
+        }
+        let snapped_start = last;
+        while let Some(&b) = bounds.peek()
+            && b < end
+        {
+            last = b;
+            bounds.next();
+        }
+        let snapped_end = bounds.peek().copied().unwrap_or(text.len());
+        out.push((snapped_start, snapped_end));
+    }
+    out
+}
+
 /// Fit `text` into `max` cells, replacing the *end* with `…` if needed.
 pub fn truncate_with_ellipsis(text: &str, max: usize) -> String {
     if width(text) <= max {
@@ -220,6 +250,23 @@ mod tests {
         assert_eq!(fit_suffix("a❤️b", 2), ("b", 1));
         assert_eq!(fit_suffix("a❤️b", 3), ("❤️b", 3));
         assert_eq!(fit_suffix("abc", 10), ("abc", 3));
+    }
+
+    #[test]
+    fn test_snap_to_clusters() {
+        let text = "a👩\u{200d}💻b";
+        let zwj = 1 + "👩".len();
+        let end = text.len() - 1;
+        assert_eq!(snap_to_clusters(text, &[(zwj, zwj + 3)]), [(1, end)]);
+        assert_eq!(
+            snap_to_clusters(text, &[(0, 1), (end, end + 1)]),
+            [(0, 1), (end, end + 1)]
+        );
+        assert_eq!(
+            snap_to_clusters(text, &[(0, 2), (end, end + 1)]),
+            [(0, end), (end, end + 1)]
+        );
+        assert_eq!(snap_to_clusters("", &[]), []);
     }
 
     #[test]
