@@ -70,7 +70,9 @@ fn run() -> Result<ExitCode> {
     }
     if args.list_themes {
         let styled = io::stdout().is_terminal();
-        let caps = detect_caps(choice == theme::ThemeName::Auto);
+        // The samples (and auto's "now:") need the terminal's colours,
+        // whichever theme is selected.
+        let caps = detect_caps(styled);
         let mut out = io::stdout().lock();
         return match info::list_themes(&mut out, &caps, choice, styled) {
             Err(e) if is_broken_pipe(&e) => Ok(ExitCode::SUCCESS),
@@ -125,18 +127,14 @@ fn run() -> Result<ExitCode> {
 
 /// Detect the terminal's capabilities from the environment and, with
 /// `query`, ask the terminal for its background and foreground (OSC 11/10).
-/// The query is only sent when stdout is a terminal, colours are on and the
-/// terminal has more than 16 colours. Stdin may be a pipe (`cat x.md |
-/// mdless-rs`): the query goes to the terminal itself, and in the pager path
-/// it runs only after stdin has been read.
+/// When it is not sent is decided (and recorded) by [`termcaps::Caps::ask_colors`].
+/// Stdin may be a pipe (`cat x.md | mdless-rs`): the query goes to the
+/// terminal itself, and in the pager path it runs only after stdin has been
+/// read.
 fn detect_caps(query: bool) -> termcaps::Caps {
     let mut caps = termcaps::detect_from_env();
-    if query
-        && !caps.no_color
-        && caps.depth != theme::ColorDepth::Ansi16
-        && io::stdout().is_terminal()
-    {
-        caps.colors = termcaps::query_colors(termcaps::QUERY_TIMEOUT);
+    if query {
+        caps.ask_colors(io::stdout().is_terminal());
     }
     caps
 }

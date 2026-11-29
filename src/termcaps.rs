@@ -22,12 +22,24 @@ use crate::theme::{ColorDepth, Rgb, ThemeContext};
 /// [`crate::input::ReplyFilter`].
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// Why the terminal was not asked for its colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// Nothing needed them (the theme is not `auto`).
+    NotNeeded,
+    /// `NO_COLOR` is set: the theme is `mono` anyway.
+    NoColor,
+    /// Only 16 colours: the theme is `ansi` anyway.
+    Ansi16,
+    /// Stdout is not a terminal.
+    NotTty,
+}
+
 /// The result of asking the terminal for its colours.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorQuery {
-    /// Not asked (not a TTY, theme not `auto`, `NO_COLOR`, 16 colours).
-    #[default]
-    NotAsked,
+    /// Not asked, and why.
+    NotAsked(SkipReason),
     /// Asked, but the terminal did not answer (or answered garbage).
     NoAnswer,
     /// The terminal reported its background and foreground.
@@ -70,7 +82,7 @@ impl Default for Caps {
             multiplexer: false,
             terminal: None,
             colorfgbg_light: None,
-            colors: ColorQuery::NotAsked,
+            colors: ColorQuery::NotAsked(SkipReason::NotNeeded),
         }
     }
 }
@@ -92,6 +104,29 @@ impl Caps {
             colors: self.bg_fg(),
             light_hint: self.colorfgbg_light,
         }
+    }
+
+    /// Why the terminal's colours must not be asked for, or `None` if they
+    /// may be. The query is only sent when stdout is a terminal, colours are
+    /// on and the terminal has more than 16 colours.
+    pub const fn query_skip(&self, stdout_tty: bool) -> Option<SkipReason> {
+        if self.no_color {
+            Some(SkipReason::NoColor)
+        } else if matches!(self.depth, ColorDepth::Ansi16) {
+            Some(SkipReason::Ansi16)
+        } else if !stdout_tty {
+            Some(SkipReason::NotTty)
+        } else {
+            None
+        }
+    }
+
+    /// Ask the terminal for its colours (see [`query_colors`]) unless
+    /// [`Caps::query_skip`] gives a reason not to; that reason is recorded.
+    pub fn ask_colors(&mut self, stdout_tty: bool) {
+        self.colors = self
+            .query_skip(stdout_tty)
+            .map_or_else(|| query_colors(QUERY_TIMEOUT), ColorQuery::NotAsked);
     }
 }
 
@@ -169,7 +204,7 @@ pub fn detect(env: impl Fn(&str) -> Option<String>) -> Caps {
         multiplexer,
         terminal,
         colorfgbg_light: var(&env, "COLORFGBG").and_then(|v| colorfgbg_is_light(&v)),
-        colors: ColorQuery::NotAsked,
+        colors: ColorQuery::NotAsked(SkipReason::NotNeeded),
     }
 }
 
@@ -357,5 +392,18 @@ mod tests {
         assert!(!c.hyperlinks && !c.styled_underline);
         assert_eq!(c.depth, ColorDepth::TrueColor);
         assert_eq!(c.bg_fg(), None);
+        assert_eq!(c.colors, ColorQuery::NotAsked(SkipReason::NotNeeded));
+    }
+
+    #[test]
+    fn test_query_skip_reason() {
+        let kitty = caps(&[("TERM", "xterm-kitty")]);
+        assert_eq!(kitty.query_skip(true), None);
+        assert_eq!(kitty.query_skip(false), Some(SkipReason::NotTty));
+        let no_color = caps(&[("NO_COLOR", "1"), ("TERM", "xterm-kitty")]);
+        assert_eq!(no_color.query_skip(true), Some(SkipReason::NoColor));
+        let ansi16 = caps(&[("TERM", "xterm")]);
+        assert_eq!(ansi16.depth, ColorDepth::Ansi16);
+        assert_eq!(ansi16.query_skip(true), Some(SkipReason::Ansi16));
     }
 }

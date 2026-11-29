@@ -148,11 +148,20 @@ const IDEAL_CONTRAST: f64 = 5.0;
 /// at least 4.5:1 and as close to 5:1 as possible (searching the lightness).
 /// If no lightness reaches 4.5:1, the one with the highest contrast is used.
 pub fn readable(bg: Rgb, hue: f64, sat: f64) -> Rgb {
+    readable_on(&[bg], hue, sat)
+}
+
+/// Like [`readable`], for a colour drawn on several backgrounds (e.g. the
+/// page and the inline-code background): the weakest contrast counts.
+pub fn readable_on(bgs: &[Rgb], hue: f64, sat: f64) -> Rgb {
     let mut best: Option<(f64, Rgb)> = None; // (distance from ideal, colour)
     let mut strongest = (0.0, Rgb::new(0, 0, 0));
     for step in 0..=400u16 {
         let c = hsl(hue, sat, f64::from(step) / 400.0);
-        let cr = contrast(c, bg);
+        let cr = bgs
+            .iter()
+            .map(|&bg| contrast(c, bg))
+            .fold(f64::INFINITY, f64::min);
         if cr > strongest.0 {
             strongest = (cr, c);
         }
@@ -365,6 +374,52 @@ pub struct Syntax {
     pub mute: f64,
     /// The text colour token colours are muted toward.
     pub toward: Option<Rgb>,
+    /// The code panel colour. When set (with `toward`), a token is pulled
+    /// further toward `toward` until it reaches [`CODE_TOKEN_CONTRAST`]
+    /// against it.
+    pub panel: Option<Rgb>,
+}
+
+/// Minimum contrast of a syntax token against the code panel. Higher floors
+/// collapse all tokens into the text colour on mid-grey backgrounds.
+pub const CODE_TOKEN_CONTRAST: f64 = 3.0;
+
+impl Syntax {
+    /// Highlighting for a derived theme: a syntect theme for the dark or
+    /// light side, token colours muted toward the text colour and kept
+    /// readable on the code panel.
+    const fn derived(dark: bool, text_fg: Rgb, code_bg: Rgb) -> Self {
+        Self {
+            theme: if dark {
+                "base16-ocean.dark"
+            } else {
+                "InspiredGitHub"
+            },
+            mode: SyntaxMode::Rgb,
+            mute: 0.35,
+            toward: Some(text_fg),
+            panel: Some(code_bg),
+        }
+    }
+
+    /// The colour of a syntect token colour in [`SyntaxMode::Rgb`]: muted
+    /// toward the text colour, then raised to the contrast floor.
+    pub fn token_color(&self, token: Rgb) -> Rgb {
+        let Some(toward) = self.toward else {
+            return token;
+        };
+        let mut t = self.mute;
+        loop {
+            let c = mix(token, toward, t);
+            let enough = self
+                .panel
+                .is_none_or(|panel| contrast(c, panel) >= CODE_TOKEN_CONTRAST);
+            if enough || t >= 1.0 {
+                return c;
+            }
+            t = (t + 0.01).min(1.0);
+        }
+    }
 }
 
 /// Styles of the parts of a rendered diagram (Mermaid, arrow-flow).
@@ -491,10 +546,43 @@ const fn fg(c: Rgb) -> SpanStyle {
     SpanStyle::fg(c.color())
 }
 
+/// Whether a terminal with this background and text colour is in dark mode:
+/// the text is lighter than the background. Only when the two are about
+/// equally light does the background decide (the WCAG crossover, 0.179).
+/// A fixed threshold on the background alone gets mid-grey and pastel
+/// backgrounds wrong for one of dark or light text.
+fn is_dark(bg: Rgb, text_fg: Rgb) -> bool {
+    let (lb, lf) = (luminance(bg), luminance(text_fg));
+    if (lf - lb).abs() < 1e-3 {
+        lb < 0.179
+    } else {
+        lf > lb
+    }
+}
+
+/// Search matches keep the text colour on their tinted background unless
+/// that makes the text less readable than 4.5:1 (or than on the page, if
+/// the text colour itself is weaker); then black or white, whichever reads
+/// better, is used.
+fn search_match_style(bg: Rgb, text_fg: Rgb, match_bg: Rgb) -> SpanStyle {
+    let target = MIN_CONTRAST.min(contrast(text_fg, bg));
+    if contrast(text_fg, match_bg) >= target {
+        return PLAIN.on(match_bg.color());
+    }
+    let black = Rgb::new(0, 0, 0);
+    let white = Rgb::new(255, 255, 255);
+    let text = if contrast(black, match_bg) >= contrast(white, match_bg) {
+        black
+    } else {
+        white
+    };
+    fg(text).on(match_bg.color())
+}
+
 impl Theme {
     /// The calm palette derived from a background and foreground colour.
     pub fn derived(name: ThemeName, bg: Rgb, text_fg: Rgb) -> Self {
-        let dark = luminance(bg) < 0.5;
+        let dark = is_dark(bg, text_fg);
         let muted = mix_with_contrast(bg, text_fg, 0.62, MIN_CONTRAST);
         let subtle = mix_with_contrast(bg, text_fg, 0.30, 1.8);
         let rule = mix(bg, text_fg, 0.20);
@@ -505,7 +593,12 @@ impl Theme {
         let inline_bg = mix(bg, text_fg, 0.10);
         let status_bg = mix(bg, text_fg, 0.08);
         let accent = readable(bg, 212.0, 0.38);
-        let warm = readable(bg, 35.0, 0.35);
+        // Inline code draws `warm` on `inline_bg`, everything else on `bg`.
+        let warm = readable_on(&[bg, inline_bg], 35.0, 0.35);
+        // Muted/subtle tones derived from the status bar's own background.
+        let on_status =
+            |t, min| fg(mix_with_contrast(status_bg, text_fg, t, min)).on(status_bg.color());
+        let match_s = search_match_style(bg, text_fg, mix(bg, warm, 0.28));
         let alert = |hue: f64| fg(readable(bg, hue, 0.35));
 
         let accent_s = fg(accent);
@@ -564,12 +657,12 @@ impl Theme {
                 alert(40.0),
                 alert(0.0),
             ],
-            search_match: PLAIN.on(mix(bg, warm, 0.28).color()),
+            search_match: match_s,
             search_current: fg(bg).on(warm.color()),
             link_selected: fg(bg).on(accent.color()),
-            status_bar: muted_s.on(status_bg.color()),
+            status_bar: on_status(0.62, MIN_CONTRAST),
             status_name: PLAIN.on(status_bg.color()),
-            status_dim: subtle_s.on(status_bg.color()),
+            status_dim: on_status(0.30, 1.8),
             help_title: PLAIN.bold(),
             help_key: accent_s,
             help_text: PLAIN,
@@ -584,16 +677,7 @@ impl Theme {
                 note_text: fg(warm),
                 caption: subtle_s,
             },
-            syntax: Syntax {
-                theme: if dark {
-                    "base16-ocean.dark"
-                } else {
-                    "InspiredGitHub"
-                },
-                mode: SyntaxMode::Rgb,
-                mute: 0.35,
-                toward: Some(text_fg),
-            },
+            syntax: Syntax::derived(dark, text_fg, code_bg),
         }
     }
 
@@ -691,6 +775,7 @@ impl Theme {
                 mode: SyntaxMode::Ansi,
                 mute: 0.0,
                 toward: None,
+                panel: None,
             },
         }
     }
@@ -772,6 +857,7 @@ impl Theme {
                 mode: SyntaxMode::Mono,
                 mute: 0.0,
                 toward: None,
+                panel: None,
             },
         }
     }
@@ -863,6 +949,7 @@ impl Theme {
                 mode: SyntaxMode::Rgb,
                 mute: 0.0,
                 toward: None,
+                panel: None,
             },
         }
     }
@@ -1052,6 +1139,53 @@ mod tests {
         }
     }
 
+    /// Roles drawn on their own background (inline code, kbd, status bar,
+    /// search, selected link) are checked against that background: 4.5:1
+    /// (structure 1.8:1), or the text colour's own contrast there if lower.
+    /// Search and selection highlights must stay as readable as the text on
+    /// the page.
+    fn assert_role_backgrounds(theme: &Theme) {
+        let page = theme.bg.expect("rgb theme has a bg");
+        let text = theme.fg.expect("rgb theme has a fg");
+        for (name, style, min, on_page) in [
+            ("inline_code", theme.inline_code, MIN_CONTRAST, false),
+            ("kbd", theme.kbd, MIN_CONTRAST, false),
+            ("search_match", theme.search_match, MIN_CONTRAST, true),
+            ("search_current", theme.search_current, MIN_CONTRAST, true),
+            ("link_selected", theme.link_selected, MIN_CONTRAST, true),
+            ("status_bar", theme.status_bar, MIN_CONTRAST, false),
+            ("status_name", theme.status_name, MIN_CONTRAST, false),
+            ("status_dim", theme.status_dim, 1.8, false),
+        ] {
+            let bg = style.bg.and_then(Rgb::from_color).expect(name);
+            let c = rgb_of(style).unwrap_or(text);
+            let min = min.min(contrast(text, if on_page { page } else { bg }));
+            let cr = contrast(c, bg);
+            assert!(
+                cr >= min - 1e-9,
+                "{}: {name} {c} on {bg} = {cr:.2}",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_roles_contrast_on_their_own_background() {
+        assert_role_backgrounds(&Theme::dark());
+        assert_role_backgrounds(&Theme::light());
+        for (bg, fg) in [
+            (BLACK, WHITE),
+            (WHITE, BLACK),
+            (MID_GREY, BLACK),
+            (MID_GREY, WHITE),
+            (Rgb::new(0x00, 0x2b, 0x36), Rgb::new(0x83, 0x94, 0x96)), // solarized dark
+            (Rgb::new(0xfd, 0xf6, 0xe3), Rgb::new(0x65, 0x7b, 0x83)), // solarized light
+            (Rgb::new(0x28, 0x28, 0x28), Rgb::new(0xeb, 0xdb, 0xb2)), // gruvbox dark
+        ] {
+            assert_role_backgrounds(&Theme::derived(ThemeName::Auto, bg, fg));
+        }
+    }
+
     #[test]
     fn test_builtin_themes_contrast() {
         assert_theme_contrast(&Theme::dark());
@@ -1068,6 +1202,125 @@ mod tests {
             for style in [theme.accent, theme.inline_code, theme.alerts[4]] {
                 let c = rgb_of(style).unwrap();
                 assert!(contrast(c, bg) >= MIN_CONTRAST, "{c} on {bg}");
+            }
+        }
+    }
+
+    /// Contrast of highlighted code against the code panel: `(plain, min)`,
+    /// where `plain` is the syntect theme's default text colour and `min`
+    /// the weakest token of a short Rust snippet.
+    fn code_contrast(theme: &Theme) -> (f64, f64) {
+        use crate::highlight::{Budget, highlight_code};
+        let panel = theme.code_bg.and_then(Rgb::from_color).unwrap();
+        let text = theme.fg.unwrap();
+        let tokens = |code: &str, lang: &str| -> Vec<f64> {
+            highlight_code(code, lang, theme, &mut Budget::default())
+                .iter()
+                .flat_map(|l| l.spans.clone())
+                .filter(|s| !s.text.trim().is_empty())
+                .map(|s| contrast(rgb_of(s.style).unwrap_or(text), panel))
+                .collect()
+        };
+        let plain = tokens("plain words", "txt")
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        let snippet =
+            "// sum\nfn add(a: u32, b: u32) -> u32 {\n    let s = \"x\";\n    a + b * 2\n}\n";
+        let min = tokens(snippet, "rust")
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        (plain, min)
+    }
+
+    #[test]
+    fn test_is_dark_follows_text_colour() {
+        assert!(is_dark(BLACK, WHITE));
+        assert!(!is_dark(WHITE, BLACK));
+        // Same background, opposite text: opposite sides.
+        assert!(is_dark(MID_GREY, WHITE));
+        assert!(!is_dark(MID_GREY, BLACK));
+        // Text as light as the background: the background decides.
+        assert!(is_dark(DARK_BG, DARK_BG));
+        assert!(!is_dark(MID_GREY, MID_GREY));
+        assert!(is_dark(
+            Rgb::new(0x70, 0x70, 0x70),
+            Rgb::new(0x70, 0x70, 0x70)
+        ));
+    }
+
+    /// The light/dark side (and so the syntect theme) follows the terminal's
+    /// own text colour, not a fixed luminance threshold: dark text on a
+    /// mid-grey or pastel background must not get the dark-mode palette.
+    #[test]
+    fn test_derived_code_readable_on_mid_backgrounds() {
+        for (bg, fg, min) in [
+            (MID_GREY, BLACK, 3.0),
+            (Rgb::new(0xff, 0x8c, 0xd9), Rgb::new(0x0b, 0x0b, 0x0b), 3.0),
+            (Rgb::new(0xaa, 0xaa, 0xaa), BLACK, 3.0),
+            (MID_GREY, WHITE, 2.4),
+        ] {
+            let theme = Theme::derived(ThemeName::Auto, bg, fg);
+            let (plain, _) = code_contrast(&theme);
+            assert!(plain >= min, "{bg}/{fg}: plain code {plain:.2}");
+        }
+    }
+
+    /// Every syntax token reaches 3:1 against the code panel when the text
+    /// colour allows it, on any background.
+    #[test]
+    fn test_derived_code_tokens_have_contrast_floor() {
+        for (bg, fg) in [
+            (MID_GREY, BLACK),
+            (MID_GREY, WHITE),
+            (Rgb::new(0xff, 0x8c, 0xd9), Rgb::new(0x0b, 0x0b, 0x0b)),
+            (Rgb::new(0xaa, 0xaa, 0xaa), BLACK),
+            (Rgb::new(0x92, 0x92, 0x92), BLACK),
+            (Rgb::new(0xfd, 0xf6, 0xe3), Rgb::new(0x65, 0x7b, 0x83)), // solarized light
+            (BLACK, WHITE),
+            (WHITE, BLACK),
+        ] {
+            let theme = Theme::derived(ThemeName::Auto, bg, fg);
+            let (_, min) = code_contrast(&theme);
+            assert!(min >= 3.0, "{bg}/{fg}: weakest token {min:.2}");
+        }
+    }
+
+    /// The floor does not touch tokens that already pass: `dark` and
+    /// `light` highlight valid code exactly as without it. (syntect's
+    /// "invalid" scope, e.g. Rust code tagged `json`, is below 3:1 and is
+    /// lifted.)
+    #[test]
+    fn test_code_floor_keeps_builtin_output() {
+        use crate::highlight::{Budget, highlight_code};
+        let samples = [
+            (
+                "rust",
+                "// sum\nfn add(a: u32) -> u32 {\n    let s = \"x\";\n    a * 2\n}\n",
+            ),
+            (
+                "python",
+                "# sum\ndef add(a, b=2):\n    return f\"{a}\" + str(b)\n",
+            ),
+            ("sh", "# run\nfor f in *.md; do echo \"$f\" | wc -l; done\n"),
+            ("json", "{\"a\": [1, true, null, \"x\"]}\n"),
+        ];
+        for theme in [Theme::dark(), Theme::light()] {
+            let mut unfloored = theme.clone();
+            unfloored.syntax.panel = None;
+            let spans = |t: &Theme, lang: &str, code: &str| -> Vec<(String, SpanStyle)> {
+                highlight_code(code, lang, t, &mut Budget::default())
+                    .into_iter()
+                    .flat_map(|l| l.spans)
+                    .map(|s| (s.text, s.style))
+                    .collect()
+            };
+            for (lang, code) in samples {
+                assert_eq!(
+                    spans(&theme, lang, code),
+                    spans(&unfloored, lang, code),
+                    "{} {lang}",
+                    theme.name
+                );
             }
         }
     }
@@ -1268,23 +1521,46 @@ mod tests {
     }
 
     /// Colours belong in themes: no `Color::Rgb` in the non-test code of
-    /// any other module (diagrams get their styles from the theme).
+    /// any other module (diagrams get their styles from the theme). Every
+    /// `.rs` file under `src/` is checked, so new modules are covered too.
     #[test]
     fn test_no_rgb_literals_outside_theme() {
-        let sources = [
-            ("help.rs", include_str!("help.rs")),
-            ("highlight.rs", include_str!("highlight.rs")),
-            ("info.rs", include_str!("info.rs")),
-            ("main.rs", include_str!("main.rs")),
-            ("mermaid.rs", include_str!("mermaid.rs")),
-            ("pager.rs", include_str!("pager.rs")),
-            ("parser.rs", include_str!("parser.rs")),
-            ("style.rs", include_str!("style.rs")),
-            ("table.rs", include_str!("table.rs")),
-            ("termcaps.rs", include_str!("termcaps.rs")),
-        ];
-        for (name, src) in sources {
-            let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        for expected in [
+            "main.rs",
+            "wrap.rs",
+            "ascii_render.rs",
+            "mermaid/classify.rs",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{expected} not found");
+        }
+        for (name, path) in names.iter().zip(&files) {
+            if name == "theme.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).unwrap();
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
             assert!(!code.contains("Color::Rgb"), "{name} uses Color::Rgb");
         }
     }
