@@ -504,7 +504,7 @@ impl<'a> Renderer<'a> {
         let next = self.footnote_numbers.len() + 1;
         *self
             .footnote_numbers
-            .entry(label.to_owned())
+            .entry(footnote_key(label))
             .or_insert(next)
     }
 
@@ -1589,6 +1589,28 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+/// The key under which a footnote label is numbered. pulldown-cmark matches
+/// labels case-insensitively (Unicode case folding) after collapsing runs of
+/// whitespace, but reports them as written; normalize the same way so a
+/// reference and its definition share one number.
+fn footnote_key(label: &str) -> String {
+    let mut key = String::with_capacity(label.len());
+    let mut in_space = false;
+    for c in label.chars() {
+        if c.is_ascii_whitespace() {
+            if !in_space {
+                key.push(' ');
+            }
+            in_space = true;
+        } else {
+            key.push(c);
+            in_space = false;
+        }
+    }
+    // Lower, upper, lower approximates full case folding (ß/ẞ -> ss, ς -> σ).
+    key.to_lowercase().to_uppercase().to_lowercase()
+}
+
 /// Tags that start a new line when they open or close.
 fn is_block_tag(name: &str) -> bool {
     matches!(
@@ -2606,6 +2628,23 @@ mod tests {
         assert!(lines.iter().any(|l| l == "[1] Named."), "{lines:?}");
         assert!(lines.iter().any(|l| l == "[2] One."), "{lines:?}");
         assert!(!lines.join("\n").contains("[^"));
+    }
+
+    #[test]
+    fn test_footnote_labels_match_case_insensitively() {
+        let md = "One[^Note] two[^other].\n\n[^note]: the note\n[^Other]: other\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(lines[0], "One[1] two[2].");
+        assert!(lines.iter().any(|l| l == "[1] the note"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "[2] other"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("[3]")), "{lines:?}");
+    }
+
+    #[test]
+    fn test_footnote_key_normalized() {
+        assert_eq!(footnote_key("Big  Note"), footnote_key("big\tnote"));
+        assert_eq!(footnote_key("ẞ"), footnote_key("SS"));
+        assert_ne!(footnote_key("a b"), footnote_key("ab"));
     }
 
     #[test]
