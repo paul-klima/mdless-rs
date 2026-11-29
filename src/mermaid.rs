@@ -51,6 +51,10 @@ pub fn render_mermaid(
         return None;
     }
     let prepared = preprocess_mermaid(source);
+    // `&` groups and `;` lists can multiply the line count (review mermaid-1).
+    if prepared.over_budget || !within_budget(&prepared.source) {
+        return None;
+    }
 
     // figurehead can panic on certain inputs: contain it without running
     // the (terminal-restoring) panic hook, then fall back to raw code.
@@ -364,6 +368,9 @@ pub struct Prepared {
     /// Flowcharts: a statement could not be read, so figurehead would most
     /// likely drop it silently.
     pub unreadable: bool,
+    /// The rewritten source would exceed [`MAX_SOURCE_LINES`] (`&` groups
+    /// expand to one line per edge); preprocessing stopped early.
+    pub over_budget: bool,
 }
 
 /// What preprocessing learned about a sequence diagram.
@@ -1079,7 +1086,14 @@ fn preprocess_flowchart(source: &str) -> Prepared {
             if is_flowchart_directive(word) {
                 continue;
             }
-            let lines = if let Some(parsed) = parse_flow_statement(statement) {
+            let parsed = parse_flow_statement(statement);
+            let count = parsed.as_ref().map_or(1, flow_statement_line_count);
+            if out.len().saturating_add(count) > MAX_SOURCE_LINES {
+                prepared.over_budget = true;
+                prepared.source = out.join("\n");
+                return prepared;
+            }
+            let lines = if let Some(parsed) = parsed {
                 for node in parsed.groups.iter().flatten() {
                     match nodes.iter_mut().find(|(id, _)| id == node.id) {
                         Some((_, shown)) => {
@@ -1223,6 +1237,20 @@ struct FlowStatement<'a> {
 fn convert_edge_labels(statement: &str) -> Vec<String> {
     parse_flow_statement(statement)
         .map_or_else(|| vec![statement.to_owned()], |p| flow_statement_lines(&p))
+}
+
+/// How many lines [`flow_statement_lines`] emits for `parsed` (computed
+/// without building them, saturating).
+fn flow_statement_line_count(parsed: &FlowStatement<'_>) -> usize {
+    if parsed.edges.is_empty() {
+        return parsed.groups.iter().map(Vec::len).sum();
+    }
+    (0..parsed.edges.len())
+        .map(|i| {
+            let len = |g: Option<&Vec<FlowNode<'_>>>| g.map_or(0, Vec::len);
+            len(parsed.groups.get(i)).saturating_mul(len(parsed.groups.get(i + 1)))
+        })
+        .fold(0, usize::saturating_add)
 }
 
 /// Emit a parsed statement as one `from connector|label| to` line per edge
@@ -2993,6 +3021,47 @@ mod perf_tests {
         let (r, t) = timed(|| render_mermaid(&src, 200, &test_styles()));
         assert!(r.is_some());
         assert!(t < BUDGET, "{t:?}");
+    }
+
+    /// `a0&…&a{n-1} --> b0&…&b{n-1}`: a few KB that expand to n² edges.
+    fn ampersand_product(n: usize) -> String {
+        let group = |p: char| {
+            (0..n)
+                .map(|i| format!("{p}{i}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        format!("graph TD\n    {} --> {}", group('a'), group('b'))
+    }
+
+    #[test]
+    fn ampersand_expansion_is_bounded() {
+        let src = ampersand_product(2000);
+        assert!(src.len() < MAX_SOURCE_BYTES);
+        let (prepared, t) = timed(|| preprocess_mermaid(&src));
+        assert!(prepared.over_budget, "4M edges: over the budget");
+        assert!(prepared.source.lines().count() <= MAX_SOURCE_LINES);
+        assert!(t < BUDGET, "{t:?}");
+        let (r, t) = timed(|| render_mermaid(&src, 200, &test_styles()));
+        assert!(r.is_none(), "raw code");
+        assert!(t < BUDGET, "{t:?}");
+        // n=200 (40,000 edges) took seconds in figurehead
+        let (r, t) = timed(|| render_mermaid(&ampersand_product(200), 200, &test_styles()));
+        assert!(r.is_none());
+        assert!(t < BUDGET, "{t:?}");
+    }
+
+    #[test]
+    fn small_ampersand_group_still_renders() {
+        let prepared = preprocess_mermaid(&ampersand_product(3));
+        assert!(!prepared.over_budget);
+        assert_eq!(prepared.source.lines().count(), 1 + 9);
+    }
+
+    #[test]
+    fn semicolon_statements_count_against_line_budget() {
+        let src = format!("graph LR\n{}", "A --> B; ".repeat(MAX_SOURCE_LINES + 1));
+        assert!(preprocess_mermaid(&src).over_budget);
     }
 
     #[test]
