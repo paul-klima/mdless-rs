@@ -125,6 +125,120 @@ pub fn has_scheme(url: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+// ---------------------------------------------------------------------------
+// Hosts: does the link text claim another address than the target?
+// ---------------------------------------------------------------------------
+
+/// Bare-domain texts with these endings are file names, not addresses.
+const FILE_ENDINGS: [&str; 30] = [
+    "md", "markdown", "rs", "toml", "txt", "json", "yaml", "yml", "lock", "html", "htm", "py",
+    "js", "ts", "sh", "png", "jpg", "jpeg", "svg", "gif", "pdf", "go", "rb", "css", "xml", "csv",
+    "log", "zip", "gz", "tar",
+];
+
+/// The scheme and authority of `scheme://authority/…`. The authority ends
+/// at `/`, `?`, `#` or `\` (browsers treat `\` as `/` in web URLs).
+fn authority(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !has_scheme(&format!("{scheme}:")) || scheme.contains(':') {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    Some((scheme, rest.get(..end)?))
+}
+
+/// The host of an authority, without userinfo (up to the last `@`) and port.
+fn authority_host(authority: &str) -> &str {
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host.starts_with('[') {
+        host.find(']').and_then(|i| host.get(..=i)).unwrap_or(host)
+    } else {
+        host.split_once(':').map_or(host, |(h, _)| h)
+    }
+}
+
+/// The domain of the (last) address in a `mailto:` URL, if it is one.
+fn mailto_domain(url: &str) -> Option<&str> {
+    let scheme = url.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("mailto:") {
+        return None;
+    }
+    let addr = url.get(7..)?;
+    let addr = addr.split_once('?').map_or(addr, |(a, _)| a);
+    addr.rsplit_once('@').map(|(_, d)| d)
+}
+
+/// The host as written: the authority host, or the `mailto:` domain.
+fn raw_host(url: &str) -> Option<&str> {
+    mailto_domain(url)
+        .or_else(|| authority(url).map(|(_, a)| authority_host(a)))
+        .filter(|h| !h.is_empty())
+}
+
+/// Lowercase, without a trailing dot and a leading `www.`.
+fn normalize_host(host: &str) -> String {
+    let lower = host.to_lowercase();
+    let trimmed = lower.strip_suffix('.').unwrap_or(&lower);
+    trimmed.strip_prefix("www.").unwrap_or(trimmed).to_owned()
+}
+
+/// The normalized host a link target leads to (`None` without a host).
+pub fn target_host(url: &str) -> Option<String> {
+    raw_host(url.trim()).map(normalize_host)
+}
+
+/// `label.label.tld`: at least two non-empty labels of letters, digits and
+/// `-`, the last one alphabetic and two or more characters long.
+fn looks_like_domain(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let labels: Vec<&str> = host.split('.').collect();
+    let valid = |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-');
+    labels.len() >= 2
+        && labels.iter().all(valid)
+        && labels
+            .last()
+            .is_some_and(|tld| tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic))
+}
+
+/// The host that link text claims as its address: a URL, a `www.` or bare
+/// domain, or an e-mail address. `None` for ordinary text and file names.
+pub fn claimed_host(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if text.contains("://") || mailto_domain(text).is_some() {
+        return raw_host(text).map(normalize_host);
+    }
+    let (domain, email) = match text.rsplit_once('@') {
+        Some((_, d)) => (d, true),
+        None => (text, false),
+    };
+    let end = domain
+        .find(['/', '?', '#', ':', '\\'])
+        .unwrap_or(domain.len());
+    let host = domain.get(..end)?;
+    if !looks_like_domain(host) {
+        return None;
+    }
+    let host = normalize_host(host);
+    let explicit = email
+        || text
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("www."));
+    let file_name = host
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| FILE_ENDINGS.contains(&tld));
+    (explicit || !file_name).then_some(host)
+}
+
+/// True if the link text claims an address (see [`claimed_host`]) on
+/// another host than the target's, so the target must be shown.
+pub fn text_misleads(text: &str, url: &str) -> bool {
+    claimed_host(text).is_some_and(|claimed| target_host(url).is_none_or(|t| t != claimed))
+}
+
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -358,5 +472,78 @@ mod tests {
         assert!(has_scheme("HTTPS://x"));
         assert!(!has_scheme("dir/a:b.md"));
         assert!(!has_scheme("1http:x"));
+    }
+
+    #[test]
+    fn test_target_host() {
+        for (url, host) in [
+            ("https://evil.example/login", Some("evil.example")),
+            ("HTTPS://WWW.Evil.Example./x", Some("evil.example")),
+            ("https://bank.example:x@evil.example/", Some("evil.example")),
+            ("https://evil.example:8443?q", Some("evil.example")),
+            ("http://[::1]:80/", Some("[::1]")),
+            ("https://evil.example\\@bank.example/", Some("evil.example")),
+            (
+                "mailto:attacker@evil.example?subject=hi",
+                Some("evil.example"),
+            ),
+            ("MAILTO:a@Evil.Example", Some("evil.example")),
+            ("file:///etc/passwd", None),
+            ("notes.md", None),
+            ("javascript:alert(1)", None),
+        ] {
+            assert_eq!(target_host(url).as_deref(), host, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_claimed_host() {
+        for (text, host) in [
+            ("https://bank.example", Some("bank.example")),
+            ("https://bank.example/login?a", Some("bank.example")),
+            ("bank.example", Some("bank.example")),
+            ("Bank.Example.", Some("bank.example")),
+            ("www.bank.example/path", Some("bank.example")),
+            ("support@bank.example", Some("bank.example")),
+            ("mailto:support@bank.example", Some("bank.example")),
+            ("http://localhost:8080", Some("localhost")),
+            ("b\u{430}nk.example", Some("b\u{430}nk.example")),
+            ("your bank", None),
+            ("Visit bank.example", None),
+            ("docs", None),
+            ("@paul", None),
+            ("v1.2.3", None),
+            ("e.g.", None),
+            ("README.md", None),
+            ("Cargo.toml", None),
+            ("Node.js", None),
+            ("docs/README.md", None),
+            ("", None),
+        ] {
+            assert_eq!(claimed_host(text).as_deref(), host, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_text_misleads() {
+        for (text, url, misleads) in [
+            ("https://bank.example", "https://evil.example/login", true),
+            ("bank.example", "https://evil.example/", true),
+            ("your bank", "https://evil.example/", false),
+            ("https://same.example", "https://same.example", false),
+            ("same.example", "https://www.same.example/other/path", false),
+            (
+                "https://bank.example",
+                "https://bank.example:x@evil.example/",
+                true,
+            ),
+            ("https://bank.example", "https://b\u{430}nk.example/", true),
+            ("support@bank.example", "mailto:attacker@evil.example", true),
+            ("support@bank.example", "mailto:help@bank.example", false),
+            ("bank.example", "file:///etc/passwd", true),
+            ("docs", "file:///etc/passwd", false),
+        ] {
+            assert_eq!(text_misleads(text, url), misleads, "{text:?} -> {url}");
+        }
     }
 }
