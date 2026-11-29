@@ -1340,10 +1340,13 @@ fn expand_tabs(text: &str) -> String {
 /// whitespace, `,` or `{`), lowercased. "rust ignore", "Rust,ignore" and
 /// "mermaid {theme}" give "rust", "rust" and "mermaid".
 fn fence_language(info: &str) -> String {
-    info.split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+    // The token is shown as the code panel's label, so control, bidi and
+    // zero-width characters are removed before it can reach the terminal.
+    let token = info
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
         .find(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_lowercase()
+        .unwrap_or("");
+    sanitize_control_chars(token).to_lowercase()
 }
 
 const fn alert_title(kind: BlockQuoteKind) -> &'static str {
@@ -1938,6 +1941,18 @@ mod tests {
         assert_eq!(fence_language("python title=\"a.py\""), "python");
         assert_eq!(fence_language("mermaid {theme}"), "mermaid");
         assert_eq!(fence_language(""), "");
+    }
+
+    #[test]
+    fn test_fence_language_strips_control_chars() {
+        // A crafted info string must not reach the terminal as an escape
+        // sequence through the code panel's language label.
+        assert_eq!(fence_language("\u{1b}]0;pwned\u{7}rust"), "]0;pwnedrust");
+        assert_eq!(fence_language("py\u{9b}31m\u{202e}"), "py31m");
+        let lines = render_plain("```\u{1b}[2J\u{1b}]8;;x\u{7}rust\nfn main() {}\n```\n", 40);
+        for line in &lines {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+        }
     }
 
     #[test]
