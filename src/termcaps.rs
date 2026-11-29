@@ -180,8 +180,10 @@ pub fn detect_from_env() -> Caps {
 
 /// Ask the terminal for its background and foreground (OSC 11/10).
 ///
-/// Call only when stdin and stdout are TTYs and before the pager enters raw
-/// mode. Returns `NoAnswer` if the terminal does not support the query or
+/// Call only when stdout is a TTY and before the pager enters raw mode (stdin
+/// may be a pipe: the library talks to the terminal through stderr, stdout
+/// or `/dev/tty`).
+/// Returns `NoAnswer` if the terminal does not support the query or
 /// does not answer within `timeout`.
 pub fn query_colors(timeout: Duration) -> ColorQuery {
     let mut options = terminal_colorsaurus::QueryOptions::default();
