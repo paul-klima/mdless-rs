@@ -628,6 +628,8 @@ fn leading_frontmatter_end(text: &str, complete: bool) -> Lead {
 fn text_declares_okf_version(text: &str, complete: bool) -> bool {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
+    // One leading byte order mark is dropped, as `parser::render_doc` does.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let end = match leading_frontmatter_end(text, complete) {
         Lead::None => return false,
         Lead::Unknown => return true,
@@ -917,6 +919,10 @@ mod tests {
         yes("---\nokf_version: \"0.3\"\ntype\r: Bundle\n---\n# Root\n");
         yes("---\nokf_version: \"0.3\"\ntitle: a\rb\n---\n");
         no("---\nokf_\u{1}version: \"0.3\"\n---\n");
+        // One leading byte order mark is dropped, as in the renderer.
+        yes("\u{FEFF}---\nokf_version: \"0.3\"\n---\n# Root\n");
+        no("\u{FEFF}\u{FEFF}---\nokf_version: \"0.3\"\n---\n");
+        no("\n\u{FEFF}---\nokf_version: \"0.3\"\n---\n");
     }
 
     #[test]
