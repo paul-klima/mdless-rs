@@ -1,4 +1,6 @@
-#![allow(missing_docs)]
+//! mdless-rs: a terminal markdown pager with syntax highlighting, OKF
+//! document support and (with the `ascii` feature) Mermaid diagrams.
+
 #[cfg(feature = "ascii")]
 mod ascii_render;
 mod cli;
