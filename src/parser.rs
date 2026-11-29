@@ -1717,7 +1717,7 @@ fn is_stand_in(c: char) -> bool {
 /// YAML text with a stand-in for each control character (the CR of a CRLF
 /// line ending stays). If the text already contains stand-ins, the
 /// controls are removed instead.
-pub(crate) fn controls_as_stand_ins(text: &str) -> Cow<'_, str> {
+pub fn controls_as_stand_ins(text: &str) -> Cow<'_, str> {
     let control = |c: char| sanitize::class(c) == sanitize::Class::Control;
     if !text.chars().any(control) {
         return Cow::Borrowed(text);

@@ -563,8 +563,9 @@ fn leading_frontmatter_end(text: &str, complete: bool) -> Lead {
         _ => None,
     };
     let spaces = |i: usize, set: &[u8]| {
-        b.get(i..)
-            .map_or(0, |rest| rest.iter().take_while(|c| set.contains(c)).count())
+        b.get(i..).map_or(0, |rest| {
+            rest.iter().take_while(|c| set.contains(c)).count()
+        })
     };
     let blank_set: &[u8] = b"\t\x0b\x0c ";
     // Leading blank lines.
@@ -584,15 +585,16 @@ fn leading_frontmatter_end(text: &str, complete: bool) -> Lead {
     let Some(mut j) = line_end(i) else {
         return unknown();
     };
-    if !b.get(i + 3..j).is_some_and(|r| r.iter().copied().all(is_md_space)) {
+    if !b
+        .get(i + 3..j)
+        .is_some_and(|r| r.iter().copied().all(is_md_space))
+    {
         return Lead::None;
     }
     let mut first_line = true;
     loop {
         // A closing fence: exactly `---` or `...`, spaces, a line break.
-        let fence = [b'-', b'.']
-            .iter()
-            .any(|&c| spaces(j, &[c]) == 3);
+        let fence = [b'-', b'.'].iter().any(|&c| spaces(j, &[c]) == 3);
         let closed = if fence {
             let k = j + 3 + spaces(j + 3, b" ");
             match eol(k) {
@@ -642,7 +644,8 @@ fn text_declares_okf_version(text: &str, complete: bool) -> bool {
     };
     let mut events = Parser::new_ext(head, crate::parser::markdown_options()).into_offset_iter();
     match events.next() {
-        Some((Event::Start(Tag::MetadataBlock(_)), range)) if starts_document(head, range.start) => {}
+        Some((Event::Start(Tag::MetadataBlock(_)), range))
+            if starts_document(head, range.start) => {}
         // The scan above and pulldown-cmark disagree: undecidable.
         _ => return true,
     }
@@ -997,7 +1000,12 @@ mod tests {
         // An ancestor index.md is never parsed whole: only its leading
         // frontmatter, within a bounded prefix, decides.
         let dir = crate::source::test_dir("okf-root-prefix");
-        let footnotes: String = (0..300_000).map(|i| format!("[^{i}]: x\n")).collect();
+        let footnotes = (0..300_000).fold(String::new(), |mut s, i| {
+            s.push_str("[^");
+            s.push_str(&i.to_string());
+            s.push_str("]: x\n");
+            s
+        });
         let filler = "a: b\n".repeat(400_000);
         for (name, index, root) in [
             (
@@ -1015,7 +1023,11 @@ mod tests {
             std::fs::write(dir.join("sub/x.md"), "# X\n").unwrap();
             let start = std::time::Instant::now();
             let found = find_bundle_root(&dir.join("sub/x.md"));
-            assert!(start.elapsed().as_secs() < 5, "{name}: {:?}", start.elapsed());
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "{name}: {:?}",
+                start.elapsed()
+            );
             assert_eq!(found, root.then(|| dir.clone()), "{name}");
         }
     }
@@ -1038,7 +1050,10 @@ mod tests {
         // A symlink loop cannot be opened either.
         std::fs::remove_file(&index).unwrap();
         std::os::unix::fs::symlink("index.md", &index).unwrap();
-        assert_eq!(find_bundle_root(&dir.join("b/sub/x.md")), Some(dir.join("b")));
+        assert_eq!(
+            find_bundle_root(&dir.join("b/sub/x.md")),
+            Some(dir.join("b"))
+        );
         // A missing one (or a dangling symlink) is no root.
         std::fs::remove_file(&index).unwrap();
         std::os::unix::fs::symlink("gone.md", &index).unwrap();
