@@ -44,11 +44,11 @@ processor); the OSC 8 heuristic below is enough (no setting); two releases.
 - [x] One shared `width.rs` (grapheme clusters); the pager drops text after skin-tone/ZWJ emoji today
 - [ ] One shared `sanitize.rs`; add tag characters (U+E0000–E007F), U+2060–2064, U+206A–206F, U+FFF9–FFFB, U+180E, soft hyphen; a last-line Cc filter at the output
 - [ ] Show hidden characters as visible markers, warn when a document contains them, and a key to hide the markers
-- [ ] OSC 8: show `(url)`/host when the link text looks like a URL or domain with a different host; no OSC 8 for targets with userinfo or a non-ASCII host; the Tab message always shows scheme and host
+- [x] OSC 8: show `(url)`/host when the link text looks like a URL or domain with a different host; no OSC 8 for targets with userinfo or a non-ASCII host; the Tab message always shows scheme and host
 - [x] Light/dark decision from the terminal's text colour instead of a 0.5 luminance threshold (mid-grey backgrounds get unreadable code)
 - [ ] Rendered memory is 30–240× the input [robust-4, security-4]; height-only resizes re-render everything [robust-3]; the back stack keeps 100 full documents [pager-2, arch-5]
-- [ ] Footnotes: label case [parser-2]; nested definitions leak into the body [parser-5]
-- [ ] HTML `<pre>` whitespace and `<style>`/`<script>` contents [parser-4]
+- [x] Footnotes: label case [parser-2]; nested definitions leak into the body [parser-5]
+- [x] HTML `<pre>` whitespace and `<style>`/`<script>` contents [parser-4]
 - [x] Expanded frontmatter links use the raw YAML line as target [parser-3]
 - [x] OKF: bundle detection fails open [okf-1]; symlinked start file [okf-2]; numeric scalars reformatted [okf-3]
 - [ ] Wrapped lines keep a trailing space that carries underline/background [layout-2]
@@ -60,8 +60,10 @@ Not planned: footnote definitions are quadratic inside pulldown-cmark 0.13.1 [ro
 # Performance
 
 - Every re-render (resize, `m`, Backspace) parses and highlights the whole
-  document again; nothing is cached and highlighting has no size cap. A 2.4 MB
-  code block took 4 s; 20 MB of prose used about 830 MB RSS.
+  document again; nothing is cached (highlighting is capped since 2.1.1).
+- figurehead's output is not deterministic: `samples/mermaid.md` renders one
+  row differently from run to run (`▼` vs `│`); report upstream or sort its
+  input.
 - Cache rendered diagrams across resizes.
 - The scroll position is restored proportionally after a resize instead of
   being tied to a source position, so it drifts.

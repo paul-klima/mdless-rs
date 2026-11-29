@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tokens get a 3:1 contrast floor against the code panel, and every theme
   role is checked against the background it is drawn on (inline code, status
   bar, search matches).
+- Clickable links (OSC 8) show their real URL when the link text looks like
+  a URL, domain or e-mail address on a different host
+  (`[https://bank.example](https://evil.example)`). Targets with userinfo or
+  a non-ASCII or percent-encoded host are no longer clickable, and the `Tab`
+  message always shows the target's scheme and host (non-ASCII hosts as
+  punycode, userinfo flagged).
 - `--info` names the real reason when the terminal's colours were not asked
   (NO_COLOR, 16 colours, no terminal) and shows whether `auto` resolved to
   dark or light; `--list-themes` always asks the terminal.
@@ -31,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edge, the status bar fits file names with emoji, and arrow-flow boxes line
   up when steps contain emoji. All display widths are now measured one way,
   by grapheme cluster (`src/width.rs`).
+- Footnote references and definitions whose labels differ only in case or
+  spacing get the same number; a footnote definition nested in another one
+  no longer leaks into the body.
+- HTML blocks: `<pre>` keeps its line breaks and spaces, and the contents of
+  `<style>`, `<script>` and `<template>` are no longer shown as text.
 - Link following can no longer leave an OKF bundle whose `index.md`
   frontmatter has trailing whitespace on the opening `---` or is larger than
   64 KiB: bundle roots are detected by the same rules used to display

@@ -335,7 +335,12 @@ under `nice -n 10`; use `make NICE= <target>` to run at normal priority.
 
 Documents are untrusted input. Control, bidi and zero-width characters are
 stripped before anything reaches the terminal; OSC 8 hyperlinks only carry
-`http`, `https`, `mailto`, `ftp` and `file` targets; links are followed only
+`http`, `https`, `mailto`, `ftp` and `file` targets. A clickable link hides
+its URL, except when the link text looks like an address (URL, domain or
+e-mail) on a different host: then the real URL is shown next to it. Targets
+with userinfo (`user@host`) or a non-ASCII or percent-encoded host are never
+made clickable, and `Tab` shows the selected link's scheme and host in full
+(non-ASCII hosts as punycode). Links are followed only
 inside the document's OKF bundle (`..` and symlinks are resolved first); input
 is capped at 100 MiB and Mermaid sources at 64 KiB / 2000 lines. Open security
 work is tracked in the [backlog](docs/backlog.md).

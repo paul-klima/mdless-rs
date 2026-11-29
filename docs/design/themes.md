@@ -88,7 +88,7 @@ The renderer never uses colours directly, only roles:
 - Blockquote text uses `quote_text` (= muted), with an italic-free gutter `▏`.
 - Inline code uses `code_fg` on `inline_code_bg`, with a one-space pad when a background is available.
 - **Code blocks** are drawn as a panel: `code_bg` fills the whole block width, with 1 column of padding and no coloured gutter, and a language label in `subtle` on the top-right of the first line. Without a panel background (16 colours or mono), the current `▎` gutter is used in `subtle`.
-- **Links**: `link` colour (= accent). The underline is dotted in `subtle` where styled underlines are supported, otherwise plain underline. Where OSC 8 is supported, the text is clickable and the `(url)` suffix is **hidden**; otherwise the URL is shown in `link_url` (= subtle).
+- **Links**: `link` colour (= accent). The underline is dotted in `subtle` where styled underlines are supported, otherwise plain underline. Where OSC 8 is supported, the text is clickable and the `(url)` suffix is **hidden**, unless the link text claims a different host (since 2.2.0, see the README's Security section); otherwise the URL is shown in `link_url` (= subtle).
 - Tasks: `☐`/`☑`-style markers. Done items are `muted` with the marker in `accent`.
 - Search: `search_match` is a soft tinted background; `search_current` is a strong accent background with the background colour as fg.
 - Status bar: `status_bar` is a subtle panel (bg = slightly off the background, fg = muted, file name in text colour). No bright bar.
