@@ -1293,10 +1293,27 @@ impl<'a> Renderer<'a> {
     /// Render a frontmatter block: a summary line (with OKF status badges),
     /// then either the description (collapsed) or every `key: value` line.
     fn render_frontmatter(&mut self, raw: &str) {
-        // YAML does not allow control characters; the values keep every
-        // other hidden character, so it is shown as a marker.
-        let yaml = without_controls(raw);
-        let meta = Meta::parse(&yaml, self.now);
+        let before = self.hidden;
+        // YAML does not allow control characters: they are parsed as
+        // stand-ins and put back in the values, so they are shown as
+        // markers like every other hidden character.
+        let yaml = controls_as_stand_ins(raw);
+        let mut meta = Meta::parse(&yaml, self.now);
+        for value in [
+            &mut meta.kind,
+            &mut meta.title,
+            &mut meta.description,
+            &mut meta.okf_version,
+            &mut meta.superseded_by,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *value = stand_ins_as_controls(value);
+        }
+        if let Status::Other(status) = &mut meta.status {
+            *status = stand_ins_as_controls(status);
+        }
         let collapsed = self.frontmatter == FrontmatterView::Collapsed;
         let glyph = if collapsed { "▸ " } else { "▾ " };
         let mut spans = vec![StyledSpan::new(glyph, self.theme.meta_bar)];
@@ -1312,6 +1329,29 @@ impl<'a> Renderer<'a> {
         } else {
             self.render_metadata(raw, &yaml);
         }
+        // Counted once over the whole block, whatever the view shows: the
+        // characters as written, plus those written as YAML escapes in
+        // the parsed values the summary shows.
+        let escaped: usize = [
+            ("type", meta.kind.as_deref()),
+            ("title", meta.title.as_deref()),
+            ("description", meta.description.as_deref()),
+            ("okf_version", meta.okf_version.as_deref()),
+            ("superseded_by", meta.superseded_by.as_deref()),
+            (
+                "status",
+                match &meta.status {
+                    Status::Other(s) => Some(s.as_str()),
+                    _ => None,
+                },
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| {
+            value.map(|v| sanitize::count(v).saturating_sub(written_hidden(raw, key)))
+        })
+        .sum();
+        self.hidden = before + sanitize::count(raw) + escaped;
     }
 
     /// The summary of a frontmatter block: `type · title · OKF v0.3`,
@@ -1393,13 +1433,13 @@ impl<'a> Renderer<'a> {
     /// Render YAML frontmatter as dimmed `key: value` lines behind a thin bar.
     /// Values of path fields (`superseded_by`, `resource`, …) are links to
     /// their parsed value; the raw line is only what is displayed.
-    /// `meta` is the block as written, `yaml` the same without control
-    /// characters (same lines).
+    /// `meta` is the block as written, `yaml` the same with stand-ins for
+    /// control characters (same lines).
     fn render_metadata(&mut self, meta: &str, yaml: &str) {
         let targets: HashMap<(usize, String), String> =
             crate::okf::field_values(yaml, &PATH_FIELDS)
                 .into_iter()
-                .map(|f| ((f.line, f.key), f.value))
+                .map(|f| ((f.line, f.key), stand_ins_as_controls(&f.value)))
                 .collect();
         let pushed = self.push_seg(
             SegKind::Gutter {
@@ -1645,14 +1685,65 @@ fn strip_inline(text: &str) -> String {
     sanitize::strip(text).replace('\t', " ")
 }
 
-/// Text without control characters (other hidden characters are kept).
-fn without_controls(text: &str) -> Cow<'_, str> {
+/// Private-use stand-ins for control characters (U+0000–009F), which YAML
+/// does not allow.
+const STAND_INS: u32 = 0xF0000;
+
+fn is_stand_in(c: char) -> bool {
+    (STAND_INS..=STAND_INS + 0x9F).contains(&u32::from(c))
+}
+
+/// YAML text with a stand-in for each control character (the CR of a CRLF
+/// line ending stays). If the text already contains stand-ins, the
+/// controls are removed instead.
+fn controls_as_stand_ins(text: &str) -> Cow<'_, str> {
     let control = |c: char| sanitize::class(c) == sanitize::Class::Control;
-    if text.chars().any(control) {
-        Cow::Owned(text.chars().filter(|&c| !control(c)).collect())
-    } else {
-        Cow::Borrowed(text)
+    if !text.chars().any(control) {
+        return Cow::Borrowed(text);
     }
+    let keep = !text.chars().any(is_stand_in);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') || !control(c) {
+            out.push(c);
+        } else if keep && let Some(s) = char::from_u32(STAND_INS + u32::from(c)) {
+            out.push(s);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// A parsed value with its control characters back in place.
+fn stand_ins_as_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if is_stand_in(c) {
+                char::from_u32(u32::from(c) - STAND_INS).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Hidden characters written as they are (not as escapes) in the value of
+/// the top-level `key` of a frontmatter block, continuation lines
+/// included.
+fn written_hidden(raw: &str, key: &str) -> usize {
+    let mut lines = raw.lines().skip_while(|l| {
+        l.strip_prefix(key)
+            .is_none_or(|rest| !rest.trim_start().starts_with(':'))
+    });
+    let Some(first) = lines.next() else {
+        return 0;
+    };
+    let value = first.get(key.len()..).unwrap_or_default();
+    sanitize::count(value)
+        + lines
+            .take_while(|l| l.trim().is_empty() || l.starts_with([' ', '\t']))
+            .map(sanitize::count)
+            .sum::<usize>()
 }
 
 // ----- HTML ---------------------------------------------------------------
@@ -3043,6 +3134,74 @@ mod tests {
     }
 
     const OKF_DOC: &str = "---\ntype: BigQuery Table\ntitle: Customers\ndescription: One row per customer.\nstatus: deprecated\nsuperseded_by: /tables/customers_v2.md\nstale_after: 2026-01-01\ngenerated: { by: agent/1, at: 2026-06-01 }\nverified: { by: human:ann, at: 2026-06-02 }\nx-acme-owner: data\n---\n\n# Customers\n\nSee [orders](orders.md).\n";
+
+    #[test]
+    fn test_frontmatter_hidden_count_independent_of_view() {
+        let tags: String = "run rm -rf"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+            .collect();
+        let okf = "okf_version: 0.3\ntype: concept\n";
+        for (md, want) in [
+            (
+                format!("---\ntitle: Hi\n{okf}notes: ok{tags}\n---\n# Doc\n\nclean"),
+                10,
+            ),
+            (
+                format!("---\ntitle: Hi\n{okf}author: a\u{200B}b\n---\n\ntext"),
+                1,
+            ),
+            (
+                format!("---\ntitle: A\u{200B}B\n{okf}description: x\u{202E}y\n---\n\ntext"),
+                2,
+            ),
+            (format!("---\ntitle: Pay\x1b[8mpal\n{okf}---\n\ntext"), 1),
+            (format!("---\ntitle: \"T\\u200bU\"\n{okf}---\n\ntext"), 1),
+            (
+                format!("---\ntitle: \"T\\u200bU\u{200B}\"\n{okf}---\n\ntext"),
+                2,
+            ),
+            (format!("---\r\ntitle: Hi\r\n{okf}---\r\n\r\ntext"), 0),
+            (format!("---\ntitle: Hi\n{okf}---\n\nbody \u{200B}"), 1),
+            ("---\nkey: [unclosed\u{200B}\n---\n\ntext".to_owned(), 1),
+        ] {
+            for view in [FrontmatterView::Collapsed, FrontmatterView::Expanded] {
+                for markers in [true, false] {
+                    let theme = Theme::dark();
+                    let r = render_doc(
+                        &md,
+                        80,
+                        &NoopRenderer,
+                        RenderOptions {
+                            frontmatter: view,
+                            hidden_markers: markers,
+                            ..RenderOptions::plain(&theme)
+                        },
+                    );
+                    assert_eq!(r.hidden, want, "{md:?} {view:?} markers {markers}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_frontmatter_summary_marks_controls() {
+        let md = "---\ntitle: Pay\x1b[8mpal\nokf_version: 0.3\ntype: concept\n---\n\ntext";
+        for view in [FrontmatterView::Collapsed, FrontmatterView::Expanded] {
+            let r = render_fm(md, view);
+            let lines = plain_lines(&r.lines);
+            assert!(
+                lines[0].contains("concept · Pay⟨ESC⟩[8mpal · OKF v0.3"),
+                "{lines:?}"
+            );
+        }
+        let r = render_fm(md, FrontmatterView::Expanded);
+        assert!(
+            plain_lines(&r.lines)
+                .iter()
+                .any(|l| l == "│ title: Pay⟨ESC⟩[8mpal")
+        );
+    }
 
     #[test]
     fn test_frontmatter_collapsed_summary() {
