@@ -8,7 +8,7 @@ use crossterm::style::StyledContent;
 
 use crate::cli::ThemeSource;
 use crate::style::{Output, SpanStyle};
-use crate::termcaps::{Caps, ColorQuery};
+use crate::termcaps::{Caps, ColorQuery, SkipReason};
 use crate::theme::{ColorDepth, Theme, ThemeName};
 
 /// Returns a list of compiled feature names.
@@ -60,9 +60,16 @@ const fn yes_no(b: bool) -> &'static str {
 
 fn query_text(colors: ColorQuery, bg: bool) -> String {
     match colors {
-        ColorQuery::NotAsked => {
-            "not asked (needs a terminal on stdout with colours on and more than 16 colours)"
-                .to_owned()
+        ColorQuery::NotAsked(reason) => {
+            let why = match reason {
+                SkipReason::NotNeeded => "the theme is not auto",
+                SkipReason::NoColor => "NO_COLOR is set",
+                SkipReason::Ansi16 => {
+                    "only 16 colours; COLORTERM=truecolor or a 256-colour TERM enables it"
+                }
+                SkipReason::NotTty => "stdout is not a terminal",
+            };
+            format!("not asked ({why})")
         }
         ColorQuery::NoAnswer => "no answer".to_owned(),
         ColorQuery::Answered { bg: b, fg: f } => {
@@ -98,7 +105,7 @@ fn resolved_text(choice: ThemeName, theme: &Theme) -> String {
 /// is not known when the terminal was not asked.
 fn auto_now_text(caps: &Caps, theme: &Theme) -> String {
     let forced = matches!(theme.name, ThemeName::Mono | ThemeName::Ansi);
-    if caps.colors == ColorQuery::NotAsked && !forced {
+    if matches!(caps.colors, ColorQuery::NotAsked(_)) && !forced {
         "not known (the terminal's colours were not asked)".to_owned()
     } else {
         resolved_text(ThemeName::Auto, theme)
@@ -302,6 +309,17 @@ mod tests {
         assert!(text.contains("Hyperlinks (OSC 8): yes"));
         assert!(text.contains("Styled underlines:  no"));
         assert!(text.contains("Colour depth:       truecolor"));
+    }
+
+    #[test]
+    fn test_query_text_gives_the_reason() {
+        use crate::termcaps::SkipReason;
+        let text = |r| query_text(ColorQuery::NotAsked(r), true);
+        assert!(text(SkipReason::NoColor).contains("NO_COLOR"));
+        assert!(text(SkipReason::Ansi16).contains("16 colours"));
+        assert!(text(SkipReason::NotTty).contains("stdout is not a terminal"));
+        assert!(!text(SkipReason::NoColor).contains("terminal on"));
+        assert_eq!(query_text(ColorQuery::NoAnswer, false), "no answer");
     }
 
     #[test]
