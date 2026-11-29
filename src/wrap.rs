@@ -109,11 +109,13 @@ impl LineBuilder {
 
     /// End the line at a soft wrap: the spaces before the break are
     /// dropped, so a link underline or code background does not run past
-    /// the last word.
+    /// the last word. A span with a background (an inline-code chip) keeps
+    /// one space: its right padding.
     fn soft_break(&mut self) {
         while let Some(last) = self.spans.last_mut() {
-            let kept = last.text.trim_end_matches(' ').len();
-            last.text.truncate(kept);
+            let trimmed = last.text.trim_end_matches(' ').len();
+            let pad = usize::from(last.style.bg.is_some() && trimmed < last.text.len());
+            last.text.truncate(trimmed + pad);
             if !last.text.is_empty() {
                 break;
             }
@@ -408,6 +410,36 @@ mod tests {
         // Hard newlines keep a trailing space.
         let lines = word_wrap(&[StyledSpan::plain("a \nb")], 20, 0, 0);
         assert_eq!(line_text(&lines[0]), "a ");
+    }
+
+    /// A code chip (padded, on a background) that ends a soft-wrapped line
+    /// keeps its right padding; only the plain space after it is dropped.
+    #[test]
+    fn test_soft_wrap_keeps_chip_padding() {
+        use crate::style::SpanStyle;
+        use crossterm::style::Color;
+        let chip = SpanStyle {
+            bg: Some(Color::DarkGrey),
+            ..Default::default()
+        };
+        let spans = vec![
+            StyledSpan::plain("aaaa bbbb cccc "),
+            StyledSpan::new(" code ", chip),
+            StyledSpan::plain(" dddd eeee"),
+        ];
+        for width in [21, 22] {
+            let lines = word_wrap(&spans, width, 0, 0);
+            let texts: Vec<String> = lines.iter().map(line_text).collect();
+            assert_eq!(texts, ["aaaa bbbb cccc  code ", "dddd eeee"], "{width}");
+            assert_eq!(
+                lines[0].spans.last().map(|s| s.text.as_str()),
+                Some(" code ")
+            );
+        }
+        // Spaces inside a chip at a wrap: one is kept as its padding.
+        let spans = vec![StyledSpan::new(" foo   bar ", chip)];
+        let texts: Vec<String> = word_wrap(&spans, 8, 0, 0).iter().map(line_text).collect();
+        assert_eq!(texts, [" foo ", "bar "]);
     }
 
     #[test]

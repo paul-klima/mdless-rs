@@ -656,9 +656,9 @@ fn text_declares_okf_version(text: &str, complete: bool) -> bool {
 }
 
 /// Whether a frontmatter block declares `okf_version`, read exactly as the
-/// renderer reads it for its summary (control characters dropped first).
+/// renderer reads it for its summary (control characters as stand-ins).
 fn block_declares_okf_version(raw: &str) -> bool {
-    Meta::parse(&crate::parser::without_controls(raw), 0)
+    Meta::parse(&crate::parser::controls_as_stand_ins(raw), 0)
         .okf_version
         .is_some()
 }
@@ -912,11 +912,11 @@ mod tests {
             "---\ndescription: {}\nokf_version: \"0.3\"\n---\n",
             "x".repeat(70_000)
         ));
-        // Control characters are dropped before parsing, as the renderer
-        // does: a CR that breaks the raw YAML must not hide the version.
+        // Control characters become stand-ins before parsing, as in the
+        // renderer: a CR that breaks the raw YAML must not hide the version.
         yes("---\nokf_version: \"0.3\"\ntype\r: Bundle\n---\n# Root\n");
         yes("---\nokf_version: \"0.3\"\ntitle: a\rb\n---\n");
-        yes("---\nokf_\u{1}version: \"0.3\"\n---\n");
+        no("---\nokf_\u{1}version: \"0.3\"\n---\n");
     }
 
     #[test]

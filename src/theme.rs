@@ -175,6 +175,35 @@ pub fn readable_on(bgs: &[Rgb], hue: f64, sat: f64) -> Rgb {
     best.map_or(strongest.1, |(_, c)| c)
 }
 
+/// Like [`readable_on`], for a colour that must also stand out in a
+/// 256-colour terminal: after quantization it keeps 4.5:1 on the quantized
+/// backgrounds and differs from each quantized colour in `avoid`. Falls
+/// back to [`readable_on`] if no lightness qualifies.
+pub fn readable_on_256(bgs: &[Rgb], hue: f64, sat: f64, avoid: &[Rgb]) -> Rgb {
+    let q_bgs: Vec<u8> = bgs.iter().map(|&bg| quantize_256(bg)).collect();
+    let q_avoid: Vec<u8> = avoid.iter().map(|&c| quantize_256(c)).collect();
+    let min_contrast = |c: Rgb, bgs: &mut dyn Iterator<Item = Rgb>| {
+        bgs.map(|bg| contrast(c, bg)).fold(f64::INFINITY, f64::min)
+    };
+    let mut best: Option<(f64, Rgb)> = None; // (distance from ideal, colour)
+    for step in 0..=400u16 {
+        let c = hsl(hue, sat, f64::from(step) / 400.0);
+        let q = quantize_256(c);
+        if q_avoid.contains(&q) {
+            continue;
+        }
+        let cr = min_contrast(c, &mut bgs.iter().copied());
+        let q_cr = min_contrast(palette_256(q), &mut q_bgs.iter().map(|&b| palette_256(b)));
+        if cr >= MIN_CONTRAST && q_cr >= MIN_CONTRAST {
+            let dist = (cr - IDEAL_CONTRAST).abs();
+            if best.is_none_or(|(d, _)| dist < d) {
+                best = Some((dist, c));
+            }
+        }
+    }
+    best.map_or_else(|| readable_on(bgs, hue, sat), |(_, c)| c)
+}
+
 /// `mix(bg, fg, t)`, with `t` raised until the contrast against `bg` is at
 /// least `min` (or `fg` is reached).
 pub fn mix_with_contrast(bg: Rgb, fg: Rgb, t: f64, min: f64) -> Rgb {
@@ -233,6 +262,20 @@ fn cube_index(v: u8) -> u8 {
         }
     }
     best
+}
+
+/// The colour of xterm-256 palette index `i` (16..=231 the cube,
+/// 232..=255 the grey ramp; the 16 named colours are not fixed, they are
+/// read as the cube's first entries).
+#[allow(clippy::integer_division)]
+pub fn palette_256(i: u8) -> Rgb {
+    if let Some(step) = i.checked_sub(232) {
+        let v = 8 + 10 * step;
+        return Rgb::new(v, v, v);
+    }
+    let c = i.saturating_sub(16);
+    let level = |x: u8| CUBE_LEVELS.get(usize::from(x % 6)).copied().unwrap_or(0);
+    Rgb::new(level(c / 36), level(c / 6), level(c))
 }
 
 /// The nearest xterm-256 palette index: the 6×6×6 cube (16..=231) or the
@@ -654,7 +697,14 @@ impl Theme {
             mark: alert(40.0).bold(),
             // Drawn on the inline-code tint; also readable on the page and
             // on a code panel (which replaces the background).
-            hidden: fg(readable_on(&[bg, inline_bg, code_bg], 15.0, 0.45)).on(inline_bg.color()),
+            // Distinct from inline code and text at 256 colours too.
+            hidden: fg(readable_on_256(
+                &[bg, inline_bg, code_bg],
+                15.0,
+                0.45,
+                &[warm, text_fg],
+            ))
+            .on(inline_bg.color()),
             alerts: [
                 accent_s,
                 alert(145.0),
@@ -1200,6 +1250,49 @@ mod tests {
         }
         for theme in [Theme::ansi(), Theme::mono(), Theme::classic()] {
             assert_ne!(theme.hidden, PLAIN, "{}", theme.name);
+        }
+    }
+
+    fn q256(c: Rgb) -> Rgb {
+        palette_256(quantize_256(c))
+    }
+
+    /// At 256 colours the hidden marker still stands out: its colour
+    /// differs from the inline-code and text colours, and stays at 4.5:1
+    /// on its own background, the page and a code panel.
+    #[test]
+    fn test_hidden_marker_distinct_and_readable_at_256_colours() {
+        assert_eq!(
+            palette_256(16 + 36 * 2 + 6 * 3 + 4),
+            Rgb::new(135, 175, 215)
+        );
+        assert_eq!(palette_256(233), Rgb::new(18, 18, 18));
+        for theme in [
+            Theme::dark(),
+            Theme::light(),
+            Theme::classic(),
+            // Not (MID_GREY, BLACK): at 256 colours only black and the two
+            // darkest greys reach 4.5:1 on mid grey, so it cannot differ.
+            Theme::derived(ThemeName::Auto, MID_GREY, WHITE),
+            Theme::derived(ThemeName::Auto, BLACK, WHITE),
+            Theme::derived(ThemeName::Auto, WHITE, BLACK),
+            Theme::derived(
+                ThemeName::Auto,
+                Rgb::new(0x00, 0x2b, 0x36),
+                Rgb::new(0x83, 0x94, 0x96),
+            ),
+        ] {
+            let name = theme.name;
+            let c = q256(rgb_of(theme.hidden).expect("hidden has a colour"));
+            for other in [theme.inline_code, theme.text] {
+                let other = rgb_of(other).or(theme.fg).expect("a colour");
+                assert_ne!(c, q256(other), "{name} {:?}: hidden like text", theme.bg);
+            }
+            let bgs = [theme.hidden.bg, theme.code_bg, theme.bg.map(Rgb::color)];
+            for bg in bgs.into_iter().flatten().filter_map(Rgb::from_color) {
+                let cr = contrast(c, q256(bg));
+                assert!(cr >= MIN_CONTRAST, "{name}: {c} on {bg} = {cr:.2}");
+            }
         }
     }
 
