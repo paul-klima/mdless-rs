@@ -997,10 +997,14 @@ impl Pager {
             Action::SearchDeleteWord => {
                 let kept = self.search_input.trim_end().len();
                 self.search_input.truncate(kept);
+                // Keep up to and including the last whitespace character;
+                // it may be multi-byte (NBSP, U+3000), so add its full length.
                 let kept = self
                     .search_input
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |i| i + 1);
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| c.is_whitespace())
+                    .map_or(0, |(i, c)| i + c.len_utf8());
                 self.search_input.truncate(kept);
             }
             Action::SearchCancel => {
@@ -2138,6 +2142,29 @@ mod tests {
         assert_eq!(p.search_input, "");
         p.handle_action(&Action::SearchBackspace);
         assert_eq!(p.mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn test_search_delete_word_multibyte_whitespace() {
+        // NBSP (2 bytes), U+2003 and U+3000 (3 bytes): Ctrl-W must cut after
+        // the whole whitespace character, not inside it.
+        for (input, expected) in [
+            ("a\u{a0}b", "a\u{a0}"),
+            ("foo\u{3000}bar", "foo\u{3000}"),
+            ("x\u{2003}y\u{2003}", "x\u{2003}"),
+            ("\u{3000}\u{a0}", ""),
+            ("äöü", ""),
+        ] {
+            let mut p = pager("x", 60, 11);
+            p.handle_action(&Action::StartSearch);
+            for c in input.chars() {
+                p.handle_action(&Action::SearchInput(c));
+            }
+            p.handle_action(&Action::SearchDeleteWord);
+            assert_eq!(p.search_input, expected, "input {input:?}");
+            p.handle_action(&Action::SearchBackspace);
+            p.handle_action(&Action::SearchDeleteWord);
+        }
     }
 
     #[test]
