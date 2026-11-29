@@ -21,6 +21,7 @@ mod style;
 mod table;
 mod termcaps;
 mod theme;
+mod width;
 mod wrap;
 
 use std::io::{self, BufWriter, IsTerminal, Write};

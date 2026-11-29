@@ -1,6 +1,7 @@
 use crate::style::{SpanStyle, StyledLine, StyledSpan};
 use crate::theme::Theme;
-use crate::wrap::{display_width, graphemes, word_wrap};
+use crate::width;
+use crate::wrap::word_wrap;
 
 /// Represents a collected table ready for rendering.
 pub struct TableState {
@@ -41,7 +42,6 @@ impl TableState {
 /// layout; if even that does not fit, the stacked layout is used instead.
 const MIN_COL_WIDTH: usize = 3;
 /// Tab stops inside table cells.
-const TAB_WIDTH: usize = 4;
 const ELLIPSIS: &str = "…";
 /// The stacked layout stops after this many lines (at a row boundary) and
 /// notes how many rows were left out, so a table cannot grow without bound.
@@ -120,31 +120,16 @@ fn expand_tabs(cell: &[StyledSpan]) -> Vec<StyledSpan> {
     let mut col = 0usize;
     cell.iter()
         .map(|span| {
-            let mut text = String::with_capacity(span.text.len());
-            for (cluster, w) in graphemes(&span.text) {
-                match cluster {
-                    "\t" => {
-                        let n = TAB_WIDTH - col % TAB_WIDTH;
-                        text.extend(std::iter::repeat_n(' ', n));
-                        col += n;
-                    }
-                    "\n" | "\r" | "\r\n" => {
-                        text.push(' ');
-                        col += 1;
-                    }
-                    _ => {
-                        text.push_str(cluster);
-                        col += w;
-                    }
-                }
-            }
+            let flat = span.text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            let (text, end) = width::expand_tabs(&flat, col);
+            col = end;
             span.with_text(text)
         })
         .collect()
 }
 
 fn cell_width(spans: &[StyledSpan]) -> usize {
-    spans.iter().map(|s| display_width(&s.text)).sum()
+    spans.iter().map(|s| width::width(&s.text)).sum()
 }
 
 /// Choose column widths summing to at most `available`, shrinking the widest
@@ -199,7 +184,7 @@ fn fit_cell(spans: &[StyledSpan], width: usize) -> (Vec<StyledSpan>, usize) {
     'outer: for span in spans {
         last_style = span.style;
         let mut text = String::new();
-        for (cluster, w) in graphemes(&span.text) {
+        for (cluster, w) in width::clusters(&span.text) {
             if used + w > budget {
                 if !text.is_empty() {
                     out.push(span.with_text(text));
@@ -380,7 +365,6 @@ fn render_stacked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn test_simple_table() {
@@ -465,7 +449,7 @@ mod tests {
     }
 
     fn width(l: &StyledLine) -> usize {
-        UnicodeWidthStr::width(text(l).as_str())
+        width::width(&text(l))
     }
 
     /// All lines of a boxed table have the same width, which fits `max_width`.

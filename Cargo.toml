@@ -20,6 +20,7 @@ crossterm = "0.29"
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 unicode-width = "0.2"
+unicode-segmentation = "1.12"
 anyhow = "1"
 signal-hook = "0.3"
 terminal-colorsaurus = "1.0"
