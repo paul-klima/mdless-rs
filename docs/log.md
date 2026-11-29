@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-11-30
+* **Creation**: [Hidden characters are shown, not silently removed](decisions/hidden-characters.md) — the user's decision on the 2026-11-29 review.
+* **Update**: [backlog](backlog.md) — 2.2.0 items ticked as they were merged; new items on HTML comments and diagram markers.
+
 ## 2026-11-29
 * **Update**: [backlog](backlog.md) gets the release plan for 2.1.1 and 2.2.0 from the deep code review of 2026-11-29 and the decisions taken on it.
 * **Creation**: `docs/` became an OKF v0.3 bundle — [index](index.md).

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Hidden characters are shown as visible markers (`⟨ZWSP⟩`, `⟨RLO⟩`,
+  `⟨U+2061⟩`; tag characters decoded as `⟨hidden text: “…”⟩`), a document
+  that contains them opens with a warning, and `i` hides or shows the
+  markers. One shared character list (`src/sanitize.rs`) replaces the two
+  diverging ones and now also covers tag characters, U+2060–206F, the soft
+  hyphen and others; a last filter at the output never writes a control
+  character from a document.
+
 ### Changed
 
 - The `auto` theme decides between dark and light from the terminal's own

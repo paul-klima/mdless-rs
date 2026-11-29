@@ -42,8 +42,8 @@ processor); the OSC 8 heuristic below is enough (no setting); two releases.
 ## 2.2.0 — one width model, visible hidden characters, safer links
 
 - [x] One shared `width.rs` (grapheme clusters); the pager drops text after skin-tone/ZWJ emoji today
-- [ ] One shared `sanitize.rs`; add tag characters (U+E0000–E007F), U+2060–2064, U+206A–206F, U+FFF9–FFFB, U+180E, soft hyphen; a last-line Cc filter at the output
-- [ ] Show hidden characters as visible markers, warn when a document contains them, and a key to hide the markers
+- [x] One shared `sanitize.rs`; add tag characters (U+E0000–E007F), U+2060–2064, U+206A–206F, U+FFF9–FFFB, U+180E, soft hyphen; a last-line Cc filter at the output
+- [x] Show hidden characters as visible markers, warn when a document contains them, and a key to hide the markers
 - [x] OSC 8: show `(url)`/host when the link text looks like a URL or domain with a different host; no OSC 8 for targets with userinfo or a non-ASCII host; the Tab message always shows scheme and host
 - [x] Light/dark decision from the terminal's text colour instead of a 0.5 luminance threshold (mid-grey backgrounds get unreadable code)
 - [ ] Rendered memory is 30–240× the input [robust-4, security-4]; height-only resizes re-render everything [robust-3]; the back stack keeps 100 full documents [pager-2, arch-5]
@@ -69,6 +69,12 @@ Not planned: footnote definitions are quadratic inside pulldown-cmark 0.13.1 [ro
   being tied to a source position, so it drifts.
 
 # Rendering
+
+- HTML comments (`<!-- … -->`) are not shown at all, so they can hide
+  instructions for agents just like tag characters; consider a marker such as
+  `⟨comment⟩` that `i` reveals.
+- Hidden-character markers inside Mermaid labels are plain text, without the
+  `hidden` style; markers are not counted in fence info strings.
 
 - In `mono` (and `NO_COLOR`) H1–H4 are all plain bold, and piped output has no
   heading cues at all; consider level prefixes or glyphs.
