@@ -530,7 +530,7 @@ pub fn describe_target_kept(url: &str, max: usize) -> (String, usize) {
         // No valid host name: shown shortened (it cannot be reached).
         let shown = shown.unwrap_or_else(|| {
             flags.push("invalid host");
-            truncate_middle(host, 40)
+            truncate_middle(host, 24)
         });
         let rest = url.get(scheme.len() + 3 + auth.len()..).unwrap_or_default();
         (format!("{scheme}://{shown}{port}"), rest.to_owned())
