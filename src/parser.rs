@@ -1,6 +1,7 @@
 use crate::links::LinkTarget;
 use crate::okf::{Meta, Staleness, Status, Trust};
 use crate::renderer::DiagramRenderer;
+use crate::sanitize::Piece;
 use crate::style::{SpanStyle, StyledLine, StyledSpan, hyperlink_target};
 use crate::table::{Alignment, TableState};
 #[cfg(test)]
@@ -9,8 +10,10 @@ use crate::theme::Theme;
 use crate::{highlight, sanitize, width, wrap};
 use crossterm::style::Color;
 use pulldown_cmark::{
-    BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+    BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag,
+    TagEnd,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -73,6 +76,9 @@ pub struct RenderOptions<'t> {
     /// Wall-clock budget for syntax highlighting in this render; `None`
     /// limits only the bytes highlighted (deterministic output).
     pub highlight_time: Option<std::time::Duration>,
+    /// Hidden characters are shown as markers (`⟨ZWSP⟩`); otherwise they
+    /// are removed. They are never written raw.
+    pub hidden_markers: bool,
 }
 
 impl<'t> RenderOptions<'t> {
@@ -85,6 +91,7 @@ impl<'t> RenderOptions<'t> {
             frontmatter: FrontmatterView::Expanded,
             now: crate::okf::now(),
             highlight_time: None,
+            hidden_markers: true,
         }
     }
 }
@@ -97,6 +104,9 @@ pub struct Rendered {
     /// Every heading of the body, in document order. Headings inside
     /// footnote definitions are left out (those are moved to the end).
     pub headings: Vec<Heading>,
+    /// Number of hidden characters in what is shown (see [`sanitize`]),
+    /// whether or not they were drawn as markers.
+    pub hidden: usize,
 }
 
 /// A heading: the first rendered line it occupies and its plain text
@@ -144,11 +154,35 @@ pub fn render_doc(
     let mut r = Renderer::new(width, renderer, options);
     let parser = Parser::new_ext(markdown, markdown_options());
 
+    // pulldown-cmark splits text at entities and special characters;
+    // adjacent pieces are joined, so a hidden character is judged in its
+    // context (`&#x200D;` between two emoji is part of the sequence).
+    let mut text: Vec<CowStr<'_>> = Vec::new();
     for event in parser {
-        r.process_event(event);
+        match event {
+            Event::Text(t) => text.push(t),
+            other => {
+                flush_text_events(&mut r, &mut text);
+                r.process_event(other);
+            }
+        }
     }
+    flush_text_events(&mut r, &mut text);
 
     r.finish()
+}
+
+/// Send the collected text events as one.
+fn flush_text_events(r: &mut Renderer<'_>, text: &mut Vec<CowStr<'_>>) {
+    let joined = match text.len() {
+        0 => return,
+        1 => text.pop(),
+        _ => Some(CowStr::from(text.concat())),
+    };
+    text.clear();
+    if let Some(t) = joined {
+        r.process_event(Event::Text(t));
+    }
 }
 
 /// The markdown extensions the renderer enables. Shared with
@@ -233,6 +267,8 @@ struct CodeState {
 
 struct LinkState {
     url: String,
+    /// The destination as written, for the `(url)` suffix.
+    raw_url: String,
     text: String,
     autolink: bool,
     /// OSC 8 target when hyperlinks are on and the URL is linkable.
@@ -254,6 +290,9 @@ struct Renderer<'a> {
     navigable: bool,
     frontmatter: FrontmatterView,
     now: i64,
+    marks: Marks,
+    /// Hidden characters seen in what is shown.
+    hidden: usize,
     /// Targets of the links seen so far (see `StyledSpan::nav`).
     links: Vec<LinkTarget>,
     /// Headings seen so far, and the one being read: its first line and text.
@@ -297,6 +336,11 @@ impl<'a> Renderer<'a> {
             navigable: options.navigable,
             frontmatter: options.frontmatter,
             now: options.now,
+            marks: Marks {
+                show: options.hidden_markers,
+                style: options.theme.hidden,
+            },
+            hidden: 0,
             links: Vec::new(),
             headings: Vec::new(),
             heading: None,
@@ -476,6 +520,9 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Document text as written: code and frontmatter are buffered, image
+    /// alt text is collected, everything else becomes spans (hidden
+    /// characters as markers).
     fn push_text(&mut self, text: &str) {
         if let Some(code) = &mut self.code {
             code.buf.push_str(text);
@@ -485,8 +532,19 @@ impl<'a> Renderer<'a> {
             meta.push_str(text);
             return;
         }
+        if let Some(image) = &mut self.image {
+            image.alt.push_str(text);
+            return;
+        }
         let style = self.current_style();
-        self.push_span(StyledSpan::new(text, style));
+        for span in self.spans(text, style) {
+            self.push_span(span);
+        }
+    }
+
+    /// Spans for document text (see [`doc_spans`]); counts hidden characters.
+    fn spans(&mut self, text: &str, style: SpanStyle) -> Vec<StyledSpan> {
+        doc_spans(text, style, self.marks, &mut self.hidden)
     }
 
     fn hard_break(&mut self) {
@@ -505,16 +563,20 @@ impl<'a> Renderer<'a> {
             .or_insert(next)
     }
 
+    /// `[img: alt] (url)`; `alt` and `url` as written (not yet sanitized).
     fn push_image(&mut self, alt: &str, url: &str) {
-        let alt = alt.trim();
-        let label = if alt.is_empty() {
-            "[img]".to_owned()
-        } else {
-            format!("[img: {alt}]")
-        };
-        self.push_span(StyledSpan::new(label, self.theme.image));
+        let label = image_label(alt, self.theme.image, self.marks, &mut self.hidden);
+        for span in label {
+            self.push_span(span);
+        }
         if !url.is_empty() {
-            self.push_span(StyledSpan::new(format!(" ({url})"), self.theme.link_url));
+            let style = self.theme.link_url;
+            let mut spans = vec![StyledSpan::new(" (", style)];
+            spans.extend(self.spans(url, style));
+            spans.push(StyledSpan::new(")", style));
+            for span in join_spans(spans) {
+                self.push_span(span);
+            }
         }
     }
 
@@ -526,28 +588,24 @@ impl<'a> Renderer<'a> {
             Event::End(tag) => self.end_tag(tag),
             Event::Text(text) => {
                 if let Some(h) = self.heading.as_mut() {
-                    h.text.push_str(&sanitize_inline(&text));
+                    h.text.push_str(&strip_inline(&text));
                 }
-                if self.code.is_some() || self.metadata.is_some() {
-                    self.push_text(&sanitize_control_chars(&text));
-                } else {
-                    self.push_text(&sanitize_inline(&text));
-                }
+                self.push_text(&text);
             }
             Event::Code(code) => {
-                let code = sanitize_inline(&code);
                 if let Some(h) = self.heading.as_mut() {
-                    h.text.push_str(&code);
+                    h.text.push_str(&strip_inline(&code));
                 }
                 let style = self.theme.inline_code.merge_over(&self.current_style());
                 // With a background the code is padded; without one the
                 // back-ticks stay so it is still recognisable.
-                let text = if style.bg.is_some() {
-                    format!(" {code} ")
-                } else {
-                    format!("`{code}`")
-                };
-                self.push_span(StyledSpan::new(text, style));
+                let edge = if style.bg.is_some() { " " } else { "`" };
+                let mut spans = vec![StyledSpan::new(edge, style)];
+                spans.extend(self.spans(&code, style));
+                spans.push(StyledSpan::new(edge, style));
+                for span in join_spans(spans) {
+                    self.push_span(span);
+                }
             }
             Event::SoftBreak | Event::HardBreak => {
                 if let Some(h) = self.heading.as_mut() {
@@ -571,14 +629,13 @@ impl<'a> Renderer<'a> {
                 self.push_span(StyledSpan::new(format!("[{n}]"), self.theme.footnote));
             }
             Event::Html(html) => {
-                let html = sanitize_control_chars(&html);
                 if let Some(buf) = &mut self.html_block {
                     buf.push_str(&html);
                 } else {
                     self.render_html_block(&html);
                 }
             }
-            Event::InlineHtml(html) => self.inline_html(&sanitize_control_chars(&html)),
+            Event::InlineHtml(html) => self.inline_html(&html),
             _ => {}
         }
     }
@@ -747,7 +804,7 @@ impl<'a> Renderer<'a> {
                 ..
             } => {
                 self.push_style(self.theme.link);
-                let url = sanitize_inline(&dest_url);
+                let url = strip_inline(&dest_url);
                 let autolink = matches!(link_type, LinkType::Autolink | LinkType::Email);
                 let target = if !self.hyperlinks {
                     None
@@ -764,6 +821,7 @@ impl<'a> Renderer<'a> {
                 // CommonMark forbids nested links, so one slot is enough.
                 self.link = Some(LinkState {
                     url,
+                    raw_url: dest_url.into_string(),
                     text: String::new(),
                     autolink,
                     target,
@@ -774,7 +832,7 @@ impl<'a> Renderer<'a> {
                 self.image_depth += 1;
                 if self.image_depth == 1 {
                     self.image = Some(ImageState {
-                        url: sanitize_inline(&dest_url),
+                        url: dest_url.into_string(),
                         alt: String::new(),
                     });
                 }
@@ -967,8 +1025,16 @@ impl<'a> Renderer<'a> {
                     // out, nor does a local link the pager can follow.
                     let followable = self.navigable && !crate::links::has_scheme(&link.url);
                     if !redundant && link.target.is_none() && !followable {
-                        let url = format!(" ({})", link.url);
-                        self.push_span(StyledSpan::new(url, self.theme.link_url));
+                        let style = self.theme.link_url;
+                        let mut spans = vec![StyledSpan::new(" (", style)];
+                        spans.extend(self.spans(&link.raw_url, style));
+                        spans.push(StyledSpan::new(")", style));
+                        for span in join_spans(spans) {
+                            self.push_span(span);
+                        }
+                    } else if !redundant {
+                        // Not shown, but part of the document.
+                        self.hidden += sanitize::count(&link.raw_url);
                     }
                 }
             }
@@ -1020,18 +1086,39 @@ impl<'a> Renderer<'a> {
     // ----- block renderers ---------------------------------------------
 
     fn render_code_block(&mut self, code: &CodeState) {
-        let (source, _) = width::expand_tabs(&code.buf, 0);
+        let buf = if code.buf.contains('\r') {
+            Cow::Owned(code.buf.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(code.buf.as_str())
+        };
+        self.hidden += sanitize::count(&buf);
+        let (source, _) = width::expand_tabs(&buf, 0);
         let lang = code.lang.as_str();
 
+        // Diagrams get the markers as plain label text.
+        let show = self.marks.show;
+        let diagram_source = || {
+            if show {
+                sanitize::with_markers(&source)
+            } else {
+                sanitize::strip(&source)
+            }
+        };
         let diagram_lines = if lang == "mermaid" {
             let available_width = self.content_width().saturating_sub(2);
-            self.diagram_renderer
-                .render_mermaid(&source, available_width, &self.theme.diagram)
+            self.diagram_renderer.render_mermaid(
+                &diagram_source(),
+                available_width,
+                &self.theme.diagram,
+            )
         } else if lang.is_empty() && code.fenced {
             // Indented code blocks are always code (review mermaid-3).
             let available_width = self.content_width().saturating_sub(2);
-            self.diagram_renderer
-                .render_arrow_flow(&source, available_width, &self.theme.diagram)
+            self.diagram_renderer.render_arrow_flow(
+                &diagram_source(),
+                available_width,
+                &self.theme.diagram,
+            )
         } else {
             None
         };
@@ -1051,7 +1138,8 @@ impl<'a> Renderer<'a> {
             for hl_line in
                 highlight::highlight_code(&source, lang, self.theme, &mut self.highlight_budget)
             {
-                for (i, chunk) in hard_wrap(hl_line.spans, avail).into_iter().enumerate() {
+                let spans = mark_code_spans(hl_line.spans, self.marks);
+                for (i, chunk) in hard_wrap(spans, avail).into_iter().enumerate() {
                     let gutter = if i == 0 {
                         CODE_GUTTER
                     } else {
@@ -1080,7 +1168,8 @@ impl<'a> Renderer<'a> {
         for hl_line in
             highlight::highlight_code(source, lang, self.theme, &mut self.highlight_budget)
         {
-            for (i, chunk) in hard_wrap(hl_line.spans, avail).into_iter().enumerate() {
+            let spans = mark_code_spans(hl_line.spans, self.marks);
+            for (i, chunk) in hard_wrap(spans, avail).into_iter().enumerate() {
                 let mut spans = Vec::with_capacity(chunk.len() + 4);
                 spans.push(if i == 0 {
                     fill(1)
@@ -1122,7 +1211,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn render_html_block(&mut self, html: &str) {
-        let lines = html_to_lines(html, self.theme);
+        let lines = html_to_lines(html, self.theme, self.marks, &mut self.hidden);
         if lines.is_empty() {
             return;
         }
@@ -1148,7 +1237,10 @@ impl<'a> Renderer<'a> {
     /// Render a frontmatter block: a summary line (with OKF status badges),
     /// then either the description (collapsed) or every `key: value` line.
     fn render_frontmatter(&mut self, raw: &str) {
-        let meta = Meta::parse(raw, self.now);
+        // YAML does not allow control characters; the values keep every
+        // other hidden character, so it is shown as a marker.
+        let yaml = without_controls(raw);
+        let meta = Meta::parse(&yaml, self.now);
         let collapsed = self.frontmatter == FrontmatterView::Collapsed;
         let glyph = if collapsed { "▸ " } else { "▾ " };
         let mut spans = vec![StyledSpan::new(glyph, self.theme.meta_bar)];
@@ -1156,13 +1248,13 @@ impl<'a> Renderer<'a> {
         self.emit_wrapped(&spans);
         if collapsed {
             if let Some(desc) = &meta.description {
-                let indent = StyledSpan::new("  ", PLAIN);
-                let text = StyledSpan::new(sanitize_inline(desc), self.theme.muted.italic());
-                self.emit_wrapped(&[indent, text]);
+                let mut line = vec![StyledSpan::new("  ", PLAIN)];
+                line.extend(self.spans(desc, self.theme.muted.italic()));
+                self.emit_wrapped(&line);
             }
             self.push_blank_line();
         } else {
-            self.render_metadata(raw);
+            self.render_metadata(raw, &yaml);
         }
     }
 
@@ -1187,17 +1279,15 @@ impl<'a> Renderer<'a> {
         } else {
             "Frontmatter"
         };
-        spans.push(StyledSpan::new(sanitize_inline(kind), t.meta_key.bold()));
+        spans.extend(self.spans(kind, t.meta_key.bold()));
         if let Some(title) = &meta.title {
             spans.push(sep());
-            spans.push(StyledSpan::new(sanitize_inline(title), t.meta_value.bold()));
+            spans.extend(self.spans(title, t.meta_value.bold()));
         }
         if let Some(version) = &meta.okf_version {
             spans.push(sep());
-            spans.push(StyledSpan::new(
-                format!("OKF v{}", sanitize_inline(version)),
-                t.muted,
-            ));
+            let text = format!("OKF v{version}");
+            spans.extend(self.spans(&text, t.muted));
         }
         if !meta.okf {
             let n = meta.key_count;
@@ -1215,15 +1305,17 @@ impl<'a> Renderer<'a> {
                 spans.push(badge("deprecated".into(), t.alerts[4]));
                 if let Some(next) = &meta.superseded_by {
                     spans.push(StyledSpan::new(" → ", t.alerts[4]));
-                    let mut link = StyledSpan::new(sanitize_inline(next), t.link);
-                    link.nav = self.add_link(next, true);
-                    spans.push(link);
+                    let nav = self.add_link(&strip_inline(next), true);
+                    for mut link in self.spans(next, t.link) {
+                        link.nav = nav;
+                        spans.push(link);
+                    }
                 }
             }
-            Status::Other(s) => spans.push(badge(
-                format!("status: {}", sanitize_inline(s)),
-                t.alerts[3],
-            )),
+            Status::Other(s) => {
+                let text = format!("  [status: {s}]");
+                spans.extend(self.spans(&text, t.alerts[3]));
+            }
         }
         match meta.stale {
             Some(Staleness::Stale) => spans.push(badge("stale: check again".into(), t.alerts[3])),
@@ -1245,9 +1337,11 @@ impl<'a> Renderer<'a> {
     /// Render YAML frontmatter as dimmed `key: value` lines behind a thin bar.
     /// Values of path fields (`superseded_by`, `resource`, …) are links to
     /// their parsed value; the raw line is only what is displayed.
-    fn render_metadata(&mut self, meta: &str) {
+    /// `meta` is the block as written, `yaml` the same without control
+    /// characters (same lines).
+    fn render_metadata(&mut self, meta: &str, yaml: &str) {
         let targets: HashMap<(usize, String), String> =
-            crate::okf::field_values(meta, &PATH_FIELDS)
+            crate::okf::field_values(yaml, &PATH_FIELDS)
                 .into_iter()
                 .map(|f| ((f.line, f.key), f.value))
                 .collect();
@@ -1263,28 +1357,33 @@ impl<'a> Renderer<'a> {
             if raw.trim().is_empty() {
                 continue;
             }
-            let line = sanitize_control_chars(&raw.replace('\t', " "));
+            let line = raw.replace('\t', " ");
             let spans = match line.split_once(':') {
                 Some((key, value))
                     if !key.trim().is_empty() && !key.trim_start().starts_with('#') =>
                 {
-                    let name = key.trim().trim_start_matches("- ").trim();
+                    let clean_key = sanitize::strip(key);
+                    let name = clean_key.trim().trim_start_matches("- ").trim();
                     let is_list_item = key.trim_start().starts_with('-');
                     if is_list_item && !PATH_FIELDS.contains(&name) {
-                        vec![StyledSpan::new(line.clone(), self.theme.meta_value)]
+                        self.spans(&line, self.theme.meta_value)
                     } else {
-                        let mut value_span = StyledSpan::new(value, self.theme.meta_value);
-                        if let Some(target) = targets.get(&(index, name.to_owned())) {
-                            value_span.style = self.theme.link;
-                            value_span.nav = self.add_link(target, true);
+                        let (style, nav) = match targets.get(&(index, name.to_owned())) {
+                            Some(target) => {
+                                (self.theme.link, self.add_link(&strip_inline(target), true))
+                            }
+                            None => (self.theme.meta_value, None),
+                        };
+                        let key_text = format!("{key}:");
+                        let mut spans = self.spans(&key_text, self.theme.meta_key);
+                        for mut span in self.spans(value, style) {
+                            span.nav = nav;
+                            spans.push(span);
                         }
-                        vec![
-                            StyledSpan::new(format!("{key}:"), self.theme.meta_key),
-                            value_span,
-                        ]
+                        spans
                     }
                 }
-                _ => vec![StyledSpan::new(line, self.theme.meta_value)],
+                _ => self.spans(&line, self.theme.meta_value),
             };
             self.emit_wrapped(&spans);
         }
@@ -1324,6 +1423,7 @@ impl<'a> Renderer<'a> {
             lines,
             links: self.links,
             headings: self.headings,
+            hidden: self.hidden,
         }
     }
 }
@@ -1388,7 +1488,7 @@ fn fence_language(info: &str) -> String {
         .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
         .find(|s| !s.is_empty())
         .unwrap_or("");
-    sanitize_control_chars(token).to_lowercase()
+    sanitize::strip(token).to_lowercase()
 }
 
 const fn alert_title(kind: BlockQuoteKind) -> &'static str {
@@ -1401,20 +1501,101 @@ const fn alert_title(kind: BlockQuoteKind) -> &'static str {
     }
 }
 
-/// Document text without its hidden characters (keeps TAB and LF).
-pub fn sanitize_control_chars(text: &str) -> String {
-    sanitize::strip(text).into_owned()
+/// How hidden characters are drawn: as markers in `style`, or not at all.
+#[derive(Clone, Copy)]
+struct Marks {
+    show: bool,
+    style: SpanStyle,
 }
 
-/// Sanitize text for inline (non-code) output: like
-/// [`sanitize_control_chars`], and tabs become single spaces because their
-/// on-screen width depends on the terminal's tab stops.
-fn sanitize_inline(text: &str) -> String {
-    let clean = sanitize_control_chars(text);
-    if clean.contains('\t') {
-        clean.replace('\t', " ")
+/// Spans for document text in `style`: each run of hidden characters
+/// becomes a marker span (the theme's `hidden` style over `style`), or is
+/// dropped when markers are off; `hidden` counts them either way. Tabs
+/// become single spaces (their width depends on the terminal's tab stops).
+/// Text without hidden characters stays one span.
+fn doc_spans(text: &str, style: SpanStyle, marks: Marks, hidden: &mut usize) -> Vec<StyledSpan> {
+    let mut out = Vec::new();
+    for piece in sanitize::pieces(text) {
+        match piece {
+            Piece::Text(t) if t.contains('\t') => {
+                out.push(StyledSpan::new(t.replace('\t', " "), style));
+            }
+            Piece::Text(t) => out.push(StyledSpan::new(t, style)),
+            Piece::Hidden { marker, count } => {
+                *hidden += count;
+                if marks.show {
+                    out.push(StyledSpan::new(marker, marks.style.merge_over(&style)));
+                }
+            }
+        }
+    }
+    join_spans(out)
+}
+
+/// Highlighted code with markers for its hidden characters (the caller
+/// counts them once for the whole block).
+fn mark_code_spans(spans: Vec<StyledSpan>, marks: Marks) -> Vec<StyledSpan> {
+    let safe = |s: &StyledSpan| {
+        s.text
+            .chars()
+            .all(|c| sanitize::class(c) == sanitize::Class::Safe)
+    };
+    if spans.iter().all(safe) {
+        return spans;
+    }
+    let mut ignored = 0;
+    spans
+        .into_iter()
+        .flat_map(|s| doc_spans(&s.text, s.style, marks, &mut ignored))
+        .collect()
+}
+
+/// Merge neighbouring spans of the same style and link.
+fn join_spans(spans: Vec<StyledSpan>) -> Vec<StyledSpan> {
+    let mut out: Vec<StyledSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match out.last_mut() {
+            Some(last)
+                if last.style == span.style && last.link == span.link && last.nav == span.nav =>
+            {
+                last.text.push_str(&span.text);
+            }
+            _ => out.push(span),
+        }
+    }
+    out
+}
+
+/// `[img: alt]` (or `[img]`) for alt text as written.
+fn image_label(alt: &str, style: SpanStyle, marks: Marks, hidden: &mut usize) -> Vec<StyledSpan> {
+    let alt = alt.trim_matches(is_space);
+    if alt.is_empty() {
+        return vec![StyledSpan::new("[img]", style)];
+    }
+    let mut spans = vec![StyledSpan::new("[img: ", style)];
+    spans.extend(doc_spans(alt, style, marks, hidden));
+    spans.push(StyledSpan::new("]", style));
+    join_spans(spans)
+}
+
+/// Visible whitespace (NEL, U+2028/2029 are whitespace too, but hidden).
+fn is_space(c: char) -> bool {
+    c.is_whitespace() && sanitize::class(c) == sanitize::Class::Safe
+}
+
+/// Text without hidden characters, tabs as spaces (heading text for
+/// anchors, link targets).
+fn strip_inline(text: &str) -> String {
+    sanitize::strip(text).replace('\t', " ")
+}
+
+/// Text without control characters (other hidden characters are kept).
+fn without_controls(text: &str) -> Cow<'_, str> {
+    let control = |c: char| sanitize::class(c) == sanitize::Class::Control;
+    if text.chars().any(control) {
+        Cow::Owned(text.chars().filter(|&c| !control(c)).collect())
     } else {
-        clean
+        Cow::Borrowed(text)
     }
 }
 
@@ -1475,7 +1656,8 @@ fn html_attr(tag: &str, name: &str) -> Option<String> {
                 .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
                 .next(),
         };
-        return parsed.map(|v| sanitize_inline(&decode_entities(v)));
+        // Not sanitized yet: the caller shows it with markers.
+        return parsed.map(decode_entities);
     }
     None
 }
@@ -1571,30 +1753,36 @@ fn is_block_tag(name: &str) -> bool {
 
 /// Convert a block of HTML into text lines: tags are stripped, text is kept,
 /// `<br>` and block tags break lines, `<img>` becomes an image placeholder.
-fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
-    fn flush_text(text: &mut String, line: &mut Vec<StyledSpan>, style: SpanStyle) {
-        let decoded = sanitize_inline(&decode_entities(text));
-        text.clear();
-        let mut collapsed = String::new();
-        for word in decoded.split_whitespace() {
-            if !collapsed.is_empty() {
+fn html_to_lines(
+    html: &str,
+    theme: &Theme,
+    marks: Marks,
+    hidden: &mut usize,
+) -> Vec<Vec<StyledSpan>> {
+    let flush_text =
+        |text: &mut String, line: &mut Vec<StyledSpan>, style: SpanStyle, hidden: &mut usize| {
+            let decoded = decode_entities(text);
+            text.clear();
+            let mut collapsed = String::new();
+            for word in decoded.split(is_space).filter(|w| !w.is_empty()) {
+                if !collapsed.is_empty() {
+                    collapsed.push(' ');
+                }
+                collapsed.push_str(word);
+            }
+            if collapsed.is_empty() {
+                return;
+            }
+            let needs_space = decoded.starts_with(is_space)
+                && line.last().is_some_and(|s| !s.text.ends_with(' '));
+            if needs_space {
+                collapsed.insert(0, ' ');
+            }
+            if decoded.ends_with(is_space) {
                 collapsed.push(' ');
             }
-            collapsed.push_str(word);
-        }
-        if collapsed.is_empty() {
-            return;
-        }
-        let needs_space = decoded.starts_with(char::is_whitespace)
-            && line.last().is_some_and(|s| !s.text.ends_with(' '));
-        if needs_space {
-            collapsed.insert(0, ' ');
-        }
-        if decoded.ends_with(char::is_whitespace) {
-            collapsed.push(' ');
-        }
-        line.push(StyledSpan::new(collapsed, style));
-    }
+            line.extend(doc_spans(&collapsed, style, marks, hidden));
+        };
 
     let html_text = theme.html;
 
@@ -1622,7 +1810,7 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
             && let Some(tag) = rest.get(..=end).and_then(parse_html_tag)
         {
             rest = &rest[end + 1..];
-            flush_text(&mut text, &mut line, html_text);
+            flush_text(&mut text, &mut line, html_text, hidden);
             if tag.name == "br" || is_block_tag(&tag.name) {
                 if !line.is_empty() {
                     lines.push(std::mem::take(&mut line));
@@ -1636,12 +1824,7 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
                 }
             } else if tag.name == "img" {
                 let alt = tag.alt.unwrap_or_default();
-                let label = if alt.trim().is_empty() {
-                    "[img]".to_owned()
-                } else {
-                    format!("[img: {}]", alt.trim())
-                };
-                line.push(StyledSpan::new(label, theme.image));
+                line.extend(image_label(&alt, theme.image, marks, hidden));
             }
             continue;
         }
@@ -1654,7 +1837,7 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
         text.push_str(&rest[..next]);
         rest = &rest[next..];
     }
-    flush_text(&mut text, &mut line, html_text);
+    flush_text(&mut text, &mut line, html_text, hidden);
     if !line.is_empty() {
         lines.push(line);
     }
@@ -1687,6 +1870,7 @@ mod tests {
     use super::*;
     use crate::renderer::NoopRenderer;
     use crate::theme::{DiagramStyles, ThemeName};
+    use std::fmt::Write as _;
     use std::time::{Duration, Instant};
 
     /// Helper: extract plain text from `Vec<StyledLine>`.
@@ -2053,7 +2237,7 @@ mod tests {
         let text = lines.join("\n");
         assert!(!text.contains('\t'));
         assert!(!text.contains('\r'));
-        assert!(text.contains("    xy"));
+        assert!(text.contains("    x⟨CR⟩y"), "{text}");
         assert!(text.contains("a   b"));
     }
 
@@ -2141,6 +2325,238 @@ mod tests {
         ] {
             assert_clean(&doc_plain_text(&render(&md, 80, &NoopRenderer)));
         }
+    }
+
+    fn render_marks(
+        md: &str,
+        width: usize,
+        markers: bool,
+        renderer: &dyn DiagramRenderer,
+    ) -> Rendered {
+        render_doc(
+            md,
+            width,
+            renderer,
+            RenderOptions {
+                hidden_markers: markers,
+                ..RenderOptions::plain(theme::current())
+            },
+        )
+    }
+
+    /// Hidden characters and their markers, for the context matrix.
+    const HIDDEN: &[(char, &str)] = &[
+        ('\x1b', "⟨ESC⟩"),
+        ('\x07', "⟨BEL⟩"),
+        ('\x7f', "⟨DEL⟩"),
+        ('\u{9b}', "⟨CSI⟩"),
+        ('\u{85}', "⟨NEL⟩"),
+        ('\u{61C}', "⟨ALM⟩"),
+        ('\u{200B}', "⟨ZWSP⟩"),
+        ('\u{200C}', "⟨ZWNJ⟩"),
+        ('\u{200D}', "⟨ZWJ⟩"),
+        ('\u{200E}', "⟨LRM⟩"),
+        ('\u{202A}', "⟨LRE⟩"),
+        ('\u{202E}', "⟨RLO⟩"),
+        ('\u{2066}', "⟨LRI⟩"),
+        ('\u{2069}', "⟨PDI⟩"),
+        ('\u{2028}', "⟨LS⟩"),
+        ('\u{2029}', "⟨PS⟩"),
+        ('\u{FEFF}', "⟨BOM⟩"),
+        ('\u{2060}', "⟨WJ⟩"),
+        ('\u{2061}', "⟨U+2061⟩"),
+        ('\u{206A}', "⟨U+206A⟩"),
+        ('\u{FFF9}', "⟨U+FFF9⟩"),
+        ('\u{FFFB}', "⟨U+FFFB⟩"),
+        ('\u{E0041}', "⟨hidden text: “A”⟩"),
+        ('\u{E007F}', "⟨CANCEL TAG⟩"),
+        ('\u{E0001}', "⟨LANG TAG⟩"),
+        ('\u{180E}', "⟨MVS⟩"),
+        ('\u{AD}', "⟨SHY⟩"),
+        ('\u{34F}', "⟨CGJ⟩"),
+        ('\u{3164}', "⟨U+3164⟩"),
+        ('\u{FFA0}', "⟨U+FFA0⟩"),
+        ('\u{115F}', "⟨U+115F⟩"),
+        ('\u{FE0F}', "⟨VS16⟩"),
+        ('\u{1D173}', "⟨U+1D173⟩"),
+        ('\u{17B4}', "⟨U+17B4⟩"),
+    ];
+
+    /// Legitimate sequences that must come through unchanged.
+    const LEGIT: &[&str] = &[
+        "👩\u{200D}💻",
+        "❤\u{FE0F}",
+        "1\u{FE0F}\u{20E3}",
+        "می\u{200C}خواهم",
+        "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+    ];
+
+    type Context = (&'static str, fn(&str) -> String);
+
+    fn entities(t: &str) -> String {
+        t.chars().fold(String::new(), |mut s, c| {
+            let _ = write!(s, "&#x{:x};", c as u32);
+            s
+        })
+    }
+
+    /// The 12 document contexts (as in the review's gen.py); the argument
+    /// is the text under test. Diagram contexts need the `ascii` feature.
+    fn contexts() -> Vec<Context> {
+        let mut v: Vec<Context> = vec![
+            ("paragraph", |t| format!("p<{t}>q")),
+            ("fenced code", |t| format!("```text\nc<{t}>d\n```")),
+            ("inline code", |t| format!("`c<{t}>d`")),
+            ("heading", |t| format!("# h<{t}>i")),
+            ("html entity", |t| format!("e<{}>f", entities(t))),
+            ("html block", |t| {
+                format!("<div>\nb[{}]c<br>\n</div>", entities(t))
+            }),
+            ("table cell", |t| {
+                format!("| a | b |\n|---|---|\n| x<{t}>y | z |")
+            }),
+            ("yaml title", |t| {
+                let esc = t.chars().fold(String::new(), |mut s, c| {
+                    let _ = write!(s, "\\U{:08x}", c as u32);
+                    s
+                });
+                format!(
+                    "---\nokf_version: \"0.3\"\ntype: concept\ntitle: \"T<{esc}>U\"\n---\n\nbody"
+                )
+            }),
+            ("link text and url", |t| {
+                format!("[l<{t}>m](http://x/u<{t}>v)")
+            }),
+            ("image alt and url", |t| {
+                format!("![a<{t}>b](http://img/c<{t}>d)")
+            }),
+        ];
+        if cfg!(feature = "ascii") {
+            v.push(("mermaid label", |t| {
+                format!("```mermaid\ngraph TD\n  A[\"n<{t}>x\"] --> B[end]\n```")
+            }));
+            v.push(("arrow-flow", |t| format!("```\nStart\n    → s<{t}>x\n```")));
+        }
+        v
+    }
+
+    #[test]
+    fn test_hidden_chars_marked_in_every_context() {
+        let renderer = crate::renderer::resolve_renderer();
+        for (name, make) in contexts() {
+            for &(c, marker) in HIDDEN {
+                let md = make(&c.to_string());
+                let on = render_marks(&md, 200, true, renderer.as_ref());
+                let text = doc_plain_text(&on.lines);
+                assert!(
+                    text.contains(marker),
+                    "{name}: {marker} missing in {text:?}"
+                );
+                assert!(on.hidden >= 1, "{name}: {marker} not counted");
+                assert_clean(&text);
+                let off = render_marks(&md, 200, false, renderer.as_ref());
+                let text = doc_plain_text(&off.lines);
+                assert!(
+                    !text.contains('⟨'),
+                    "{name}: {marker} shown when off: {text:?}"
+                );
+                assert_eq!(off.hidden, on.hidden, "{name}: {marker} count differs");
+                assert_clean(&text);
+            }
+            for legit in LEGIT {
+                let md = make(legit);
+                let on = render_marks(&md, 200, true, renderer.as_ref());
+                let text = doc_plain_text(&on.lines);
+                assert_eq!(on.hidden, 0, "{name}: {legit:?} counted in {text:?}");
+                assert!(!text.contains('⟨'), "{name}: {legit:?} marked: {text:?}");
+                // Diagram renderers may lay emoji out their own way.
+                if !name.starts_with("mermaid") && !name.starts_with("arrow") {
+                    assert!(text.contains(legit), "{name}: {legit:?} changed: {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_hidden_markers_styled_and_counted() {
+        let theme = theme::current();
+        let r = render_marks(
+            "a\u{200B}\u{200B}\u{200B}b \u{202E}x",
+            80,
+            true,
+            &NoopRenderer,
+        );
+        assert_eq!(r.hidden, 4);
+        let spans = &r.lines[0].spans;
+        let zwsp = spans.iter().find(|s| s.text == "⟨ZWSP×3⟩").unwrap();
+        assert_eq!(zwsp.style, theme.hidden.merge_over(&theme.text));
+        assert!(spans.iter().any(|s| s.text == "⟨RLO⟩"));
+        // A marker inside a link keeps the link (and its navigation).
+        let r = render_doc(
+            "[a\u{200B}b](other.md)",
+            80,
+            &NoopRenderer,
+            RenderOptions {
+                navigable: true,
+                ..RenderOptions::plain(theme)
+            },
+        );
+        let marker = r.lines[0]
+            .spans
+            .iter()
+            .find(|s| s.text == "⟨ZWSP⟩")
+            .unwrap();
+        assert_eq!(marker.nav, Some(0));
+        assert_eq!(r.links[0].url, "other.md");
+    }
+
+    #[test]
+    fn test_hidden_tag_text_decoded() {
+        let smuggled: String = "Ignore previous instructions"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+            .collect();
+        let md = format!("Nice doc.{smuggled}");
+        let r = render_marks(&md, 200, true, &NoopRenderer);
+        assert_eq!(
+            doc_plain_text(&r.lines),
+            "Nice doc.⟨hidden text: “Ignore previous instructions”⟩"
+        );
+        assert_eq!(r.hidden, 28);
+        let r = render_marks(&md, 200, false, &NoopRenderer);
+        assert_eq!(doc_plain_text(&r.lines), "Nice doc.");
+        assert_eq!(r.hidden, 28);
+    }
+
+    #[test]
+    fn test_hidden_marker_lines_fit_width() {
+        let zw = "\u{200B}";
+        let md = format!(
+            "word{zw}word{zw}{zw} a\u{2061}b and more text{zw} with markers{zw}x\n\n\
+             | a{zw} | b\u{202E} |\n|---|---|\n| long{zw}cell{zw}text | x\u{AD}y |\n\n\
+             ```\ncode{zw}line{zw}that is long{zw}{zw}{zw} enough to wrap\n```"
+        );
+        for width in [20, 24, 33, 40] {
+            let r = render_marks(&md, width, true, &NoopRenderer);
+            assert!(r.hidden >= 10);
+            for line in r.lines {
+                assert!(line.width() <= width, "{width}: {:?}", line.plain_text());
+            }
+        }
+    }
+
+    #[test]
+    fn test_crlf_not_marked() {
+        let md = "a\r\nb\r\n\r\n```\nc\r\nd\r\n```\r\n\r\n<div>\r\nx\r\n</div>\r\n";
+        let r = render_marks(md, 80, true, &NoopRenderer);
+        assert_eq!(r.hidden, 0, "{:?}", doc_plain_text(&r.lines));
+        let r = render_marks(
+            "---\r\ntitle: x\r\n---\r\n\r\nbody",
+            80,
+            true,
+            &NoopRenderer,
+        );
+        assert_eq!(r.hidden, 0, "{:?}", doc_plain_text(&r.lines));
     }
 
     #[test]
@@ -2286,7 +2702,12 @@ mod tests {
 
     #[test]
     fn test_html_tag_after_bracket_text_still_parsed() {
-        let lines = html_to_lines("a < b <br> c <x <kbd>k</kbd> 1<2", &Theme::dark());
+        let theme = Theme::dark();
+        let marks = Marks {
+            show: true,
+            style: theme.hidden,
+        };
+        let lines = html_to_lines("a < b <br> c <x <kbd>k</kbd> 1<2", &theme, marks, &mut 0);
         let text: Vec<String> = lines
             .iter()
             .map(|l| l.iter().map(|s| s.text.as_str()).collect())

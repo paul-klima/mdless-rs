@@ -779,6 +779,7 @@ impl Pager {
             frontmatter: self.frontmatter,
             now: crate::okf::now(),
             highlight_time: Some(crate::highlight::MAX_HIGHLIGHT_TIME),
+            hidden_markers: true,
         };
         let rendered =
             crate::parser::render_doc(&self.markdown, width, self.renderer.as_ref(), options);

@@ -513,6 +513,8 @@ pub struct Theme {
     pub html: SpanStyle,
     pub kbd: SpanStyle,
     pub mark: SpanStyle,
+    /// Markers for hidden characters in the text (`⟨ZWSP⟩`).
+    pub hidden: SpanStyle,
 
     /// GFM alerts: note, tip, important, warning, caution.
     pub alerts: [SpanStyle; 5],
@@ -650,6 +652,9 @@ impl Theme {
             html: muted_s,
             kbd: PLAIN.bold().on(inline_bg.color()),
             mark: alert(40.0).bold(),
+            // Drawn on the inline-code tint; also readable on the page and
+            // on a code panel (which replaces the background).
+            hidden: fg(readable_on(&[bg, inline_bg, code_bg], 15.0, 0.45)).on(inline_bg.color()),
             alerts: [
                 accent_s,
                 alert(145.0),
@@ -741,6 +746,7 @@ impl Theme {
             html: muted,
             kbd: PLAIN.bold(),
             mark: SpanStyle::fg(Color::DarkYellow).bold(),
+            hidden: SpanStyle::fg(Color::DarkRed).bold(),
             alerts: [
                 accent,
                 SpanStyle::fg(Color::DarkGreen),
@@ -829,6 +835,7 @@ impl Theme {
             html: muted,
             kbd: PLAIN.bold(),
             mark: PLAIN.bold(),
+            hidden: muted.underline(),
             alerts: [PLAIN; 5],
             // The pager draws search matches and the status bar in reverse
             // video for `mono` (see `Theme::is_mono`).
@@ -922,6 +929,7 @@ impl Theme {
             html: PLAIN.dim(),
             kbd: PLAIN.bold().on(Rgb::new(60, 63, 68).color()),
             mark: rgb(230, 200, 120).bold(),
+            hidden: rgb(225, 130, 120).on(Rgb::new(58, 40, 40).color()),
             alerts: [accent, green, purple, orange, rgb(220, 110, 110)],
             search_match: SpanStyle::fg(search_fg).on(Rgb::new(100, 80, 30).color()),
             search_current: SpanStyle::fg(search_fg).on(Rgb::new(180, 120, 30).color()),
@@ -1150,6 +1158,7 @@ mod tests {
         for (name, style, min, on_page) in [
             ("inline_code", theme.inline_code, MIN_CONTRAST, false),
             ("kbd", theme.kbd, MIN_CONTRAST, false),
+            ("hidden", theme.hidden, MIN_CONTRAST, false),
             ("search_match", theme.search_match, MIN_CONTRAST, true),
             ("search_current", theme.search_current, MIN_CONTRAST, true),
             ("link_selected", theme.link_selected, MIN_CONTRAST, true),
