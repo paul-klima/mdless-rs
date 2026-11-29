@@ -1134,7 +1134,12 @@ impl<'a> Renderer<'a> {
             return;
         }
         for line in lines {
-            self.emit_wrapped(&line);
+            if line.spans.is_empty() {
+                // A blank line inside <pre>.
+                self.emit_line(Vec::new());
+            } else {
+                self.emit_wrapped(&line.spans);
+            }
         }
         self.push_blank_line();
     }
@@ -1654,12 +1659,81 @@ fn is_block_tag(name: &str) -> bool {
     )
 }
 
-/// Convert a block of HTML into text lines: tags are stripped, text is kept,
-/// `<br>` and block tags break lines, `<img>` becomes an image placeholder.
-fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
-    fn flush_text(text: &mut String, line: &mut Vec<StyledSpan>, style: SpanStyle) {
-        let decoded = sanitize_inline(&decode_entities(text));
-        text.clear();
+/// One output line of an HTML block. Lines from inside `<pre>` keep their
+/// spaces and are kept when blank.
+struct HtmlLine {
+    spans: Vec<StyledSpan>,
+    pre: bool,
+}
+
+/// Elements whose content is not document text (CSS, scripts, inert
+/// templates); it is skipped up to the matching closing tag.
+fn hidden_tag(name: &str) -> Option<&'static str> {
+    match name {
+        "style" => Some("style"),
+        "script" => Some("script"),
+        "template" => Some("template"),
+        _ => None,
+    }
+}
+
+/// Track a tag seen inside a hidden element: its closing tag ends it, and
+/// a nested `<template>` must be closed first.
+fn update_hidden(hidden: &mut Option<(&'static str, usize)>, tag: &HtmlTag) {
+    let Some((name, depth)) = hidden else {
+        return;
+    };
+    if tag.name != *name {
+        return;
+    }
+    if !tag.closing && *name == "template" {
+        *depth += 1;
+    } else if tag.closing {
+        match depth.checked_sub(1) {
+            Some(d) => *depth = d,
+            None => *hidden = None,
+        }
+    }
+}
+
+/// Collects the lines of an HTML block.
+struct HtmlLines {
+    style: SpanStyle,
+    lines: Vec<HtmlLine>,
+    line: Vec<StyledSpan>,
+    /// The current line holds `<pre>` content.
+    line_pre: bool,
+    /// Display width of the current line (for tab stops in `<pre>`).
+    col: usize,
+    text: String,
+}
+
+impl HtmlLines {
+    fn push(&mut self, span: StyledSpan) {
+        self.col += span.text.width();
+        self.line.push(span);
+    }
+
+    /// End the current line; empty lines are dropped unless they are `<pre>`
+    /// lines (blank lines of preformatted text).
+    fn break_line(&mut self) {
+        self.col = 0;
+        let pre = std::mem::take(&mut self.line_pre);
+        if !self.line.is_empty() || pre {
+            self.lines.push(HtmlLine {
+                spans: std::mem::take(&mut self.line),
+                pre,
+            });
+        }
+    }
+
+    /// Flush collected text with whitespace collapsed (normal flow).
+    fn flush_text(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        let decoded = sanitize_inline(&decode_entities(&self.text));
+        self.text.clear();
         let mut collapsed = String::new();
         for word in decoded.split_whitespace() {
             if !collapsed.is_empty() {
@@ -1671,21 +1745,96 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
             return;
         }
         let needs_space = decoded.starts_with(char::is_whitespace)
-            && line.last().is_some_and(|s| !s.text.ends_with(' '));
+            && self.line.last().is_some_and(|s| !s.text.ends_with(' '));
         if needs_space {
             collapsed.insert(0, ' ');
         }
         if decoded.ends_with(char::is_whitespace) {
             collapsed.push(' ');
         }
-        line.push(StyledSpan::new(collapsed, style));
+        self.push(StyledSpan::new(collapsed, self.style));
     }
 
+    /// Flush collected `<pre>` text: line breaks and spaces are kept, tabs
+    /// are expanded from the column the text starts at. A newline right
+    /// after `<pre>` is dropped (`skip_newline`), as browsers do.
+    fn flush_pre(&mut self, skip_newline: &mut bool) {
+        if self.text.is_empty() {
+            return;
+        }
+        let decoded = decode_entities(&self.text);
+        self.text.clear();
+        let mut body = decoded.as_str();
+        if std::mem::take(skip_newline) {
+            body = body
+                .strip_prefix("\r\n")
+                .or_else(|| body.strip_prefix('\n'))
+                .unwrap_or(body);
+        }
+        for (i, part) in body.split('\n').enumerate() {
+            if i > 0 {
+                self.line_pre = true;
+                self.break_line();
+            }
+            if part.is_empty() {
+                continue;
+            }
+            let expanded = sanitize_inline(&expand_tabs_from(part, self.col));
+            if !expanded.is_empty() {
+                self.push(StyledSpan::new(expanded, self.style));
+                self.line_pre = true;
+            }
+        }
+    }
+
+    /// Flush collected text the way the current context needs it.
+    fn flush(&mut self, in_pre: bool, pre_start: &mut bool) {
+        if in_pre {
+            self.flush_pre(pre_start);
+        } else {
+            self.flush_text();
+        }
+    }
+}
+
+/// Expand tabs in one line of text that starts at column `col`.
+fn expand_tabs_from(text: &str, mut col: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\t' {
+            let n = TAB_WIDTH - col % TAB_WIDTH;
+            out.extend(std::iter::repeat_n(' ', n));
+            col += n;
+        } else {
+            out.push(ch);
+            col += ch.width().unwrap_or(0);
+        }
+    }
+    out
+}
+
+/// Convert a block of HTML into text lines: tags are stripped, text is kept,
+/// `<br>` and block tags break lines, `<img>` becomes an image placeholder,
+/// `<pre>` keeps its line breaks and spaces, and the content of `<style>`,
+/// `<script>` and `<template>` is dropped.
+fn html_to_lines(html: &str, theme: &Theme) -> Vec<HtmlLine> {
     let html_text = theme.html;
 
-    let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
-    let mut line: Vec<StyledSpan> = Vec::new();
-    let mut text = String::new();
+    let mut out = HtmlLines {
+        style: html_text,
+        lines: Vec::new(),
+        line: Vec::new(),
+        line_pre: false,
+        col: 0,
+        text: String::new(),
+    };
+    // Open `<pre>` elements, and whether the next pre text starts right
+    // after the `<pre>` tag.
+    let mut pre_depth = 0usize;
+    let mut pre_start = false;
+    // Inside a hidden element: its name and how many of the same are nested
+    // in it (only `<template>` nests; style and script are raw text).
+    let mut hidden: Option<(&'static str, usize)> = None;
     let mut rest = html;
     // Byte offset in `html` of the last '>' found, and whether none is left.
     // Remembered so that a run of '<' without a matching '>' does not rescan
@@ -1693,7 +1842,10 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
     let mut gt: Option<usize> = None;
     let mut no_gt_left = false;
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("<!--") {
+        // Comments do not exist in the raw text of style and script.
+        if hidden.is_none()
+            && let Some(after) = rest.strip_prefix("<!--")
+        {
             rest = after.find("-->").map_or("", |i| &after[i + 3..]);
             continue;
         }
@@ -1706,16 +1858,30 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
             && let Some(end) = gt.and_then(|g| g.checked_sub(pos))
             && let Some(tag) = rest.get(..=end).and_then(parse_html_tag)
         {
-            rest = &rest[end + 1..];
-            flush_text(&mut text, &mut line, html_text);
-            if tag.name == "br" || is_block_tag(&tag.name) {
-                if !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
+            rest = rest.get(end + 1..).unwrap_or("");
+            if hidden.is_some() {
+                update_hidden(&mut hidden, &tag);
+                continue;
+            }
+            out.flush(pre_depth > 0, &mut pre_start);
+            if !tag.closing
+                && let Some(name) = hidden_tag(&tag.name)
+            {
+                hidden = Some((name, 0));
+            } else if tag.name == "br" || is_block_tag(&tag.name) {
+                if tag.name == "pre" {
+                    if tag.closing {
+                        pre_depth = pre_depth.saturating_sub(1);
+                    } else {
+                        pre_depth += 1;
+                        pre_start = true;
+                    }
                 }
+                out.break_line();
                 if !tag.closing {
                     match tag.name.as_str() {
-                        "summary" => line.push(StyledSpan::new("▸ ", html_text)),
-                        "li" => line.push(StyledSpan::new("• ", html_text)),
+                        "summary" => out.push(StyledSpan::new("▸ ", html_text)),
+                        "li" => out.push(StyledSpan::new("• ", html_text)),
                         _ => {}
                     }
                 }
@@ -1726,7 +1892,7 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
                 } else {
                     format!("[img: {}]", alt.trim())
                 };
-                line.push(StyledSpan::new(label, theme.image));
+                out.push(StyledSpan::new(label, theme.image));
             }
             continue;
         }
@@ -1736,23 +1902,24 @@ fn html_to_lines(html: &str, theme: &Theme) -> Vec<Vec<StyledSpan>> {
             .skip(1)
             .find(|&(_, c)| c == '<')
             .map_or(rest.len(), |(i, _)| i);
-        text.push_str(&rest[..next]);
-        rest = &rest[next..];
-    }
-    flush_text(&mut text, &mut line, html_text);
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    for l in &mut lines {
-        while l.last().is_some_and(|s| s.text.trim().is_empty()) {
-            l.pop();
+        if hidden.is_none() {
+            out.text.push_str(rest.get(..next).unwrap_or(rest));
         }
-        if let Some(last) = l.last_mut() {
+        rest = rest.get(next..).unwrap_or("");
+    }
+    out.flush(pre_depth > 0, &mut pre_start);
+    out.break_line();
+    let mut lines = out.lines;
+    for l in &mut lines {
+        while l.spans.last().is_some_and(|s| s.text.trim().is_empty()) {
+            l.spans.pop();
+        }
+        if let Some(last) = l.spans.last_mut() {
             let trimmed = last.text.trim_end().len();
             last.text.truncate(trimmed);
         }
     }
-    lines.retain(|l| !l.is_empty());
+    lines.retain(|l| l.pre || !l.spans.is_empty());
     lines
 }
 
@@ -2385,7 +2552,7 @@ mod tests {
         let lines = html_to_lines("a < b <br> c <x <kbd>k</kbd> 1<2", &Theme::dark());
         let text: Vec<String> = lines
             .iter()
-            .map(|l| l.iter().map(|s| s.text.as_str()).collect())
+            .map(|l| l.spans.iter().map(|s| s.text.as_str()).collect())
             .collect();
         assert_eq!(text, vec!["a < b".to_owned(), "c k 1<2".to_owned()]);
     }
@@ -2607,6 +2774,51 @@ mod tests {
         assert!(text.contains("▸ Click to expand"), "{text}");
         assert!(text.contains("Hidden content."));
         assert!(!text.contains('<'), "{text}");
+    }
+
+    #[test]
+    fn test_html_pre_keeps_lines_and_spaces() {
+        let md = "<pre>\n+-----+\n| box |\n+-----+\n  indented\n\n\tx &lt; <b>y</b>  z\n</pre>\n\nafter\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(
+            lines,
+            [
+                "+-----+",
+                "| box |",
+                "+-----+",
+                "  indented",
+                "",
+                "    x < y  z",
+                "",
+                "after"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_html_pre_ends_with_its_tag() {
+        let md = "<div><pre>a  b</pre>c   d</div>\n";
+        assert_eq!(render_plain(md, 60), ["a  b", "c d"]);
+    }
+
+    #[test]
+    fn test_html_style_script_template_skipped() {
+        let md = "<style>\n.x { color: red; }\n</style>\n\n<script type=\"x\">\nif (a<b) { s = \"</div>\"; }\n</script>\n\n<div>\nshown<template><p>tpl</p><template>inner</template>tpl2</template> too\n</div>\n\nafter\n";
+        let lines = render_plain(md, 60);
+        assert_eq!(lines, ["shown too", "", "after"], "{lines:?}");
+    }
+
+    #[test]
+    fn test_html_pre_and_skip_bounded() {
+        assert_fast(&format!("<pre>\n{}</pre>\n", "\t<\n".repeat(500_000)), 10);
+        assert_fast(&format!("<script>\n{}\n", "</".repeat(1_000_000)), 10);
+        assert_fast(&format!("<script>\n{}\n", "</x ".repeat(500_000)), 10);
+        assert_fast(
+            &format!("<div><template>{}x\n", "<template>".repeat(200_000)),
+            10,
+        );
+        assert_fast(&format!("<pre>\n{}</pre>\n", "\tx<b>".repeat(200_000)), 10);
+        assert_bounded(&format!("<pre>\n{}</pre>\n", "<a\n".repeat(100_000)), 80);
     }
 
     #[test]
