@@ -178,22 +178,79 @@ fn authority_host(authority: &str) -> &str {
     }
 }
 
-/// The domain of the (last) address in a `mailto:` URL, if it is one.
-fn mailto_domain(url: &str) -> Option<&str> {
+/// The address lists of a `mailto:` URL as written: the part before `?`
+/// and the `to`, `cc` and `bcc` fields. `None` if it is no `mailto:` URL.
+fn mailto_lists(url: &str) -> Option<Vec<&str>> {
     let scheme = url.get(..7)?;
     if !scheme.eq_ignore_ascii_case("mailto:") {
         return None;
     }
-    let addr = url.get(7..)?;
-    let addr = addr.split_once('?').map_or(addr, |(a, _)| a);
-    addr.rsplit_once('@').map(|(_, d)| d)
+    let rest = url.get(7..)?;
+    let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut lists = vec![path];
+    for field in query.split('&') {
+        if is_recipient_field(field) {
+            lists.push(field.split_once('=').map_or("", |(_, v)| v));
+        }
+    }
+    Some(lists)
 }
 
-/// The host as written: the authority host, or the `mailto:` domain.
+/// A `mailto:` query field that adds recipients (`to`, `cc`, `bcc`).
+fn is_recipient_field(field: &str) -> bool {
+    let name = field.split_once('=').map_or(field, |(n, _)| n);
+    let name = percent_decode(name);
+    ["to", "cc", "bcc"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// Every recipient of a `mailto:` URL (see [`mailto_lists`]),
+/// percent-decoded, in order. `None` if it is no `mailto:` URL.
+fn mailto_recipients(url: &str) -> Option<Vec<String>> {
+    let lists = mailto_lists(url)?;
+    Some(
+        lists
+            .iter()
+            .flat_map(|list| {
+                percent_decode(list)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+    )
+}
+
+/// The domain of an e-mail address (`Name <a@b>` too); empty if none.
+fn address_domain(address: &str) -> &str {
+    address
+        .rsplit_once('@')
+        .map_or("", |(_, d)| d.trim_end_matches('>').trim())
+}
+
+/// The host as written: the authority host.
 fn raw_host(url: &str) -> Option<&str> {
-    mailto_domain(url)
-        .or_else(|| authority(url).map(|(_, a)| authority_host(a)))
+    authority(url)
+        .map(|(_, a)| authority_host(a))
         .filter(|h| !h.is_empty())
+}
+
+/// The hosts as written: the authority host, or the domain of every
+/// `mailto:` recipient (empty for a recipient without one).
+fn raw_hosts(url: &str) -> Vec<String> {
+    mailto_recipients(url).map_or_else(
+        || raw_host(url).map(str::to_owned).into_iter().collect(),
+        |recipients| {
+            recipients
+                .iter()
+                .map(|a| address_domain(a).to_owned())
+                .collect()
+        },
+    )
 }
 
 /// True if the target hides its real host: userinfo (`user@host`) or a `\`
@@ -204,7 +261,18 @@ pub fn deceptive_host(url: &str) -> bool {
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         rest.get(..end).is_some_and(|a| a.contains(['@', '\\']))
     }) && authority(url).is_some();
-    tricky_authority || raw_host(url).is_some_and(|h| !h.is_ascii() || h.contains('%'))
+    // A raw `mailto:` domain with `%` is encoded, like an authority host.
+    let encoded_mailto = mailto_lists(url).is_some_and(|lists| {
+        lists
+            .iter()
+            .flat_map(|l| l.split(','))
+            .any(|a| address_domain(a).contains('%'))
+    });
+    tricky_authority
+        || encoded_mailto
+        || raw_hosts(url)
+            .iter()
+            .any(|h| !h.is_ascii() || h.contains('%'))
 }
 
 /// Lowercase, without a trailing dot and a leading `www.`.
@@ -214,9 +282,12 @@ fn normalize_host(host: &str) -> String {
     trimmed.strip_prefix("www.").unwrap_or(trimmed).to_owned()
 }
 
-/// The normalized host a link target leads to (`None` without a host).
+/// The normalized host a link target leads to: `None` without a host, or
+/// for a `mailto:` URL whose recipients are not all on one host.
 pub fn target_host(url: &str) -> Option<String> {
-    raw_host(url.trim()).map(normalize_host)
+    let mut hosts = raw_hosts(url.trim()).into_iter().map(|h| normalize_host(&h));
+    let first = hosts.next().filter(|h| !h.is_empty())?;
+    hosts.all(|h| h == first).then_some(first)
 }
 
 /// `label.label.tld`: at least two non-empty labels of letters, digits and
@@ -269,8 +340,8 @@ pub fn claimed_host(text: &str) -> Option<String> {
         return Some(format!("[{ip}]"));
     }
     let text = text.trim_matches(is_wrapping);
-    if text.contains("://") || mailto_domain(text).is_some() {
-        return raw_host(text).map(normalize_host);
+    if text.contains("://") || mailto_lists(text).is_some() {
+        return target_host(text);
     }
     let (domain, email) = match text.rsplit_once('@') {
         Some((_, d)) => (d, true),
@@ -433,12 +504,40 @@ pub fn describe_target(url: &str, max: usize) -> String {
             flags.push("encoded host");
         }
         let rest = url.get(scheme.len() + 3 + auth.len()..).unwrap_or_default();
-        (format!("{scheme}://{shown}{port}"), rest)
-    } else {
-        if raw_host(url).is_some_and(|h| !h.is_ascii()) {
+        (format!("{scheme}://{shown}{port}"), rest.to_owned())
+    } else if let Some(recipients) = mailto_recipients(url) {
+        if recipients.iter().any(|a| !address_domain(a).is_ascii()) {
             flags.push("non-ASCII host");
         }
-        (String::new(), url)
+        // Every recipient; if they do not fit, at least every domain.
+        let full = format!("mailto:{}", recipients.join(", "));
+        let head = if width::width(&full) <= max {
+            full
+        } else {
+            let mut domains: Vec<&str> = Vec::new();
+            for domain in recipients.iter().map(|a| address_domain(a)) {
+                if !domains.contains(&domain) {
+                    domains.push(domain);
+                }
+            }
+            let short: Vec<String> = domains.iter().map(|d| format!("…@{d}")).collect();
+            format!("mailto:{}", short.join(", "))
+        };
+        // The other fields (subject, body) after them.
+        let query = url.split_once('?').map_or("", |(_, q)| q);
+        let query = query.split_once('#').map_or(query, |(q, _)| q);
+        let others: Vec<&str> = query
+            .split('&')
+            .filter(|f| !f.is_empty() && !is_recipient_field(f))
+            .collect();
+        let rest = if others.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", others.join("&"))
+        };
+        (head, rest)
+    } else {
+        (String::new(), url.to_owned())
     };
     let prefix = if flags.is_empty() {
         String::new()
@@ -449,7 +548,7 @@ pub fn describe_target(url: &str, max: usize) -> String {
     let room = max
         .saturating_sub(width::width(&prefix) + width::width(&head))
         .max(1);
-    let path = truncate_middle(path, room);
+    let path = truncate_middle(&path, room);
     format!("{prefix}{head}{path}")
 }
 
@@ -702,6 +801,14 @@ mod tests {
                 Some("evil.example"),
             ),
             ("MAILTO:a@Evil.Example", Some("evil.example")),
+            // Every recipient counts: one host only if they all share it.
+            ("mailto:a@bank.example,b@bank.example", Some("bank.example")),
+            ("mailto:a@bank.example?cc=x@evil.example", None),
+            ("mailto:a@bank.example?bcc=x%40evil.example", None),
+            ("mailto:x@evil.example,a@bank.example", None),
+            ("mailto:?to=a@bank.example&CC=x@evil.example", None),
+            ("mailto:a@bank.example?subject=x@evil.example", Some("bank.example")),
+            ("mailto:a@bank.example?to=local", None),
             ("file:///etc/passwd", None),
             ("notes.md", None),
             ("javascript:alert(1)", None),
@@ -775,6 +882,26 @@ mod tests {
             ("https://bank.example", "https://b\u{430}nk.example/", true),
             ("support@bank.example", "mailto:attacker@evil.example", true),
             ("support@bank.example", "mailto:help@bank.example", false),
+            (
+                "support@bank.example",
+                "mailto:support@bank.example?cc=x@evil.example",
+                true,
+            ),
+            (
+                "support@bank.example",
+                "mailto:x@evil.example,support@bank.example",
+                true,
+            ),
+            (
+                "support@bank.example",
+                "mailto:support@bank.example?to=x%40evil.example",
+                true,
+            ),
+            (
+                "support@bank.example",
+                "mailto:support@bank.example?subject=hi&cc=help@bank.example",
+                false,
+            ),
             ("bank.example", "file:///etc/passwd", true),
             ("docs", "file:///etc/passwd", false),
             ("\"https://bank.example\"", "https://evil.example/a", true),
@@ -862,6 +989,15 @@ mod tests {
             let got = describe_target(url, max);
             assert_eq!(got, expected, "{url}");
         }
+        // Every mailto recipient is shown (cc, bcc, to and comma lists).
+        assert_eq!(
+            describe_target("mailto:support@bank.example?cc=x@evil.example", 60),
+            "mailto:support@bank.example, x@evil.example"
+        );
+        assert_eq!(
+            describe_target("mailto:x@evil.example,a@bank.example?subject=Hi", 60),
+            "mailto:x@evil.example, a@bank.example?subject=Hi"
+        );
         // Never longer than `max` when the host fits.
         for max in 22..80 {
             let got = describe_target(&long_path, max);
