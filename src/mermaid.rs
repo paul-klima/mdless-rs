@@ -407,8 +407,9 @@ pub struct Prepared {
     /// Flowcharts: node texts (label, or id) that must show up in
     /// figurehead's output; a missing one means figurehead dropped it.
     pub expected: Vec<String>,
-    /// Flowcharts: a statement could not be read, so figurehead would most
-    /// likely drop it silently.
+    /// A statement could not be read (flowcharts) or holds content
+    /// figurehead draws nothing for (sequence control blocks), so the
+    /// diagram would silently lose it.
     pub unreadable: bool,
     /// The rewritten source would exceed [`MAX_SOURCE_LINES`] (`&` groups
     /// expand to one line per edge); preprocessing stopped early.
@@ -588,6 +589,7 @@ pub fn preprocess_mermaid(source: &str) -> Prepared {
 fn preprocess_sequence(source: &str) -> Prepared {
     let mut info = SequenceInfo::default();
     let mut out: Vec<String> = Vec::new();
+    let mut unreadable = false;
 
     let ensure = |info: &mut SequenceInfo, out: &mut Vec<String>, id: &str, declare: bool| {
         if !info.participants.iter().any(|p| p == id) {
@@ -647,14 +649,45 @@ fn preprocess_sequence(source: &str) -> Prepared {
             info.messages += 1;
             continue;
         }
+        if is_sequence_block_keyword(line) {
+            // figurehead draws nothing for frames and numbering, so the
+            // diagram would lose content and alternatives would look
+            // sequential (review mermaid-4): show the raw code.
+            unreadable = true;
+        }
         out.push(line.to_owned());
     }
 
     Prepared {
         source: out.join("\n"),
         sequence: Some(info),
+        unreadable,
         ..Prepared::default()
     }
+}
+
+/// Does `line` open, continue or close a sequence control block (`loop`,
+/// `alt`/`else`, `opt`, `par`/`and`, `critical`/`option`, `break`, `rect`,
+/// `box`, `end`) or turn on `autonumber`? Call only for lines that are not
+/// messages, notes or participant declarations.
+fn is_sequence_block_keyword(line: &str) -> bool {
+    matches!(
+        line.split_whitespace().next().unwrap_or(""),
+        "loop"
+            | "alt"
+            | "else"
+            | "opt"
+            | "par"
+            | "par_over"
+            | "and"
+            | "critical"
+            | "option"
+            | "break"
+            | "rect"
+            | "box"
+            | "end"
+            | "autonumber"
+    )
 }
 
 /// Display width of a string (unicode-aware).
@@ -2622,6 +2655,38 @@ mod sequence_tests {
     /// Lifeline columns from the rendered lines (line 0 is the label).
     fn lifelines(lines: &[String]) -> Vec<usize> {
         lifeline_columns(&lines[1])
+    }
+
+    // ----- control blocks (review mermaid-4) -------------------------------
+
+    #[test]
+    fn control_blocks_fall_back_to_raw_code() {
+        for block in [
+            "loop Every minute\n    A->>B: ping\nend",
+            "alt ok\n    B-->>A: pong\nelse fail\n    B-xA: error\nend",
+            "opt maybe\n    A->>B: extra\nend",
+            "par one\n    A->>B: x\nand two\n    A->>C: y\nend",
+            "critical setup\n    A->>B: x\noption fails\n    A->>C: y\nend",
+            "break oops\n    A->>B: x\nend",
+            "rect rgb(0, 0, 0)\n    A->>B: x\nend",
+            "box Aqua Group\n    participant A\nend\n    A->>B: x",
+            "autonumber\n    A->>B: x",
+        ] {
+            let src = format!("sequenceDiagram\n    A->>B: hi\n    {block}");
+            assert!(
+                render_mermaid(&src, 200, &test_styles()).is_none(),
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn participants_named_like_keywords_still_render() {
+        let lines = render_lines(
+            "sequenceDiagram\n    loop->>endpoint: hi\n    endpoint-->>loop: ok",
+            200,
+        );
+        assert!(lines.iter().any(|l| l.contains("hi")));
     }
 
     // ----- parse_seq_message ----------------------------------------------
