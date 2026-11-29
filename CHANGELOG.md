@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-11-29
+
 ### Changed
 
 - `docs/` is now an OKF v0.3 bundle: the themes and diagram-colours specs, two
