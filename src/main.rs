@@ -125,14 +125,15 @@ fn run() -> Result<ExitCode> {
 
 /// Detect the terminal's capabilities from the environment and, with
 /// `query`, ask the terminal for its background and foreground (OSC 11/10).
-/// The query is only sent when stdin and stdout are terminals, colours are
-/// on and the terminal has more than 16 colours.
+/// The query is only sent when stdout is a terminal, colours are on and the
+/// terminal has more than 16 colours. Stdin may be a pipe (`cat x.md |
+/// mdless-rs`): the query goes to the terminal itself, and in the pager path
+/// it runs only after stdin has been read.
 fn detect_caps(query: bool) -> termcaps::Caps {
     let mut caps = termcaps::detect_from_env();
     if query
         && !caps.no_color
         && caps.depth != theme::ColorDepth::Ansi16
-        && io::stdin().is_terminal()
         && io::stdout().is_terminal()
     {
         caps.colors = termcaps::query_colors(termcaps::QUERY_TIMEOUT);

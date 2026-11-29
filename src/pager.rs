@@ -35,6 +35,11 @@ use crate::theme::{ColorDepth, Theme};
 
 /// How long the event loop blocks before re-checking signal flags.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// After SIGHUP the event loop gets this long to restore the terminal and
+/// quit; then the process is ended anyway (a hung-up tty makes crossterm
+/// spin inside `event::poll`, so the loop may never see the flag).
+#[cfg(unix)]
+const HANGUP_GRACE: Duration = Duration::from_millis(500);
 /// Upper bound on events drained in one batch (resize coalescing).
 const MAX_EVENT_BATCH: usize = 4096;
 /// Upper bound for a numeric count prefix.
@@ -575,12 +580,15 @@ impl Drop for PanicHookGuard {
 
 /// Signal flags: SIGTERM/SIGHUP/SIGINT end the pager (after restoring the
 /// terminal), SIGTSTP suspends it, SIGCONT forces a re-setup and redraw.
+/// SIGHUP additionally starts a watchdog that ends the process after
+/// [`HANGUP_GRACE`] if the event loop has not quit by then.
 #[cfg(unix)]
 struct Signals {
     terminate: Arc<std::sync::atomic::AtomicUsize>,
     suspend: Arc<AtomicBool>,
     resumed: Arc<AtomicBool>,
     ids: Vec<signal_hook::SigId>,
+    hangup: signal_hook::iterator::Handle,
 }
 
 #[cfg(unix)]
@@ -589,12 +597,26 @@ impl Signals {
         use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGTSTP};
         use signal_hook::flag;
 
+        let mut hangup = signal_hook::iterator::Signals::new([SIGHUP])?;
         let mut signals = Self {
             terminate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             suspend: Arc::new(AtomicBool::new(false)),
             resumed: Arc::new(AtomicBool::new(false)),
             ids: Vec::new(),
+            hangup: hangup.handle(),
         };
+        // Hangup watchdog: once the terminal is gone the event loop can be
+        // stuck in crossterm (read() = 0 forever), so do not wait for it.
+        // There is nothing left to restore on a dead terminal.
+        std::thread::Builder::new()
+            .name("hangup".to_owned())
+            .spawn(move || {
+                if hangup.forever().next().is_some() {
+                    std::thread::sleep(HANGUP_GRACE);
+                    let _ = signal_hook::low_level::emulate_default_handler(SIGHUP);
+                    std::process::exit(128 + SIGHUP);
+                }
+            })?;
         for sig in [SIGTERM, SIGHUP, SIGINT] {
             let value = usize::try_from(sig).unwrap_or(usize::MAX);
             let id = flag::register_usize(sig, Arc::clone(&signals.terminate), value)?;
@@ -629,6 +651,8 @@ impl Drop for Signals {
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
         }
+        // Ends the watchdog thread (its `forever()` returns `None`).
+        self.hangup.close();
     }
 }
 
@@ -718,6 +742,8 @@ pub struct Pager {
     count: Option<usize>,
     message: Option<String>,
     last_frame: Vec<u8>,
+    /// Drops late answers to the start-up colour query.
+    replies: input::ReplyFilter,
 }
 
 impl Pager {
@@ -761,6 +787,7 @@ impl Pager {
             count: None,
             message: None,
             last_frame: Vec::new(),
+            replies: input::ReplyFilter::default(),
         };
         pager.rebuild();
         pager
@@ -922,6 +949,9 @@ impl Pager {
     // -- state machine ------------------------------------------------------
 
     fn handle_event(&mut self, ev: &Event) -> Flow {
+        if self.replies.discard(ev) {
+            return Flow::Continue;
+        }
         if let Event::Key(key) = ev {
             if key.kind == KeyEventKind::Release {
                 return Flow::Continue;
@@ -997,10 +1027,14 @@ impl Pager {
             Action::SearchDeleteWord => {
                 let kept = self.search_input.trim_end().len();
                 self.search_input.truncate(kept);
+                // Keep up to and including the last whitespace character;
+                // it may be multi-byte (NBSP, U+3000), so add its full length.
                 let kept = self
                     .search_input
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |i| i + 1);
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| c.is_whitespace())
+                    .map_or(0, |(i, c)| i + c.len_utf8());
                 self.search_input.truncate(kept);
             }
             Action::SearchCancel => {
@@ -1277,7 +1311,7 @@ impl Pager {
 
     /// Open `path` as a new document; the current one goes on the back stack.
     fn open(&mut self, path: &Path, fragment: Option<&str>) {
-        let source = match crate::source::read_file(path) {
+        let source = match crate::source::read_document(path) {
             Ok(source) => source,
             Err(err) => {
                 self.set_message(format!("{err:#}"));
@@ -2124,6 +2158,32 @@ mod tests {
     }
 
     #[test]
+    fn test_late_colour_reply_is_not_typed() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let mut p = pager(&long_doc(200), 60, 11);
+        p.scroll_offset = 50;
+        // ESC ] 11;rgb:ffff/ffff/ffff ESC \ as crossterm reports it.
+        let mut events = vec![key(KeyCode::Char(']'), KeyModifiers::ALT)];
+        events.extend(
+            "11;rgb:ffff/ffff/ffff"
+                .chars()
+                .map(|c| key(KeyCode::Char(c), KeyModifiers::NONE)),
+        );
+        events.push(key(KeyCode::Char('\\'), KeyModifiers::ALT));
+        for e in &events {
+            assert_eq!(p.handle_event(e), Flow::Continue);
+        }
+        assert_eq!(p.mode, InputMode::Normal);
+        assert_eq!(p.scroll_offset, 50);
+        assert_eq!(p.count, None);
+        assert_eq!(
+            p.handle_event(&key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            Flow::Quit
+        );
+    }
+
+    #[test]
     fn test_search_prompt_editing() {
         let mut p = pager("x", 60, 11);
         p.handle_action(&Action::StartSearch);
@@ -2138,6 +2198,29 @@ mod tests {
         assert_eq!(p.search_input, "");
         p.handle_action(&Action::SearchBackspace);
         assert_eq!(p.mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn test_search_delete_word_multibyte_whitespace() {
+        // NBSP (2 bytes), U+2003 and U+3000 (3 bytes): Ctrl-W must cut after
+        // the whole whitespace character, not inside it.
+        for (input, expected) in [
+            ("a\u{a0}b", "a\u{a0}"),
+            ("foo\u{3000}bar", "foo\u{3000}"),
+            ("x\u{2003}y\u{2003}", "x\u{2003}"),
+            ("\u{3000}\u{a0}", ""),
+            ("äöü", ""),
+        ] {
+            let mut p = pager("x", 60, 11);
+            p.handle_action(&Action::StartSearch);
+            for c in input.chars() {
+                p.handle_action(&Action::SearchInput(c));
+            }
+            p.handle_action(&Action::SearchDeleteWord);
+            assert_eq!(p.search_input, expected, "input {input:?}");
+            p.handle_action(&Action::SearchBackspace);
+            p.handle_action(&Action::SearchDeleteWord);
+        }
     }
 
     #[test]

@@ -159,6 +159,66 @@ const fn map_search(key: Key) -> Action {
     }
 }
 
+/// Longest colour-reply body swallowed after `ESC ]` (`11;rgb:ffff/ffff/ffff`
+/// is 21 characters).
+const MAX_REPLY_CHARS: usize = 64;
+
+/// Discards terminal replies to the start-up colour query (OSC 10/11) that
+/// arrive after its timeout, e.g. over a slow ssh link.
+///
+/// crossterm does not parse OSC: `ESC ] 11;rgb:…/…/… ESC \` reaches the
+/// pager as Alt-`]`, plain characters (`1`, `g`, `b`, `/`, …, which would
+/// scroll and start a search) and Alt-`\` (or Ctrl-G for a BEL terminator).
+/// The DA1 answer (`CSI ? … c`) is already filtered by crossterm. Alt-`]`
+/// does nothing in the pager, so after it every character that can occur in
+/// a colour reply is dropped until the terminator; any other key, or more
+/// than [`MAX_REPLY_CHARS`] characters, ends the reply and counts again.
+#[derive(Debug, Default)]
+pub struct ReplyFilter {
+    /// Characters swallowed so far, while inside a reply.
+    swallowed: Option<usize>,
+}
+
+impl ReplyFilter {
+    /// Whether `event` belongs to a late terminal reply and must be ignored.
+    pub fn discard(&mut self, event: &Event) -> bool {
+        let Event::Key(ev) = event else {
+            return false;
+        };
+        let alt = ev.modifiers == KeyModifiers::ALT;
+        let plain = (ev.modifiers - KeyModifiers::SHIFT).is_empty();
+        let ctrl = ev.modifiers == KeyModifiers::CONTROL;
+        if let Some(n) = self.swallowed {
+            match ev.code {
+                KeyCode::Char('\\') if alt => {
+                    self.swallowed = None;
+                    return true;
+                }
+                KeyCode::Char('g') if ctrl => {
+                    self.swallowed = None;
+                    return true;
+                }
+                KeyCode::Char(c) if plain && n < MAX_REPLY_CHARS && is_reply_char(c) => {
+                    self.swallowed = Some(n + 1);
+                    return true;
+                }
+                _ => self.swallowed = None,
+            }
+        }
+        if alt && ev.code == KeyCode::Char(']') {
+            self.swallowed = Some(0);
+            return true;
+        }
+        false
+    }
+}
+
+/// Characters of an OSC 10/11 colour reply body (`11;rgb:ffff/ffff/ffff`,
+/// `rgba:…`, `#rrggbb`).
+const fn is_reply_char(c: char) -> bool {
+    c.is_ascii_hexdigit() || matches!(c, 'r' | 'g' | 'b' | ';' | ':' | '/' | '#')
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -192,6 +252,59 @@ mod tests {
 
     fn normal(e: &Event) -> Action {
         map_event(e, InputMode::Normal)
+    }
+
+    fn alt(c: char) -> Event {
+        ev(KeyCode::Char(c), KeyModifiers::ALT, KeyEventKind::Press)
+    }
+
+    /// The events crossterm makes of `ESC ] body <terminator>`.
+    fn osc_reply(body: &str, terminator: &Event) -> Vec<Event> {
+        let mut events = vec![alt(']')];
+        events.extend(body.chars().map(|c| {
+            if c.is_ascii_uppercase() {
+                key_shift(c)
+            } else {
+                ch(c)
+            }
+        }));
+        events.push(terminator.clone());
+        events
+    }
+
+    #[test]
+    fn test_reply_filter_discards_late_colour_replies() {
+        let mut filter = ReplyFilter::default();
+        let mut events = osc_reply("10;rgb:0000/0000/0000", &alt('\\'));
+        events.extend(osc_reply("11;rgb:FFFF/ffff/ffff", &alt('\\')));
+        events.extend(osc_reply("11;rgba:ff/ff/ff/ff", &ctrl('g')));
+        events.extend(osc_reply("11;#ffffff", &ctrl('g')));
+        for e in &events {
+            assert!(filter.discard(e), "{e:?} not discarded");
+        }
+        // Keys after the reply are real again.
+        for c in ['q', '1', '0', 'g', '/'] {
+            assert!(!filter.discard(&ch(c)));
+        }
+        assert!(!filter.discard(&Event::Resize(80, 24)));
+    }
+
+    #[test]
+    fn test_reply_filter_lets_real_keys_through() {
+        let mut filter = ReplyFilter::default();
+        // Alt-] then a key that cannot be part of a reply: the key counts.
+        assert!(filter.discard(&alt(']')));
+        assert!(!filter.discard(&ch('q')));
+        assert!(!filter.discard(&ch('0')));
+        assert!(filter.discard(&alt(']')));
+        assert!(!filter.discard(&key(KeyCode::Enter)));
+        assert!(filter.discard(&alt(']')));
+        assert!(!filter.discard(&ctrl('c')));
+        // An unterminated "reply" stops being swallowed after a bound.
+        assert!(filter.discard(&alt(']')));
+        let swallowed = (0..200).take_while(|_| filter.discard(&ch('0'))).count();
+        assert_eq!(swallowed, MAX_REPLY_CHARS);
+        assert!(!filter.discard(&ch('0')));
     }
 
     #[test]

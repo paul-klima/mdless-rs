@@ -16,8 +16,11 @@ use std::time::Duration;
 
 use crate::theme::{ColorDepth, Rgb, ThemeContext};
 
-/// How long to wait for the terminal's OSC 10/11 answer.
-pub const QUERY_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long to wait for the terminal's OSC 10/11 answer. Terminals that
+/// answer (or answer only the DA1 sentinel) return at once, so this mostly
+/// matters on slow links (ssh); replies later than this are dropped by
+/// [`crate::input::ReplyFilter`].
+pub const QUERY_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// The result of asking the terminal for its colours.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -177,8 +180,10 @@ pub fn detect_from_env() -> Caps {
 
 /// Ask the terminal for its background and foreground (OSC 11/10).
 ///
-/// Call only when stdin and stdout are TTYs and before the pager enters raw
-/// mode. Returns `NoAnswer` if the terminal does not support the query or
+/// Call only when stdout is a TTY and before the pager enters raw mode (stdin
+/// may be a pipe: the library talks to the terminal through stderr, stdout
+/// or `/dev/tty`).
+/// Returns `NoAnswer` if the terminal does not support the query or
 /// does not answer within `timeout`.
 pub fn query_colors(timeout: Duration) -> ColorQuery {
     let mut options = terminal_colorsaurus::QueryOptions::default();
