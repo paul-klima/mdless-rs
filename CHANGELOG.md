@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.4] - 2026-12-15
+
+### Changed
+- Dependencies and GitHub Actions updated (signal-hook stays on 0.3 until crossterm moves to 0.4).
+
 ## [2.2.3] - 2026-12-15
 
 ### Security

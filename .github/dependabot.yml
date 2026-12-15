@@ -4,6 +4,11 @@ updates:
   - package-ecosystem: cargo
     directory: /
     target-branch: develop
+    ignore:
+      # crossterm 0.29 still depends on signal-hook 0.3; a second major version
+      # trips clippy::multiple_crate_versions. Revisit with the next crossterm.
+      - dependency-name: signal-hook
+        update-types: ["version-update:semver-major"]
     schedule:
       interval: weekly
     groups:
@@ -12,6 +17,10 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     target-branch: develop
+    ignore:
+      # The ref is a Rust toolchain (`stable`, or the MSRV like `1.88`), not a
+      # version of the action: never bump it.
+      - dependency-name: dtolnay/rust-toolchain
     schedule:
       interval: monthly
     groups:

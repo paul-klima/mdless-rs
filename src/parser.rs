@@ -3106,10 +3106,12 @@ mod tests {
     // ----- T2.8 nesting depth -------------------------------------------------
 
     fn assert_bounded(md: &str, width: usize) {
+        // Same debug-build allowance as `assert_fast`.
+        let limit = Duration::from_secs(if cfg!(debug_assertions) { 100 } else { 20 });
         let start = Instant::now();
         let lines = render_plain(md, width);
         let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
+        assert!(elapsed < limit, "took {elapsed:?} (limit {limit:?})");
         let total: usize = lines.iter().map(String::len).sum();
         assert!(
             total <= md.len() * 4 + 10_000,
@@ -3126,12 +3128,19 @@ mod tests {
     }
 
     /// Render `md` and fail when it takes longer than `secs` (linear-time check).
+    ///
+    /// The limits catch quadratic blow-ups, which take minutes to hours on
+    /// these inputs, not small slowdowns. Debug builds are ~6x slower than
+    /// release and shared CI runners run tests in parallel, so debug builds
+    /// get 5x the limit (a 10 s case once took 10.09 s on a busy runner).
     fn assert_fast(md: &str, secs: u64) {
+        let factor = if cfg!(debug_assertions) { 5 } else { 1 };
+        let limit = Duration::from_secs(secs * factor);
         let start = Instant::now();
         let lines = render_plain(md, 80);
         let elapsed = start.elapsed();
         assert!(!lines.is_empty(), "expected a non-empty value");
-        assert!(elapsed < Duration::from_secs(secs), "took {elapsed:?}");
+        assert!(elapsed < limit, "took {elapsed:?} (limit {limit:?})");
     }
 
     #[test]
