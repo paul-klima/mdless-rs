@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.2] - 2026-12-15
+
+### Added
+- Releases ship a CycloneDX SBOM (`*.cdx.json`) and a build provenance
+  attestation for every asset (`gh attestation verify <file> --repo paul-klima/mdless-rs`).
+- `cargo audit` gates CI and runs weekly; Dependabot keeps dependencies and
+  GitHub Actions up to date.
+- `SECURITY.md` with private vulnerability reporting.
+
 ## [2.2.1] - 2026-12-15
 
 ### Added
