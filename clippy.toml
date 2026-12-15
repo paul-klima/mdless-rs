@@ -8,4 +8,6 @@ allow-print-in-tests = true
 
 # saphyr needs thiserror >= 2.0.20, whose proc-macro uses syn 3 while clap,
 # serde and crossterm still use syn 2 (build-time only).
-allowed-duplicate-crates = ["syn"]
+# windows-sys / windows-link come in two versions (crossterm vs. clap's
+# anstream); they are Windows-only bindings and the duplicate is harmless.
+allowed-duplicate-crates = ["syn", "windows-sys", "windows-link"]
