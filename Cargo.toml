@@ -15,12 +15,12 @@ readme = "README.md"
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }
-syntect = { version = "5.2", default-features = false, features = ["default-themes", "default-syntaxes", "regex-fancy"] }
+syntect = { version = "5.3", default-features = false, features = ["default-themes", "default-syntaxes", "regex-fancy"] }
 crossterm = "0.29"
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 unicode-width = "0.2"
-unicode-segmentation = "1.12"
+unicode-segmentation = "1.14"
 anyhow = "1"
 signal-hook = "0.3"
 terminal-colorsaurus = "1.0"
