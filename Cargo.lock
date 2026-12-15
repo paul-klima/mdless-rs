@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "mdless-rs"
-version = "2.2.1-dev"
+version = "2.2.1"
 dependencies = [
  "anyhow",
  "clap",
