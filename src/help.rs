@@ -130,7 +130,7 @@ mod tests {
                     - l.spans[1].text.trim_start().len()
             })
             .collect();
-        assert!(!cols.is_empty());
+        assert!(!cols.is_empty(), "expected a non-empty value");
         assert!(cols.iter().all(|&c| c == cols[0]));
     }
 

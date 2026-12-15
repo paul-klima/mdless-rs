@@ -249,8 +249,16 @@ mod tests {
         let state = SearchState::new("aa".into(), &doc).unwrap();
         let line_matches = state.matches_on_line(1);
         assert_eq!(line_matches, vec![(0, 2, true), (6, 8, false)]);
-        assert!(state.matches_on_line(0).is_empty());
-        assert!(state.matches_on_line(2).is_empty());
+        assert!(
+            state.matches_on_line(0).is_empty(),
+            "{:?}",
+            state.matches_on_line(0)
+        );
+        assert!(
+            state.matches_on_line(2).is_empty(),
+            "{:?}",
+            state.matches_on_line(2)
+        );
     }
 
     #[test]

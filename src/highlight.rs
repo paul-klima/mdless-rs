@@ -258,7 +258,10 @@ mod tests {
             &mut Budget::default(),
         );
         assert_eq!(lines.len(), 1);
-        assert!(!lines[0].plain_text().is_empty());
+        assert!(
+            !lines[0].plain_text().is_empty(),
+            "expected a non-empty value"
+        );
     }
 
     #[test]

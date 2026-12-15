@@ -658,7 +658,11 @@ LLLL LLL L L";
                 }
             }
         }
-        assert!(classify(&[], Kind::Other).is_empty());
+        assert!(
+            classify(&[], Kind::Other).is_empty(),
+            "{:?}",
+            classify(&[], Kind::Other)
+        );
         assert_eq!(classify(&[vec![WIDE, '┌']], Kind::Other).len(), 1);
     }
 
