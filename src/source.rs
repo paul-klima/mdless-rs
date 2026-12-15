@@ -218,7 +218,7 @@ mod tests {
 
         let mut v: Vec<u8> = Vec::new();
         trim_partial_utf8_tail(&mut v);
-        assert!(v.is_empty());
+        assert!(v.is_empty(), "{v:?}");
     }
 
     #[test]

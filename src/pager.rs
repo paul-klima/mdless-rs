@@ -1927,13 +1927,13 @@ mod tests {
     #[test]
     fn test_status_drops_hint_then_search() {
         let s = compose_status("a.md", false, Some("/foo [1/2]"), "1-10/100 TOP", true, 40);
-        assert!(s.hint.is_empty());
+        assert!(s.hint.is_empty(), "{:?}", s.hint);
         assert!(s.text.contains("/foo [1/2]"));
         let s = compose_status("a.md", false, Some("/foo [1/2]"), "1-10/100 TOP", true, 28);
         assert!(!s.text.contains("/foo"));
         assert!(s.text.contains("1-10/100 TOP"));
         let s = compose_status("a.md", false, None, "1-10/100 TOP", false, 80);
-        assert!(s.hint.is_empty());
+        assert!(s.hint.is_empty(), "{:?}", s.hint);
         assert_eq!(s.width(), 79);
     }
 
@@ -1967,7 +1967,7 @@ mod tests {
         assert_eq!(used, 8);
         assert_eq!(out.len(), 3);
         let (out, used) = clip_segments(&segs, 0);
-        assert!(out.is_empty());
+        assert!(out.is_empty(), "{out:?}");
         assert_eq!(used, 0);
     }
 

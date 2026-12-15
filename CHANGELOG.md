@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-12-15
+
+### Security
+- pulldown-cmark 0.13.6: fixes RUSTSEC-2026-0414 and RUSTSEC-2026-0433.
+- serde_json 1.0.157: fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
+### Fixed
+- Clean build with clippy 1.100 (`assert_is_empty`, `byte_char_slices`).
+
 ## [2.2.2] - 2026-12-15
 
 ### Added
