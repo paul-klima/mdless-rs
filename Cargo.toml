@@ -1,6 +1,6 @@
 [package]
 name = "mdless-rs"
-version = "2.2.1"
+version = "2.2.2"
 edition = "2024"
 # MSRV: let-chains in src/ (and in ar_archive_writer, pulled in by the `ascii`
 # feature via figurehead) need 1.88. Verified: cargo +1.88 test (both feature sets).
