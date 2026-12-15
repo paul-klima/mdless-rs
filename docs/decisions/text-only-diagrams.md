@@ -37,6 +37,6 @@ over ssh, can be searched and selected, and needs no protocol detection.
 
 # Citations
 
-[1] Removal of the graphics feature: commit `aab15b8` (design spec
+[1] Removal of the graphics feature: commit `1dff698` (design spec
 `2026-03-23-remove-graphics-fix-classdiagram-design.md`, deleted from `docs/`
 on 2026-11-29, still in git history).

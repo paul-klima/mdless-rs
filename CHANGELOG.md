@@ -237,7 +237,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - Kitty/iTerm2 inline graphics support and the `graphics` feature (added and
-  removed again during development, never released; see `aab15b8`). Images
+  removed again during development, never released; see `1dff698`). Images
   are shown as their alt text.
 
 ### Fixed
