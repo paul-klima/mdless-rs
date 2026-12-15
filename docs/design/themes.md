@@ -16,7 +16,7 @@ verified: { by: agent:spec-check, at: 2026-11-29 }
 
 ## Problem
 
-The current palette (commit `e1b5101`) is loud, as both the user and review 07 found:
+The 1.x palette (commit `ba2e183`) is loud:
 - every heading level has its own hue (cream, green, blue, purple, orange, grey);
 - bullets are green, inline code orange, images purple, and the H1 rule is a heavy gold `━`;
 - the syntax theme (`base16-ocean.dark`) is saturated;
@@ -35,7 +35,7 @@ The current palette (commit `e1b5101`) is loud, as both the user and review 07 f
 
 - Config files and user-defined themes (the format can come later; built-in themes cover v2.0).
 - The Kitty text-sizing protocol (OSC 66) for large H1 headings. It's only in kitty ≥ 0.40, and a scaled line takes several rows, which the pager's line model would need to handle. Noted as a future enhancement.
-- Changing `mermaid.rs` (it has uncommitted user work). Diagram colours are remapped in the parser instead (see below).
+- Changing `mermaid.rs`. Diagram colours are remapped in the parser instead (see below).
 
 ## What terminals can do (capability matrix)
 
@@ -67,7 +67,7 @@ Colour depth:
 | `light` | Fixed calm palette for light backgrounds |
 | `ansi` | Uses only the 16 named ANSI colours plus attributes, so it follows the terminal's own palette (e.g. a user's Catppuccin or Solarized setup) |
 | `mono` | No colours, attributes only (bold, italic, underline, reverse). Used for `NO_COLOR` |
-| `classic` | The 1.x palette (`e1b5101`), for users who liked it |
+| `classic` | The 1.x palette (`ba2e183`), for users who liked it |
 
 ### Semantic roles (the `Theme` struct)
 
@@ -150,4 +150,4 @@ syntect themes are fixed palettes. To keep them calm:
 - 256-colour quantizer round-trips the cube colours exactly.
 - Parser snapshots: no `Color::Rgb` literal remains outside `theme.rs` (checked by a grep-style test or code review).
 - Capability detection: a table-driven test over env-var sets (kitty, ghostty, tmux, xterm-256color, linux console, NO_COLOR).
-- Manual: real Kitty/Ghostty runs are the user's job. In the sandbox, a pty harness checks that the escape sequences are emitted correctly and that 2026/OSC 8 are not sent when unsupported.
+- Manual: real Kitty/Ghostty runs. Automated: a pty harness checks that the escape sequences are emitted correctly and that 2026/OSC 8 are not sent when unsupported.

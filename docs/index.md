@@ -6,7 +6,7 @@ description: Design specs, decisions and the backlog of mdless-rs, a terminal ma
 
 # Planning
 
-* [Backlog](backlog.md) - open work: known issues, unacted review findings and feature ideas
+* [Backlog](backlog.md) - open work: known issues and feature ideas
 
 # Design
 
@@ -17,4 +17,4 @@ description: Design specs, decisions and the backlog of mdless-rs, a terminal ma
 
 * [README](../README.md) - usage, keys, themes, Mermaid support and limitations
 * [CHANGELOG](../CHANGELOG.md) - what shipped in each release
-* [CLAUDE.md](../CLAUDE.md) - module map, build commands and lint rules
+* [CONTRIBUTING](../CONTRIBUTING.md) - git-flow branching, release procedure, checks

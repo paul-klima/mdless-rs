@@ -61,8 +61,8 @@ system dependencies. Without it, diagram blocks are shown as ordinary code
 blocks.
 
 ```sh
-cargo install --git https://github.com/axtesys-GmbH/mdless-rs --features ascii   # with diagram rendering (recommended)
-cargo install --git https://github.com/axtesys-GmbH/mdless-rs                    # minimal, no diagram rendering
+cargo install --git https://github.com/paul-klima/mdless-rs --features ascii   # with diagram rendering (recommended)
+cargo install --git https://github.com/paul-klima/mdless-rs                    # minimal, no diagram rendering
 ```
 
 Run `mdless-rs --info` to check whether your binary was built with `ascii`.
@@ -183,11 +183,14 @@ See [`samples/mermaid.md`](samples/mermaid.md) for more examples.
 
 ## Installation
 
-mdless-rs is not published on crates.io. Install it from the repository
-with diagram support (recommended):
+Prebuilt Linux binaries (x86_64, aarch64, built with diagram support) are on
+the [releases page](https://github.com/paul-klima/mdless-rs/releases/latest).
+
+mdless-rs is not published on crates.io. To build it from source with diagram
+support (recommended):
 
 ```sh
-cargo install --git https://github.com/axtesys-GmbH/mdless-rs --tag v2.0.0 --features ascii
+cargo install --git https://github.com/paul-klima/mdless-rs --features ascii
 ```
 
 Or build locally:
@@ -375,6 +378,11 @@ inside the document's OKF bundle (`..` and symlinks are resolved first); input
 is capped at 100 MiB and Mermaid sources at 64 KiB / 2000 lines. Open security
 work is tracked in the [backlog](docs/backlog.md).
 
+## Contributing
+
+Branching and releases follow git-flow, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
-MIT - see [LICENSE](LICENSE).
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
