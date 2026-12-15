@@ -1,14 +1,14 @@
 [package]
 name = "mdless-rs"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2024"
 # MSRV: let-chains in src/ (and in ar_archive_writer, pulled in by the `ascii`
 # feature via figurehead) need 1.88. Verified: cargo +1.88 test (both feature sets).
 rust-version = "1.88"
 description = "A terminal markdown pager with syntax highlighting"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 authors = ["Paul Klima"]
-repository = "https://github.com/axtesys-GmbH/mdless-rs"
+repository = "https://github.com/paul-klima/mdless-rs"
 keywords = ["markdown", "pager", "terminal", "syntax-highlighting", "cli"]
 categories = ["command-line-utilities", "text-processing"]
 readme = "README.md"

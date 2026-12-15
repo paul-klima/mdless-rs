@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-15
+
+### Added
+- Prebuilt Linux binaries (x86_64, aarch64, with diagram support) on GitHub releases.
+
+### Changed
+- Licensed under MIT OR Apache-2.0 (was MIT).
+- The repository moved to https://github.com/paul-klima/mdless-rs.
+
 ## [2.2.0] - 2026-11-29
 
 ### Added
@@ -237,7 +246,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - Kitty/iTerm2 inline graphics support and the `graphics` feature (added and
-  removed again during development, never released; see `aab15b8`). Images
+  removed again during development, never released; see `1dff698`). Images
   are shown as their alt text.
 
 ### Fixed

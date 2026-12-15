@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, develop, "release/**"]
+    branches: [main, develop, "feature/**", "release/**", "hotfix/**"]
   pull_request:
   workflow_dispatch:
 
@@ -32,7 +32,7 @@ jobs:
       # tests for both the default and the `ascii` feature set, all --locked.
       - run: make ci
 
-  # Runs for the same triggers as `ci` (main, develop, release/*, pull
+  # Runs for the same triggers as `ci` (main, develop, git-flow branches, pull
   # requests). Locally `make msrv` (part of `make ci`) runs `cargo check`
   # with the MSRV toolchain if it is installed.
   msrv:

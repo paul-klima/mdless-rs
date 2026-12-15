@@ -9,8 +9,7 @@ verified: { by: agent:review-check, at: 2026-11-29 }
 
 # Constraints
 
-These behaviours were confirmed as right by the 2026-11-10 UX review and should
-survive refactoring:
+These behaviours are deliberate and should survive refactoring:
 
 - **No mouse capture.** The pager never enables mouse reporting, so the
   terminal's own text selection and copy keep working. Mouse-wheel scrolling
