@@ -3130,7 +3130,7 @@ mod tests {
         let start = Instant::now();
         let lines = render_plain(md, 80);
         let elapsed = start.elapsed();
-        assert!(!lines.is_empty());
+        assert!(!lines.is_empty(), "expected a non-empty value");
         assert!(elapsed < Duration::from_secs(secs), "took {elapsed:?}");
     }
 

@@ -594,7 +594,7 @@ fn leading_frontmatter_end(text: &str, complete: bool) -> Lead {
     let mut first_line = true;
     loop {
         // A closing fence: exactly `---` or `...`, spaces, a line break.
-        let fence = [b'-', b'.'].iter().any(|&c| spaces(j, &[c]) == 3);
+        let fence = b"-.".iter().any(|&c| spaces(j, &[c]) == 3);
         let closed = if fence {
             let k = j + 3 + spaces(j + 3, b" ");
             match eol(k) {
@@ -754,11 +754,19 @@ mod tests {
             found,
             [(0, "a.md".into()), (2, "b.md".into()), (4, "c.md".into())]
         );
-        assert!(field_values("resource: [oops", &["resource"]).is_empty());
+        assert!(
+            field_values("resource: [oops", &["resource"]).is_empty(),
+            "{:?}",
+            field_values("resource: [oops", &["resource"])
+        );
         // Deep nesting is cut off, not followed into a stack overflow.
         let nested = |n: usize| format!("a:\n  {}resource: x\n", "- ".repeat(n));
         assert_eq!(field_values(&nested(10), &["resource"]).len(), 1);
-        assert!(field_values(&nested(200), &["resource"]).is_empty());
+        assert!(
+            field_values(&nested(200), &["resource"]).is_empty(),
+            "{:?}",
+            field_values(&nested(200), &["resource"])
+        );
     }
 
     #[test]
